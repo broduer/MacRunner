@@ -236,12 +236,7 @@ class AppContext:
         return {key: state.get(key) for key in keys}
 
     def backups_payload(self) -> dict[str, Any]:
-        items = self.backups.list()
-        return {
-            "backups": items,
-            "total_bytes": sum(int(item.get("bytes") or 0) for item in items),
-            "dir": str(self.backups.backups_dir),
-        }
+        return self.backups.snapshot()
 
     def ssh_key_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -669,11 +664,35 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/runtime/vm/backups":
                 body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    app.backups.start_create(body.get("label"))
+                    self._send_json(202, {"ok": True, **app.backups_payload()})
+                    return
                 backup = app.backups.create(body.get("label"))
                 self._send_json(200, {"ok": True, "backup": backup, **app.backups_payload()})
                 return
+            if path == "/api/runtime/vm/backups/cancel":
+                before_active = app.backups.operation_active()
+                app.backups.cancel()
+                payload = app.backups_payload()
+                operation = payload.get("operation")
+                canceled = bool(before_active and operation and operation.get("status") in ("canceling", "canceled"))
+                self._send_json(200, {"ok": True, "canceled": canceled, **payload})
+                return
             match = re.fullmatch(rf"/api/runtime/vm/backups/({BACKUP_ID_RE.pattern})/restore", path)
             if match:
+                body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    app.backups.start_restore(match.group(1))
+                    app.runtime.invalidate()
+                    self._send_json(202, {"ok": True, **app.backups_payload()})
+                    return
                 result = app.backups.restore(match.group(1))
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, **result, **app.backups_payload()})

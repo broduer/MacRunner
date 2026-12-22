@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import logging
 import os
 import re
 import secrets
@@ -9,22 +11,29 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import ConfigStore
 from .qemu import QemuManager, resolve_vm_files
-from .util import AppError, atomic_write_json, now_iso, read_json
+from .util import AppError, atomic_write_json, disk_free_bytes, format_bytes, now_iso, read_json, truncate
 
+LOG = logging.getLogger("macrunner.backups")
 BACKUP_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 MAX_LABEL = 80
 COPY_CHUNK = 4 * 1024 * 1024
+FREE_SPACE_MARGIN = 16 * 1024 * 1024
 STAGING_PREFIX = ".tmp-"
 RESTORE_SUFFIX = ".restore"
+ACTIVE_STATUSES = ("running", "canceling")
 
 
 class BackupError(AppError):
     code = "vm_backup_error"
     status = 409
+
+
+class _BackupCanceled(Exception):
+    pass
 
 
 def _clean_label(value: Any, default: str) -> str:
@@ -57,11 +66,215 @@ class VMBackupManager:
         self.vm_dir = self.data_dir / "vm"
         self.backups_dir = self.vm_dir / "backups"
         self._op_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._cancel = threading.Event()
+        self._operation: dict[str, Any] | None = None
+        self._thread: threading.Thread | None = None
 
     # ---- helpers -------------------------------------------------------
 
     def is_busy(self) -> bool:
         return self._op_lock.locked()
+
+    def operation(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return copy.deepcopy(self._operation) if self._operation is not None else None
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return the backup list and operation state from one coherent point."""
+        with self._state_lock:
+            operation = copy.deepcopy(self._operation) if self._operation is not None else None
+            items = self.list()
+        return {
+            "backups": items,
+            "total_bytes": sum(int(item.get("bytes") or 0) for item in items),
+            "dir": str(self.backups_dir),
+            "operation": operation,
+        }
+
+    def operation_active(self) -> bool:
+        with self._state_lock:
+            return bool(self._operation and self._operation.get("status") in ACTIVE_STATUSES)
+
+    def wait(self, timeout: float | None = None) -> None:
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def cancel(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            if self._operation is None or self._operation.get("status") not in ACTIVE_STATUSES:
+                return copy.deepcopy(self._operation) if self._operation is not None else None
+            self._cancel.set()
+            action = self._operation.get("action")
+            self._operation["status"] = "canceling"
+            self._operation["message"] = "Stopping the backup..." if action == "backup" else "Stopping the restore..."
+            self._operation["updated_at"] = now_iso()
+            return copy.deepcopy(self._operation)
+
+    def _check_cancel(self, cancel: threading.Event | None = None) -> None:
+        event = cancel if cancel is not None else self._cancel
+        if event.is_set():
+            raise _BackupCanceled()
+
+    def _reset_operation(self, action: str, label: str, *, backup_id: str = "", bytes_total: int = 0, message: str) -> None:
+        with self._state_lock:
+            self._cancel = threading.Event()
+            self._thread = None
+            self._operation = {
+                "id": secrets.token_hex(6),
+                "action": action,
+                "status": "running",
+                "phase": "preparing",
+                "message": message,
+                "bytes_done": 0,
+                "bytes_total": max(0, int(bytes_total)),
+                "progress": 0.0,
+                "started_at": now_iso(),
+                "updated_at": now_iso(),
+                "finished_at": None,
+                "label": label,
+                "backup_id": backup_id,
+                "backup": None,
+                "restored": None,
+                "safety_backup": None,
+                "error": None,
+            }
+
+    def _update_operation(self, **fields: Any) -> None:
+        with self._state_lock:
+            if self._operation is None:
+                return
+            self._operation.update(fields)
+            total = int(self._operation.get("bytes_total") or 0)
+            done = int(self._operation.get("bytes_done") or 0)
+            if total > 0:
+                self._operation["progress"] = max(0.0, min(1.0, done / total))
+            self._operation["updated_at"] = now_iso()
+
+    def _set_phase(self, phase: str, message: str) -> None:
+        self._update_operation(phase=phase, message=message)
+
+    def _set_progress(self, done: int, total: int | None = None, message: str | None = None) -> None:
+        with self._state_lock:
+            if self._operation is None:
+                return
+            if total is not None:
+                self._operation["bytes_total"] = max(0, int(total))
+            self._operation["bytes_done"] = max(0, int(done))
+            if message:
+                self._operation["message"] = message
+            overall = int(self._operation.get("bytes_total") or 0)
+            if overall > 0:
+                self._operation["progress"] = max(0.0, min(1.0, self._operation["bytes_done"] / overall))
+            self._operation["updated_at"] = now_iso()
+
+    def _finish_done(self, **fields: Any) -> None:
+        with self._state_lock:
+            if self._operation is None:
+                return
+            action = self._operation.get("action")
+            if action == "backup":
+                backup = fields.get("backup") or {}
+                message = f"VM disk backup saved: {backup.get('label') or 'Backup'}."
+            else:
+                restored = fields.get("restored") or {}
+                message = f"The macOS disk was restored from {restored.get('label') or restored.get('id') or 'the backup'}."
+                if fields.get("safety_backup"):
+                    message += " The previous disk is saved as a safety backup."
+            total = int(self._operation.get("bytes_total") or 0)
+            self._operation.update(fields)
+            self._operation.update(
+                {
+                    "status": "done",
+                    "phase": "done",
+                    "message": message,
+                    "bytes_done": total,
+                    "bytes_total": total,
+                    "progress": 1.0,
+                    "error": None,
+                    "finished_at": now_iso(),
+                    "updated_at": now_iso(),
+                }
+            )
+
+    def _finish_canceled(self) -> str:
+        with self._state_lock:
+            if self._operation is None:
+                return "The backup or restore was canceled."
+            action = self._operation.get("action")
+            if action == "backup":
+                message = "Backup was canceled. No partial backup was kept."
+            elif self._operation.get("safety_backup"):
+                message = "Restore was canceled. The current macOS disk was not changed. The safety backup was kept."
+            else:
+                message = "Restore was canceled. The current macOS disk was not changed."
+            self._operation.update(
+                {
+                    "status": "canceled",
+                    "phase": "canceled",
+                    "message": message,
+                    "error": None,
+                    "finished_at": now_iso(),
+                    "updated_at": now_iso(),
+                }
+            )
+            return message
+
+    def _finish_error(self, exc: AppError) -> None:
+        with self._state_lock:
+            if self._operation is None:
+                return
+            self._operation.update(
+                {
+                    "status": "error",
+                    "phase": "error",
+                    "message": exc.message,
+                    "error": {"code": exc.code, "message": exc.message, "detail": exc.detail},
+                    "finished_at": now_iso(),
+                    "updated_at": now_iso(),
+                }
+            )
+
+    @staticmethod
+    def _space_key(path: Path) -> str:
+        probe = Path(path)
+        try:
+            probe = probe.resolve(strict=False)
+        except OSError:
+            probe = Path(os.path.abspath(str(path)))
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if os.name == "nt":
+            drive = os.path.splitdrive(str(probe))[0]
+            return "drive:" + drive.lower() if drive else "path:" + os.path.normcase(str(probe))
+        try:
+            return f"dev:{probe.stat().st_dev}"
+        except OSError:
+            return "path:" + os.path.normcase(str(probe))
+
+    def _check_free_space(self, requirements: list[tuple[str, Path, int]]) -> None:
+        groups: dict[str, dict[str, Any]] = {}
+        for label, path, size in requirements:
+            key = self._space_key(path)
+            group = groups.setdefault(key, {"labels": [], "path": Path(path), "bytes": 0})
+            if label not in group["labels"]:
+                group["labels"].append(label)
+            group["bytes"] += max(0, int(size))
+        for group in groups.values():
+            required = int(group["bytes"]) + FREE_SPACE_MARGIN
+            free = disk_free_bytes(group["path"])
+            if free is None or free >= required:
+                continue
+            labels = " and ".join(group["labels"])
+            needed_more = max(0, required - free)
+            raise BackupError(
+                f"Not enough free disk space to {labels} on the drive that holds {group['path']}. "
+                f"MacRunner needs at least {format_bytes(required)} and {format_bytes(free)} is free. "
+                f"Free at least {format_bytes(needed_more)} more and try again.",
+                code="insufficient_space",
+                status=409,
+            )
 
     def _busy_error(self, action: str) -> BackupError:
         owner = self.gate.owner() if self.gate is not None else None
@@ -119,18 +332,42 @@ class VMBackupManager:
                 return backup_id
 
     @staticmethod
-    def _copy_disk(source: Path, destination: Path) -> None:
+    def _copy_disk(
+        source: Path,
+        destination: Path,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> None:
+        try:
+            total = source.stat().st_size
+        except OSError:
+            total = 0
+        copied = 0
         with source.open("rb") as reader, destination.open("wb") as writer:
+            if cancel is not None and cancel.is_set():
+                raise _BackupCanceled()
+            if progress is not None:
+                progress(0, total)
             while True:
+                if cancel is not None and cancel.is_set():
+                    raise _BackupCanceled()
                 block = reader.read(COPY_CHUNK)
                 if not block:
                     break
+                if cancel is not None and cancel.is_set():
+                    raise _BackupCanceled()
                 writer.write(block)
+                copied += len(block)
+                if progress is not None:
+                    progress(copied, total)
             writer.flush()
             try:
                 os.fsync(writer.fileno())
             except OSError:
                 pass
+            if cancel is not None and cancel.is_set():
+                raise _BackupCanceled()
 
     @staticmethod
     def _meta(bundle: dict[str, Any]) -> dict[str, Any] | None:
@@ -217,7 +454,17 @@ class VMBackupManager:
         finally:
             self._end_operation()
 
-    def _create_backup(self, cfg: dict[str, Any], label: str, *, automatic: bool) -> dict[str, Any]:
+    def _create_backup(
+        self,
+        cfg: dict[str, Any],
+        label: str,
+        *,
+        automatic: bool,
+        cancel: threading.Event | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        base_bytes: int = 0,
+        total_bytes: int | None = None,
+    ) -> dict[str, Any]:
         disk, q = self._configured_disk(cfg)
         if not disk.is_file():
             raise BackupError(
@@ -228,6 +475,7 @@ class VMBackupManager:
             size = disk.stat().st_size
         except OSError as exc:
             raise BackupError(f"MacRunner could not read the macOS disk: {exc}", code="disk_missing") from None
+        overall_total = max(0, int(total_bytes)) if total_bytes is not None else size
         backup_id = self._backup_id()
         staging = self.backups_dir / f"{STAGING_PREFIX}{backup_id}"
         final = self.backups_dir / backup_id
@@ -240,11 +488,18 @@ class VMBackupManager:
             "disk_format": q.get("disk_format") or "qcow2",
             "automatic": automatic,
         }
+
+        def on_copy(done: int, _local_total: int) -> None:
+            if progress is not None:
+                progress(base_bytes + done, overall_total)
+
         try:
             self.backups_dir.mkdir(parents=True, exist_ok=True)
             staging.mkdir(parents=True, exist_ok=False)
-            self._copy_disk(disk, staging / "disk.qcow2")
+            self._copy_disk(disk, staging / "disk.qcow2", progress=on_copy, cancel=cancel)
+            self._check_cancel(cancel)
             atomic_write_json(staging / "meta.json", meta)
+            self._check_cancel(cancel)
             os.replace(staging, final)
         except OSError as exc:
             shutil.rmtree(staging, ignore_errors=True)
@@ -253,6 +508,241 @@ class VMBackupManager:
             shutil.rmtree(staging, ignore_errors=True)
             raise
         return meta
+
+    def _prepare_create(self, label: Any = None) -> dict[str, Any]:
+        self._begin_operation("create a backup")
+        gate_acquired = False
+        try:
+            cfg = self.config_store.load()
+            self._ensure_stopped(cfg, "create a backup")
+            clean = _clean_label(label, time.strftime("Backup %Y-%m-%d %H:%M"))
+            disk, q = self._configured_disk(cfg)
+            if not disk.is_file():
+                raise BackupError(
+                    "The macOS disk image was not found. Run VM setup first or check the disk path in Runtime settings.",
+                    code="disk_missing",
+                )
+            try:
+                size = disk.stat().st_size
+            except OSError as exc:
+                raise BackupError(f"MacRunner could not read the macOS disk: {exc}", code="disk_missing") from None
+            self._acquire_gate("backup", "create a backup")
+            gate_acquired = True
+            self._cleanup_staging(cfg, restore_temp=True)
+            self._check_free_space([("create this backup", self.backups_dir, size)])
+            self._reset_operation("backup", clean, bytes_total=size, message="Preparing the backup...")
+            return {
+                "action": "backup",
+                "owner": "backup",
+                "cfg": cfg,
+                "label": clean,
+                "disk": disk,
+                "q": q,
+                "size": size,
+                "cancel": self._cancel,
+            }
+        except BaseException:
+            if gate_acquired:
+                self._release_gate("backup")
+            self._end_operation()
+            raise
+
+    def _prepare_restore(self, backup_id: str) -> dict[str, Any]:
+        self._begin_operation("restore a backup")
+        gate_acquired = False
+        try:
+            cfg = self.config_store.load()
+            self._ensure_stopped(cfg, "restore a backup")
+            _folder, source_disk, meta = self._load_backup(backup_id)
+            target, q = self._configured_disk(cfg)
+            current_format = q.get("disk_format") or "qcow2"
+            if meta["disk_format"] != current_format:
+                raise BackupError(
+                    f"This backup uses {meta['disk_format']} format, but Runtime settings use {current_format}. Change Disk format to {meta['disk_format']} before you restore this backup.",
+                    code="disk_format_mismatch",
+                )
+            self._acquire_gate("restore", "restore a backup")
+            gate_acquired = True
+            self._cleanup_staging(cfg, restore_temp=True)
+            target_exists = target.is_file()
+            safety_size = 0
+            if target_exists:
+                try:
+                    safety_size = target.stat().st_size
+                except OSError as exc:
+                    raise BackupError(f"MacRunner could not read the macOS disk: {exc}", code="disk_missing") from None
+            try:
+                source_size = source_disk.stat().st_size
+            except OSError as exc:
+                raise BackupError(f"MacRunner could not read the backup disk: {exc}", code="backup_not_found", status=404) from None
+            requirements = [("restore this backup", target.parent, source_size)]
+            if target_exists:
+                requirements.append(("save a safety backup", self.backups_dir, safety_size))
+            self._check_free_space(requirements)
+            total = source_size + (safety_size if target_exists else 0)
+            self._reset_operation(
+                "restore",
+                meta["label"],
+                backup_id=backup_id,
+                bytes_total=total,
+                message="Preparing the restore...",
+            )
+            return {
+                "action": "restore",
+                "owner": "restore",
+                "cfg": cfg,
+                "meta": meta,
+                "source_disk": source_disk,
+                "source_size": source_size,
+                "target": target,
+                "target_exists": target_exists,
+                "safety_size": safety_size,
+                "total_bytes": total,
+                "backup_id": backup_id,
+                "cancel": self._cancel,
+            }
+        except BaseException:
+            if gate_acquired:
+                self._release_gate("restore")
+            self._end_operation()
+            raise
+
+    def _run_create(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        cancel = prepared["cancel"]
+        size = prepared["size"]
+        self._check_cancel(cancel)
+        self._set_phase("copying", "Copying the macOS disk...")
+        return self._create_backup(
+            prepared["cfg"],
+            prepared["label"],
+            automatic=False,
+            cancel=cancel,
+            progress=lambda done, _total: self._set_progress(done, size),
+            base_bytes=0,
+            total_bytes=size,
+        )
+
+    def _run_restore(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        cancel = prepared["cancel"]
+        cfg = prepared["cfg"]
+        target = prepared["target"]
+        source_disk = prepared["source_disk"]
+        total = prepared["total_bytes"]
+        self._check_cancel(cancel)
+        safety = None
+        if prepared["target_exists"]:
+            self._set_phase("safety_backup", "Saving a safety backup of the current disk...")
+            safety = self._create_backup(
+                cfg,
+                _clean_label(f"Before restore {prepared['backup_id']}", prepared["backup_id"]),
+                automatic=True,
+                cancel=cancel,
+                progress=lambda done, _total: self._set_progress(done, total),
+                base_bytes=0,
+                total_bytes=total,
+            )
+            self._update_operation(safety_backup=safety, bytes_done=min(prepared["safety_size"], total))
+        self._check_cancel(cancel)
+        self._set_phase("restoring", "Restoring the macOS disk from the backup...")
+        base = prepared["safety_size"] if safety is not None else 0
+        self._set_progress(base, total)
+        staging = target.with_name(target.name + RESTORE_SUFFIX)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._check_cancel(cancel)
+            self._copy_disk(
+                source_disk,
+                staging,
+                progress=lambda done, _local_total: self._set_progress(base + done, total),
+                cancel=cancel,
+            )
+            self._check_cancel(cancel)
+            self._set_phase("finishing", "Finishing the restore...")
+            os.replace(staging, target)
+        except OSError as exc:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise BackupError(f"MacRunner could not restore the backup: {exc}", code="restore_failed", status=500) from None
+        except BaseException:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return {"restored": prepared["meta"], "safety_backup": safety}
+
+    def _worker(self, prepared: dict[str, Any]) -> None:
+        action = prepared["action"]
+        owner = prepared["owner"]
+        outcome = prepared.setdefault("outcome", {})
+        result_fields: dict[str, Any] = {}
+        error: AppError | None = None
+        canceled = False
+        try:
+            self._check_cancel(prepared["cancel"])
+            if action == "backup":
+                result_fields = {"backup": self._run_create(prepared)}
+            else:
+                result = self._run_restore(prepared)
+                result_fields = {"restored": result["restored"], "safety_backup": result["safety_backup"]}
+        except _BackupCanceled:
+            canceled = True
+        except AppError as exc:
+            error = exc
+        except OSError as exc:
+            code = "backup_failed" if action == "backup" else "restore_failed"
+            verb = "create the backup" if action == "backup" else "restore the backup"
+            error = BackupError(f"MacRunner could not {verb}: {exc}", code=code, status=500)
+        except Exception as exc:
+            LOG.exception("Unexpected VM disk %s error", action)
+            code = "backup_failed" if action == "backup" else "restore_failed"
+            error = BackupError(
+                f"MacRunner hit an unexpected problem during the VM disk {action}: {truncate(str(exc), 240)}",
+                code=code,
+                status=500,
+            )
+        finally:
+            self._release_gate(owner)
+        try:
+            if canceled:
+                message = self._finish_canceled()
+                outcome.update({"status": "canceled", "message": message, "error": None, "fields": {}})
+            elif error is not None:
+                self._finish_error(error)
+                outcome.update(
+                    {
+                        "status": "error",
+                        "error": {
+                            "code": error.code,
+                            "message": error.message,
+                            "detail": error.detail,
+                            "http_status": error.status,
+                        },
+                        "fields": {},
+                    }
+                )
+            else:
+                self._finish_done(**result_fields)
+                outcome.update({"status": "done", "error": None, "fields": result_fields})
+        finally:
+            self._end_operation()
+
+    def _launch(self, prepared: dict[str, Any]) -> threading.Thread:
+        action = prepared["action"]
+        thread = threading.Thread(target=self._worker, args=(prepared,), name=f"macrunner-vm-{action}", daemon=True)
+        with self._state_lock:
+            self._thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            self._release_gate(prepared["owner"])
+            code = "backup_failed" if action == "backup" else "restore_failed"
+            self._finish_error(BackupError("MacRunner could not start the background task.", code=code, status=500))
+            self._end_operation()
+            raise
+        return thread
 
     # ---- public API ----------------------------------------------------
 
@@ -275,62 +765,56 @@ class VMBackupManager:
         items.sort(key=lambda item: (item.get("created_at") or "", item["id"]), reverse=True)
         return items
 
+    def _begin_create(self, label: Any = None) -> tuple[threading.Thread, dict[str, Any]]:
+        prepared = self._prepare_create(label)
+        outcome: dict[str, Any] = {}
+        prepared["outcome"] = outcome
+        return self._launch(prepared), outcome
+
+    def _begin_restore(self, backup_id: str) -> tuple[threading.Thread, dict[str, Any]]:
+        prepared = self._prepare_restore(backup_id)
+        outcome: dict[str, Any] = {}
+        prepared["outcome"] = outcome
+        return self._launch(prepared), outcome
+
+    def start_create(self, label: Any = None) -> dict[str, Any]:
+        self._begin_create(label)
+        return self.operation() or {"status": "running"}
+
     def create(self, label: Any = None) -> dict[str, Any]:
-        self._begin_operation("create a backup")
-        try:
-            cfg = self.config_store.load()
-            self._ensure_stopped(cfg, "create a backup")
-            clean = _clean_label(label, time.strftime("Backup %Y-%m-%d %H:%M"))
-            self._acquire_gate("backup", "create a backup")
-            try:
-                self._cleanup_staging(cfg, restore_temp=True)
-                return self._create_backup(cfg, clean, automatic=False)
-            finally:
-                self._release_gate("backup")
-        finally:
-            self._end_operation()
+        thread, outcome = self._begin_create(label)
+        thread.join()
+        if outcome.get("status") == "done":
+            return (outcome.get("fields") or {})["backup"]
+        if outcome.get("status") == "canceled":
+            raise BackupError(outcome.get("message") or "The VM disk backup was canceled.", code="backup_canceled", status=409)
+        error = outcome.get("error") or {}
+        raise BackupError(
+            error.get("message") or "MacRunner could not create the backup.",
+            code=error.get("code") or "backup_failed",
+            status=int(error.get("http_status") or 500),
+            detail=error.get("detail") or "",
+        )
+
+    def start_restore(self, backup_id: str) -> dict[str, Any]:
+        self._begin_restore(backup_id)
+        return self.operation() or {"status": "running"}
 
     def restore(self, backup_id: str) -> dict[str, Any]:
-        self._begin_operation("restore a backup")
-        try:
-            cfg = self.config_store.load()
-            self._ensure_stopped(cfg, "restore a backup")
-            _folder, source_disk, meta = self._load_backup(backup_id)
-            target, q = self._configured_disk(cfg)
-            current_format = q.get("disk_format") or "qcow2"
-            if meta["disk_format"] != current_format:
-                raise BackupError(
-                    f"This backup uses {meta['disk_format']} format, but Runtime settings use {current_format}. Change Disk format to {meta['disk_format']} before you restore this backup.",
-                    code="disk_format_mismatch",
-                )
-            self._acquire_gate("restore", "restore a backup")
-            try:
-                self._cleanup_staging(cfg, restore_temp=True)
-                safety = None
-                if target.is_file():
-                    safety = self._create_backup(cfg, _clean_label(f"Before restore {backup_id}", backup_id), automatic=True)
-                staging = target.with_name(target.name + RESTORE_SUFFIX)
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    self._copy_disk(source_disk, staging)
-                    os.replace(staging, target)
-                except OSError as exc:
-                    try:
-                        staging.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise BackupError(f"MacRunner could not restore the backup: {exc}", code="restore_failed", status=500) from None
-                except BaseException:
-                    try:
-                        staging.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
-                return {"restored": meta, "safety_backup": safety}
-            finally:
-                self._release_gate("restore")
-        finally:
-            self._end_operation()
+        thread, outcome = self._begin_restore(backup_id)
+        thread.join()
+        if outcome.get("status") == "done":
+            fields = outcome.get("fields") or {}
+            return {"restored": fields.get("restored"), "safety_backup": fields.get("safety_backup")}
+        if outcome.get("status") == "canceled":
+            raise BackupError(outcome.get("message") or "The VM disk restore was canceled.", code="restore_canceled", status=409)
+        error = outcome.get("error") or {}
+        raise BackupError(
+            error.get("message") or "MacRunner could not restore the backup.",
+            code=error.get("code") or "restore_failed",
+            status=int(error.get("http_status") or 500),
+            detail=error.get("detail") or "",
+        )
 
     def remove(self, backup_id: str) -> dict[str, Any]:
         if not self._op_lock.acquire(blocking=False):

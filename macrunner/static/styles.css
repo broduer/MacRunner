@@ -887,6 +887,17 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .backup-card-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .backup-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 10px; border-radius: 11px; background: #f4f8fc; border: 1px solid #e1e9f2; color: var(--ink-2); font-size: 12px; line-height: 1.45; }
 .backup-note .icon { flex: none; margin-top: 2px; color: var(--muted); }
+.backup-progress { display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; border-radius: 12px; border: 1px solid #d9e6f5; background: #f7fbff; }
+.backup-progress.is-canceling { border-color: #f0d7c7; background: #fff9f5; }
+.backup-progress-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.backup-progress-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.backup-progress-head strong { font-size: 12.5px; font-weight: 700; overflow-wrap: anywhere; }
+.backup-progress-head span:not(.backup-progress-percent) { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.backup-progress-percent { flex: none; font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--blue); }
+.backup-progress.is-canceling .backup-progress-percent { color: var(--muted); }
+.backup-progress .progress { height: 8px; }
+.backup-progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.backup-progress-foot > span { flex: 1; min-width: 180px; }
 .backup-empty { display: flex; align-items: flex-start; gap: 11px; padding: 14px; border: 1.5px dashed var(--line-strong); border-radius: 14px; background: #fbfdff; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 .backup-empty > .icon { flex: none; width: 22px; height: 22px; color: var(--blue); margin-top: 1px; }
 .backup-empty div { display: flex; flex-direction: column; }

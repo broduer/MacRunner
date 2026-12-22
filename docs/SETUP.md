@@ -166,7 +166,9 @@ macrunner vm backup remove <id>
 
 - Backups go to `<data folder>/vm/backups/<id>/` with the disk copy and a `meta.json` file.
 - Stop the VM and wait for setup to finish before you create or restore a backup. MacRunner refuses with a clear message if either is active.
-- **Restore** replaces the current macOS disk with the backup. Before it replaces the disk, MacRunner saves the current disk as an automatic safety backup labeled `Before restore <id>`. You can delete that safety backup later.
+- **Progress and cancel:** The Runtime card shows a progress bar, bytes copied, and a **Cancel** button while a backup or restore runs. **Cancel** stops the copy and removes temporary files. On the command line, `macrunner vm backup create` and `macrunner vm backup restore` print progress; press Ctrl+C to cancel safely.
+- **Free-space checks:** MacRunner checks free space before it starts. A backup needs room for the full disk copy. A restore needs room for the automatic safety backup and for the temporary restore copy; if both are on the same drive, MacRunner counts both. If space is low, MacRunner stops before it changes the disk and shows how much space is needed and free.
+- **Restore** replaces the current macOS disk with the backup. Before it replaces the disk, MacRunner saves the current disk as an automatic safety backup labeled `Before restore <id>`. You can delete that safety backup later. If you cancel a restore, the current disk is not changed and a completed safety backup is kept.
 - The current disk format must match the backup format. MacRunner refuses a restore when they differ.
 - Backups copy the whole disk, so they can be large. Delete backups you no longer need.
 
@@ -176,6 +178,7 @@ macrunner vm backup remove <id>
 | --- | --- |
 | `smoke-test.cmd` reports a FAIL | Read the **Fix:** line under that check. For WHPX, run the `dism` command as administrator and restart. For Python, run `install.cmd` again. For VM setup, click **Prepare macOS VM**. A 7-Zip warning before setup is normal; VM setup downloads 7-Zip when it needs it. |
 | Setup stops with “Setup needs attention” or free disk space error | Free at least 6 GB on the drive that holds the MacRunner data folder, then try setup again. The setup card and dialog show the failed check and the fix. |
+| Backup or restore stops with a free disk space message | Free the amount shown in the message on the drive that holds the MacRunner data folder or the VM disk, then try again. A restore needs room for both the safety backup and the temporary copy. If you cancel a restore, the current disk stays unchanged. |
 | `macrunner doctor` says QEMU is missing | In the app, open Runtime and click **Prepare macOS VM**. The installer does not bundle QEMU. |
 | Setup stops with a 7-Zip message | Check your Internet connection and click **Try setup again**. On Windows, MacRunner downloads a checked 7-Zip 26.06 copy into `tools/7zip/` automatically; a verified download is reused if unpacking failed. If the download keeps failing, install 7-Zip from 7-zip.org or set `MACRUNNER_7Z` to the full path of `7z.exe`. |
 | QEMU exits at once with a WHPX or accelerator error | Turn on **Windows Hypervisor Platform**, check that virtualization is enabled in the BIOS/UEFI, and restart. On a PC without WHPX you can set the accelerator to `tcg` in Runtime settings; it is much slower. |

@@ -106,6 +106,10 @@ const state = {
   backupsDir: "",
   backupsLoading: false,
   backupsError: "",
+  backupsOperation: null,
+  backupsTimer: null,
+  backupsPollBusy: false,
+  backupsNotifiedKey: "",
 };
 
 /* ---------- Small helpers ---------- */
@@ -170,8 +174,18 @@ function isBusy(key) {
   return state.busy.has(key);
 }
 
+function backupOperationActive(operation = state.backupsOperation) {
+  return Boolean(operation && (operation.status === "running" || operation.status === "canceling"));
+}
+
+function backupOperationKey(operation) {
+  if (!operation) return "";
+  if (operation.id) return String(operation.id);
+  return [operation.action, operation.started_at, operation.backup_id || operation.label || ""].join(":");
+}
+
 function backupOpBusy() {
-  return isBusy("create-backup") || isBusy("restore-backup");
+  return isBusy("create-backup") || isBusy("restore-backup") || backupOperationActive();
 }
 
 function setBusy(key, value) {
@@ -566,6 +580,7 @@ function stageSignature() {
     runtime?.vm?.setup?.message,
     isBusy("test-runtime"),
     isBusy("start-vm"),
+    backupOpBusy(),
   ]);
 }
 
@@ -683,7 +698,7 @@ function runtimeCardSignature() {
     runtime?.mode, runtime?.online, runtime?.summary, runtime?.reason, runtime?.macos, runtime?.ssh,
     runtime?.vm?.running, runtime?.vm?.pid, runtime?.vm?.setup_ready, runtime?.vm?.setup?.running,
     runtime?.vm?.osk_configured, runtime?.display?.ready, state.vnc.status,
-    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"), isBusy("create-backup"), isBusy("restore-backup"),
+    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"), backupOpBusy(),
   ]);
 }
 
@@ -1134,14 +1149,45 @@ function refreshRuntimeSetupCard(force = false) {
 
 /* ---------- VM disk backups ---------- */
 
+function backupProgressHtml(operation) {
+  if (!backupOperationActive(operation)) return "";
+  const raw = Number(operation.progress);
+  const percent = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw * 100))) : 0;
+  const total = Number(operation.bytes_total) || 0;
+  const done = Number(operation.bytes_done) || 0;
+  const bytesText = total > 0 ? `${fmtBytes(done)} of ${fmtBytes(total)}` : "";
+  const title = operation.action === "restore" ? "Restoring VM disk backup" : "Creating VM disk backup";
+  const label = operation.label || operation.backup_id || "";
+  const canceling = operation.status === "canceling" || isBusy("cancel-backup");
+  const detail = operation.message || (canceling ? "Stopping…" : "Working…");
+  return `
+    <div class="backup-progress${operation.status === "canceling" ? " is-canceling" : ""}" role="status" aria-live="polite">
+      <div class="backup-progress-head">
+        <div>
+          <strong>${esc(title)}${label ? `: ${esc(label)}` : ""}</strong>
+          <span>${esc(detail)}${bytesText ? ` · ${esc(bytesText)}` : ""}</span>
+        </div>
+        <span class="backup-progress-percent">${percent}%</span>
+      </div>
+      <div class="progress" role="progressbar" aria-label="${esc(title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><span style="width:${percent}%"></span></div>
+      <div class="backup-progress-foot">
+        <span>${operation.status === "canceling" ? "Stopping the copy and removing temporary files." : "The copy runs in the background. You can keep using MacRunner."}</span>
+        <button class="btn btn-danger-soft btn-sm" type="button" data-action="cancel-backup" ${canceling ? "disabled" : ""}>${canceling ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Cancel`}</button>
+      </div>
+    </div>`;
+}
+
 function backupsCardHtml() {
   const items = state.backups || [];
   const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
   const setupBusy = setupIsActive(state.vmSetup);
+  const operation = state.backupsOperation;
+  const operationActive = backupOperationActive(operation);
   const restoring = isBusy("restore-backup");
   const creating = isBusy("create-backup");
   const deleting = isBusy("delete-backup");
-  const working = creating || restoring || deleting;
+  const cancelling = isBusy("cancel-backup");
+  const working = creating || restoring || deleting || cancelling || operationActive;
   const loading = state.backupsLoading;
   const blockReason = setupBusy
     ? "Wait for VM setup to finish before you create or restore a backup."
@@ -1149,6 +1195,8 @@ function backupsCardHtml() {
       ? "Stop the VM before you create or restore a backup."
       : "";
   const blocked = Boolean(blockReason);
+  const createActive = creating || (operationActive && operation?.action === "backup");
+  const busyTitle = "Wait for the current backup or restore to finish.";
   const total = Number(state.backupsTotal) || items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
   let body = "";
   if (state.backupsError && !items.length) {
@@ -1156,7 +1204,7 @@ function backupsCardHtml() {
   } else if (state.backups === null) {
     body = `<div class="doctor-loading"><span class="spinner"></span>Loading VM disk backups…</div>`;
   } else if (!items.length) {
-    body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk backups yet.</strong><span>Create a backup before you update macOS or make a major change. A backup copies the whole macOS disk, so it can be large.</span></div></div>`;
+    body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk backups yet.</strong><span>Create a backup before you update macOS or make a major change. A backup copies the whole macOS disk, so it can be large. MacRunner checks free space before it starts.</span></div></div>`;
   } else {
     body = `<ul class="backup-list">${items.map((item) => `
       <li class="backup-row">
@@ -1165,7 +1213,7 @@ function backupsCardHtml() {
           <span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))} · <code>${esc(item.id)}</code></span>
         </div>
         <div class="backup-actions">
-          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${blocked || working ? "disabled" : ""} title="${esc(blockReason || "Replace the macOS disk with this backup")}">${icon("refresh")}Restore</button>
+          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${blocked || working ? "disabled" : ""} title="${esc(blockReason || (operationActive ? busyTitle : "Replace the macOS disk with this backup"))}">${icon("refresh")}Restore</button>
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="delete-backup" data-backup-id="${esc(item.id)}" aria-label="Delete backup ${esc(item.label || item.id)}" title="Delete backup" ${working ? "disabled" : ""}>${icon("trash")}</button>
         </div>
       </li>`).join("")}</ul>`;
@@ -1175,57 +1223,126 @@ function backupsCardHtml() {
       <div class="backup-card-head">
         <div>
           <h2>VM disk backups</h2>
-          <p>Save a copy of the stopped macOS disk before you change macOS. Backups stay in your MacRunner data folder.</p>
+          <p>Save a copy of the stopped macOS disk before you change macOS. Backups stay in your MacRunner data folder. MacRunner checks free space before it copies a disk.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-backups" aria-label="Refresh VM disk backups" title="Refresh backups" ${loading ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
-          <button class="btn btn-primary btn-sm" type="button" data-action="create-backup" ${blocked || working || loading ? "disabled" : ""} title="${esc(blockReason || "Copy the stopped macOS disk to a new backup")}">${creating ? `<span class="spinner"></span>Saving…` : `${icon("folder")}Create backup`}</button>
+          <button class="btn btn-primary btn-sm" type="button" data-action="create-backup" ${blocked || working || loading ? "disabled" : ""} title="${esc(blockReason || (operationActive ? busyTitle : "Copy the stopped macOS disk to a new backup"))}">${createActive ? `<span class="spinner"></span>Saving…` : `${icon("folder")}Create backup`}</button>
         </div>
       </div>
       ${blockReason ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(blockReason)}</span></p>` : ""}
-      ${restoring ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Restoring the macOS disk. This can take a while for a large disk.</span></p>` : ""}
+      ${backupProgressHtml(operation)}
+      ${restoring && !operationActive ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Starting the restore…</span></p>` : ""}
       ${state.backupsError && items.length ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>` : ""}
       ${body}
       ${items.length ? `<div class="backup-foot"><span>${items.length} backup${items.length === 1 ? "" : "s"} · ${esc(fmtBytes(total))}</span><span class="mono">${esc(state.backupsDir || "")}</span></div>` : ""}
     </section>`;
 }
 
+function ensureBackupsPolling() {
+  const active = backupOperationActive();
+  if (active && !state.backupsTimer) {
+    state.backupsTimer = window.setInterval(() => {
+      if (!document.hidden) loadBackups({ silent: true, poll: true });
+    }, 450);
+  } else if (!active && state.backupsTimer) {
+    window.clearInterval(state.backupsTimer);
+    state.backupsTimer = null;
+  }
+}
+
 function refreshBackupsDom(force = false) {
   const host = document.getElementById("runtime-backups-host");
   if (!host) return;
   const items = state.backups || [];
+  const operation = state.backupsOperation;
   const sig = JSON.stringify([
     state.backups === null, items.map((item) => [item.id, item.label, item.created_at, item.bytes, item.automatic]),
     state.backupsTotal, state.backupsDir, state.backupsLoading, state.backupsError,
     state.overview?.runtime?.vm?.running, setupIsActive(state.vmSetup),
-    isBusy("create-backup"), isBusy("restore-backup"), isBusy("delete-backup"), isBusy("refresh-backups"),
+    isBusy("create-backup"), isBusy("restore-backup"), isBusy("delete-backup"), isBusy("refresh-backups"), isBusy("cancel-backup"),
+    operation ? [operation.id, operation.action, operation.status, operation.phase, operation.message, operation.bytes_done, operation.bytes_total, operation.progress, operation.label, operation.backup_id, operation.backup?.id, operation.restored?.id, operation.safety_backup?.id] : null,
   ]);
   if (!force && host.dataset.sig === sig) return;
   host.dataset.sig = sig;
   host.innerHTML = backupsCardHtml();
+  ensureBackupsPolling();
 }
 
-async function loadBackups({ silent = false } = {}) {
-  if (state.backupsLoading) return;
-  state.backupsLoading = true;
+function applyBackupsPayload(data) {
+  state.backups = data.backups || [];
+  state.backupsTotal = data.total_bytes || 0;
+  state.backupsDir = data.dir || state.backupsDir;
+  state.backupsOperation = data.operation || null;
   state.backupsError = "";
-  refreshBackupsDom(true);
+}
+
+function handleBackupOperationFinished(operation) {
+  if (!operation) return;
+  const key = backupOperationKey(operation);
+  if (key && key === state.backupsNotifiedKey) return;
+  state.backupsNotifiedKey = key;
+  if (operation.status === "done") {
+    if (operation.action === "restore") {
+      toast(operation.message || `The macOS disk was restored from ${operation.restored?.label || operation.backup_id || "the backup"}.`, "success", 6500);
+      refreshOverview({ silent: true }).then(() => {
+        if (state.route === "runtime") {
+          loadVmLogs();
+          loadDoctor({ refresh: true, quiet: true });
+        }
+      });
+    } else {
+      toast(`VM disk backup saved: ${operation.backup?.label || operation.label || "Backup"}.`, "success", 5000);
+      refreshOverview({ silent: true });
+    }
+  } else if (operation.status === "canceled") {
+    toast(operation.message || "The backup or restore was canceled.", "info", 5500);
+  } else if (operation.status === "error") {
+    toast(operation.error?.message || operation.message || "The backup or restore failed.", "error", 8500);
+  }
+  refreshRuntimeCard();
+  refreshRuntimeSetupCard();
+  refreshRuntimeLivePanel(false);
+  syncFirstBootPanel(true);
+  syncStage(false);
+}
+
+async function loadBackups({ silent = false, poll = false } = {}) {
+  if (state.backupsLoading || state.backupsPollBusy) return;
+  const wasActive = backupOperationActive();
+  if (poll) {
+    state.backupsPollBusy = true;
+  } else {
+    state.backupsLoading = true;
+    state.backupsError = "";
+    refreshBackupsDom(true);
+  }
   try {
     const data = await api("/api/runtime/vm/backups");
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || "";
+    applyBackupsPayload(data);
+    const current = state.backupsOperation;
+    if (current && !backupOperationActive(current) && wasActive) {
+      handleBackupOperationFinished(current);
+    }
   } catch (error) {
-    state.backupsError = error.message || "MacRunner could not load the backups.";
-    if (!silent) showError(error, "MacRunner could not load the VM disk backups.");
+    if (!poll) {
+      state.backupsError = error.message || "MacRunner could not load the backups.";
+      if (!silent) showError(error, "MacRunner could not load the VM disk backups.");
+    }
   } finally {
-    state.backupsLoading = false;
-    refreshBackupsDom(true);
+    if (poll) {
+      state.backupsPollBusy = false;
+      ensureBackupsPolling();
+      refreshBackupsDom();
+    } else {
+      state.backupsLoading = false;
+      refreshBackupsDom(true);
+    }
   }
 }
 
 async function createBackup() {
-  if (isBusy("create-backup") || isBusy("restore-backup") || isBusy("delete-backup")) return;
+  if (isBusy("create-backup") || isBusy("restore-backup") || isBusy("delete-backup") || backupOperationActive()) return;
   if (state.overview?.runtime?.vm?.running) {
     toast("Stop the VM before you create a backup.", "warn");
     return;
@@ -1240,20 +1357,20 @@ async function createBackup() {
   refreshRuntimeSetupCard();
   refreshRuntimeLivePanel(true);
   try {
-    const data = await api("/api/runtime/vm/backups", { method: "POST", json: {} });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
-    toast(`VM disk backup saved: ${data.backup?.label || "Backup"}.`, "success", 5000);
+    const data = await api("/api/runtime/vm/backups", { method: "POST", json: { background: true } });
+    applyBackupsPayload(data);
+    const operation = state.backupsOperation;
+    if (operation && !backupOperationActive(operation)) handleBackupOperationFinished(operation);
   } catch (error) {
     showError(error, "MacRunner could not create the VM disk backup.");
+    await loadBackups({ silent: true });
   } finally {
     setBusy("create-backup", false);
     refreshBackupsDom(true);
     refreshRuntimeCard();
     refreshRuntimeSetupCard();
     refreshRuntimeLivePanel(true);
+    syncStage(false);
   }
 }
 
@@ -1266,7 +1383,7 @@ function openRestoreBackupDialog(backupId) {
       subtitle: "MacRunner replaces the current macOS disk with the backup.",
       size: "modal-sm",
       body: `
-        <p class="confirm-copy">MacRunner will stop if the VM is running or VM setup is active. Before it replaces the disk, it also saves the current disk as an automatic safety backup.</p>
+        <p class="confirm-copy">MacRunner checks for enough free space first. Before it replaces the disk, it saves the current disk as an automatic safety backup. You can cancel the restore while it copies; the current disk is not changed until the copy finishes.</p>
         <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
       footer: `
         <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
@@ -1277,7 +1394,7 @@ function openRestoreBackupDialog(backupId) {
 }
 
 async function restoreBackup(backupId) {
-  if (!backupId || isBusy("restore-backup") || isBusy("create-backup") || isBusy("delete-backup")) return;
+  if (!backupId || isBusy("restore-backup") || isBusy("create-backup") || isBusy("delete-backup") || backupOperationActive()) return;
   setBusy("restore-backup", true);
   closeModal({ force: true });
   refreshBackupsDom(true);
@@ -1285,17 +1402,10 @@ async function restoreBackup(backupId) {
   refreshRuntimeSetupCard();
   refreshRuntimeLivePanel(true);
   try {
-    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", json: {} });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
-    toast(`The macOS disk was restored from ${data.restored?.label || backupId}.${data.safety_backup ? " The previous disk is saved as a safety backup." : ""}`, "success", 6500);
-    await refreshOverview({ silent: true });
-    if (state.route === "runtime") {
-      loadVmLogs();
-      loadDoctor({ refresh: true, quiet: true });
-    }
+    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", json: { background: true } });
+    applyBackupsPayload(data);
+    const operation = state.backupsOperation;
+    if (operation && !backupOperationActive(operation)) handleBackupOperationFinished(operation);
   } catch (error) {
     showError(error, "MacRunner could not restore the backup.");
     await loadBackups({ silent: true });
@@ -1305,6 +1415,27 @@ async function restoreBackup(backupId) {
     refreshRuntimeCard();
     refreshRuntimeSetupCard();
     refreshRuntimeLivePanel(true);
+    syncStage(false);
+  }
+}
+
+async function cancelBackupOperation() {
+  if (isBusy("cancel-backup") || !backupOperationActive()) return;
+  setBusy("cancel-backup", true);
+  refreshBackupsDom(true);
+  try {
+    const data = await api("/api/runtime/vm/backups/cancel", { method: "POST", json: {} });
+    applyBackupsPayload(data);
+    const operation = state.backupsOperation;
+    if (operation && !backupOperationActive(operation)) handleBackupOperationFinished(operation);
+  } catch (error) {
+    showError(error, "MacRunner could not cancel the backup or restore.");
+    await loadBackups({ silent: true });
+  } finally {
+    setBusy("cancel-backup", false);
+    refreshBackupsDom(true);
+    ensureBackupsPolling();
+    syncStage(false);
   }
 }
 
@@ -1328,16 +1459,13 @@ function openDeleteBackupDialog(backupId) {
 }
 
 async function deleteBackup(backupId) {
-  if (!backupId || isBusy("delete-backup") || isBusy("create-backup") || isBusy("restore-backup")) return;
+  if (!backupId || isBusy("delete-backup") || isBusy("create-backup") || isBusy("restore-backup") || backupOperationActive()) return;
   setBusy("delete-backup", true);
   closeModal({ force: true });
   refreshBackupsDom(true);
   try {
     const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}`, { method: "DELETE" });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
+    applyBackupsPayload(data);
     toast("VM disk backup deleted.", "success");
   } catch (error) {
     showError(error, "MacRunner could not delete the VM disk backup.");
@@ -3475,6 +3603,9 @@ async function handleDocumentClick(event) {
       break;
     case "confirm-delete-backup":
       deleteBackup(backupId);
+      break;
+    case "cancel-backup":
+      cancelBackupOperation();
       break;
     case "refresh-log":
       loadVmLogs();

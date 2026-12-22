@@ -1,5 +1,6 @@
 """Tests for setup preflight checks, SSH keys, VM disk backups, and new CLI commands."""
 
+import io
 import json
 import shutil
 import subprocess
@@ -7,13 +8,13 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from macrunner import provision, sshkey
-from macrunner.backups import BackupError, VMBackupManager
+from macrunner import cli, provision, sshkey
+from macrunner.backups import BackupError, FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.cli import build_parser
 from macrunner.config import ConfigStore
 from macrunner.library import Library
@@ -189,17 +190,18 @@ class BackupTests(unittest.TestCase):
         backup = manager.create("After release")
         self.assertEqual(backup["label"], "After release")
 
+
     def test_list_does_not_wait_for_slow_backup(self):
         existing = self.manager.create("Existing")
         started = threading.Event()
         release = threading.Event()
         original_copy = VMBackupManager._copy_disk
 
-        def slow_copy(source, destination):
+        def slow_copy(source, destination, **kwargs):
             started.set()
             if not release.wait(5):
                 raise OSError("timed out")
-            original_copy(source, destination)
+            original_copy(source, destination, **kwargs)
 
         result = {}
         errors = []
@@ -223,6 +225,240 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual({item["label"] for item in self.manager.list()}, {"Existing", "Slow copy"})
+
+    def test_backup_free_space_check_blocks_before_copy(self):
+        required = len(self.old_bytes) + FREE_SPACE_MARGIN
+        with mock.patch("macrunner.backups.disk_free_bytes", return_value=required - 1) as free, mock.patch.object(
+            VMBackupManager, "_copy_disk", side_effect=AssertionError("must not copy without free space")
+        ):
+            with self.assertRaises(BackupError) as ctx:
+                self.manager.create("Too large")
+        self.assertEqual(ctx.exception.code, "insufficient_space")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("Not enough free disk space to create this backup", ctx.exception.message)
+        self.assertIn("Free at least", ctx.exception.message)
+        free.assert_called_once()
+        self.assertEqual(self.manager.list(), [])
+        self.assertFalse(self.manager.is_busy())
+        self.assertIsNone(self.manager.operation())
+
+        with mock.patch("macrunner.backups.disk_free_bytes", return_value=required):
+            backup = self.manager.create("Exact fit")
+        self.assertEqual(backup["label"], "Exact fit")
+
+    def test_restore_free_space_includes_safety_backup_and_copy(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"new-disk-data" * 12
+        self.disk.write_bytes(new_bytes)
+        required = len(self.old_bytes) + len(new_bytes) + FREE_SPACE_MARGIN
+        with mock.patch("macrunner.backups.disk_free_bytes", return_value=required - 1):
+            with self.assertRaises(BackupError) as ctx:
+                self.manager.restore(backup["id"])
+        self.assertEqual(ctx.exception.code, "insufficient_space")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("restore this backup and save a safety backup", ctx.exception.message)
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.manager.list()], [backup["id"]])
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        self.assertEqual(list(self.manager.backups_dir.glob(".tmp-*")), [])
+        self.assertFalse(self.manager.is_busy())
+
+    def test_restore_free_space_checks_each_drive_separately(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"new-disk-data" * 12
+        self.disk.write_bytes(new_bytes)
+        safety_required = len(new_bytes) + FREE_SPACE_MARGIN
+        restore_required = len(self.old_bytes) + FREE_SPACE_MARGIN
+
+        def space_key(path):
+            return "backups" if Path(path).name == "backups" else "vm"
+
+        def fake_free(path):
+            return safety_required if Path(path).name == "backups" else restore_required - 1
+
+        with mock.patch.object(VMBackupManager, "_space_key", staticmethod(space_key)):
+            with mock.patch("macrunner.backups.disk_free_bytes", side_effect=fake_free):
+                with self.assertRaises(BackupError) as ctx:
+                    self.manager.restore(backup["id"])
+            self.assertEqual(ctx.exception.code, "insufficient_space")
+            self.assertIn(str(self.disk.parent), ctx.exception.message)
+            self.assertEqual(self.disk.read_bytes(), new_bytes)
+            with mock.patch(
+                "macrunner.backups.disk_free_bytes",
+                side_effect=lambda path: safety_required if Path(path).name == "backups" else restore_required,
+            ):
+                result = self.manager.restore(backup["id"])
+        self.assertEqual(result["restored"]["id"], backup["id"])
+        self.assertEqual(self.disk.read_bytes(), self.old_bytes)
+
+    def test_backup_progress_and_cancel_remove_partial_files(self):
+        started = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def waiting_copy(source, destination, *, progress=None, cancel=None):
+            if progress is not None:
+                progress(0, source.stat().st_size)
+                progress(len(self.old_bytes) // 2, source.stat().st_size)
+            started.set()
+            if cancel is not None:
+                cancel.wait(5)
+            original_copy(source, destination, progress=progress, cancel=cancel)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(waiting_copy)):
+            initial = self.manager.start_create("Cancel me")
+            self.assertEqual(initial["action"], "backup")
+            self.assertTrue(started.wait(5))
+            running = self.manager.operation()
+            self.assertEqual(running["status"], "running")
+            self.assertEqual(running["phase"], "copying")
+            self.assertEqual(running["bytes_done"], len(self.old_bytes) // 2)
+            self.assertEqual(running["bytes_total"], len(self.old_bytes))
+            self.assertAlmostEqual(running["progress"], 0.5)
+            cancelling = self.manager.cancel()
+            self.assertEqual(cancelling["status"], "canceling")
+            self.manager.wait(5)
+        final = self.manager.operation()
+        self.assertEqual(final["status"], "canceled")
+        self.assertIn("No partial backup", final["message"])
+        self.assertEqual(self.manager.list(), [])
+        self.assertEqual(list(self.manager.backups_dir.glob(".tmp-*")), [])
+        self.assertFalse(self.manager.is_busy())
+
+    def test_restore_cancel_keeps_current_disk_and_safety_backup(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"new-disk-data" * 20
+        self.disk.write_bytes(new_bytes)
+        restore_started = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def hooked_copy(source, destination, *, progress=None, cancel=None):
+            if destination.name.endswith(".restore"):
+                if progress is not None:
+                    progress(0, source.stat().st_size)
+                restore_started.set()
+                if cancel is not None:
+                    cancel.wait(5)
+            original_copy(source, destination, progress=progress, cancel=cancel)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(hooked_copy)):
+            self.manager.start_restore(backup["id"])
+            self.assertTrue(restore_started.wait(5))
+            running = self.manager.operation()
+            self.assertEqual(running["action"], "restore")
+            self.assertEqual(running["status"], "running")
+            self.assertEqual(running["phase"], "restoring")
+            self.assertEqual(running["bytes_total"], len(self.old_bytes) + len(new_bytes))
+            self.assertEqual(running["bytes_done"], len(new_bytes))
+            self.assertIsNotNone(running["safety_backup"])
+            safety_id = running["safety_backup"]["id"]
+            self.assertIn(safety_id, [item["id"] for item in self.manager.list()])
+            cancelling = self.manager.cancel()
+            self.assertEqual(cancelling["status"], "canceling")
+            self.manager.wait(5)
+        final = self.manager.operation()
+        self.assertEqual(final["status"], "canceled")
+        self.assertIn("current macOS disk was not changed", final["message"])
+        self.assertIn("safety backup was kept", final["message"])
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        self.assertEqual((self.manager.backups_dir / safety_id / "disk.qcow2").read_bytes(), new_bytes)
+        self.assertEqual({item["id"] for item in self.manager.list()}, {backup["id"], safety_id})
+        self.assertFalse(self.manager.is_busy())
+
+    def test_snapshot_does_not_pair_done_with_stale_backup_list(self):
+        started = threading.Event()
+        release_copy = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def blocking_copy(source, destination, **kwargs):
+            started.set()
+            release_copy.wait(5)
+            original_copy(source, destination)
+
+        list_entered = threading.Event()
+        list_release = threading.Event()
+        original_list = self.manager.list
+
+        def delayed_list():
+            items = original_list()
+            list_entered.set()
+            list_release.wait(5)
+            return items
+
+        results = []
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(blocking_copy)):
+            self.manager.start_create("Race")
+            try:
+                self.assertTrue(started.wait(5))
+                with mock.patch.object(self.manager, "list", side_effect=delayed_list):
+                    reader = threading.Thread(target=lambda: results.append(self.manager.snapshot()))
+                    reader.start()
+                    try:
+                        self.assertTrue(list_entered.wait(5))
+                        release_copy.set()
+                        deadline = time.time() + 5
+                        committed = False
+                        while time.time() < deadline:
+                            if self.manager.backups_dir.is_dir():
+                                committed = any(
+                                    child.is_dir() and not child.name.startswith(".")
+                                    for child in self.manager.backups_dir.iterdir()
+                                )
+                            if committed:
+                                break
+                            time.sleep(0.01)
+                        self.assertTrue(committed)
+                    finally:
+                        list_release.set()
+                        release_copy.set()
+                        reader.join(5)
+            finally:
+                self.manager.wait(5)
+        self.assertFalse(reader.is_alive())
+        first = results[0]
+        self.assertEqual(first["operation"]["status"], "running")
+        self.assertEqual(first["backups"], [])
+        final = self.manager.snapshot()
+        self.assertEqual(final["operation"]["status"], "done")
+        self.assertEqual([item["label"] for item in final["backups"]], ["Race"])
+
+    def test_backup_copy_error_reports_failure_and_cleans_up(self):
+        with mock.patch.object(VMBackupManager, "_copy_disk", side_effect=OSError("disk full")):
+            with self.assertRaises(BackupError) as ctx:
+                self.manager.create("Fails")
+        self.assertEqual(ctx.exception.code, "backup_failed")
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertIn("disk full", ctx.exception.message)
+        state = self.manager.operation()
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["error"]["code"], "backup_failed")
+        self.assertEqual(self.manager.list(), [])
+        self.assertEqual(list(self.manager.backups_dir.glob(".tmp-*")), [])
+
+    def test_restore_copy_error_keeps_target_and_safety_backup(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"new-disk-data" * 12
+        self.disk.write_bytes(new_bytes)
+        original_copy = VMBackupManager._copy_disk
+
+        def failing_restore_copy(source, destination, *, progress=None, cancel=None):
+            if destination.name.endswith(".restore"):
+                raise OSError("restore failed")
+            original_copy(source, destination, progress=progress, cancel=cancel)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(failing_restore_copy)):
+            with self.assertRaises(BackupError) as ctx:
+                self.manager.restore(backup["id"])
+        self.assertEqual(ctx.exception.code, "restore_failed")
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertIn("restore failed", ctx.exception.message)
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        state = self.manager.operation()
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["error"]["code"], "restore_failed")
+        self.assertIsNotNone(state["safety_backup"])
+        self.assertEqual(len(self.manager.list()), 2)
 
 
 class SshKeyTests(unittest.TestCase):
@@ -482,6 +718,7 @@ class PreflightTests(unittest.TestCase):
             gate.release("backup")
         self.assertIsNone(gate.owner())
 
+
     def test_missing_7zip_on_non_windows_stops_before_qemu_resolution(self):
         with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
             provision, "is_windows", return_value=False
@@ -493,7 +730,6 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "sevenzip_missing")
         self.assertIn("7-Zip", ctx.exception.message)
 
-
     def test_windows_missing_7zip_is_not_a_preflight_warning(self):
         self.store.update({"runtime": {"qemu": {"accelerator": "tcg", "memory_mb": 8192, "cpu_cores": 4}}})
         with self._env(find_7zip=None, is_windows=True):
@@ -503,6 +739,53 @@ class PreflightTests(unittest.TestCase):
         sevenzip = next(item for item in preflight["checks"] if item["id"] == "sevenzip")
         self.assertEqual(sevenzip["status"], "ok")
         self.assertIn("downloaded automatically", sevenzip["detail"])
+
+
+class CliBackupTests(unittest.TestCase):
+    def test_wait_vm_backup_prints_progress_and_handles_interrupt(self):
+        class FakeManager:
+            def __init__(self):
+                self.state = {
+                    "id": "op-1",
+                    "action": "backup",
+                    "status": "running",
+                    "phase": "copying",
+                    "message": "Copying the macOS disk...",
+                    "progress": 0.5,
+                    "bytes_done": 50,
+                    "bytes_total": 100,
+                }
+                self.cancelled = False
+
+            def operation(self):
+                return dict(self.state)
+
+            def cancel(self):
+                self.cancelled = True
+                self.state["status"] = "canceling"
+                return dict(self.state)
+
+            def wait(self, timeout=None):
+                self.state = {"action": "backup", "status": "canceled", "message": "Backup was canceled. No partial backup was kept."}
+
+        manager = FakeManager()
+        context = SimpleNamespace(backups=manager)
+        output = io.StringIO()
+
+        def interrupt(_seconds):
+            raise KeyboardInterrupt
+
+        with mock.patch.object(cli.time, "sleep", side_effect=interrupt), redirect_stdout(output):
+            status, final = cli._wait_vm_backup(context, manager.operation(), quiet=False)
+        self.assertEqual(status, "interrupted")
+        self.assertTrue(manager.cancelled)
+        self.assertEqual(final["status"], "canceled")
+        text = output.getvalue()
+        self.assertIn("Copying the macOS disk...", text)
+        self.assertIn("50%", text)
+        self.assertIn("Stopping the VM disk backup...", text)
+        self.assertIn("Backup was canceled", text)
+
 
 class CliParserTests(unittest.TestCase):
     def test_new_commands_parse(self):

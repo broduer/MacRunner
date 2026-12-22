@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from macrunner import provision
+from macrunner.backups import FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.provision import SetupCanceled, VmProvisioner
 from macrunner.server import AppContext, make_server
 
@@ -28,6 +29,8 @@ class ServerTestBase(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.app.backups.cancel()
+            self.app.backups.wait(10)
             self.app.provisioner.cancel()
             self.app.provisioner.wait(10)
         finally:
@@ -735,6 +738,113 @@ class NewFeatureApiTests(ServerTestBase):
             status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {})
         self.assertEqual(status, 409)
         self.assertEqual(data["error"]["code"], "vm_running")
+
+    def test_backup_and_restore_api_free_space_checks(self):
+        disk = self._seed_disk()
+        old_bytes = disk.read_bytes()
+        with mock.patch("macrunner.backups.disk_free_bytes", return_value=len(old_bytes)):
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "No room"})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "insufficient_space")
+        self.assertIn("Not enough free disk space", data["error"]["message"])
+        self.assertEqual(self.app.backups.list(), [])
+
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "Original"})
+        self.assertEqual(status, 200, data)
+        backup = data["backup"]
+        new_bytes = b"QFI\xfb" + b"changed-disk" * 10
+        disk.write_bytes(new_bytes)
+        required = len(old_bytes) + len(new_bytes) + FREE_SPACE_MARGIN
+        with mock.patch("macrunner.backups.disk_free_bytes", return_value=required - 1):
+            status, _headers, data = self.json_request("POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "insufficient_space")
+        self.assertIn("safety backup", data["error"]["message"])
+        self.assertEqual(disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.app.backups.list()], [backup["id"]])
+
+    def test_background_backup_progress_and_cancel_api(self):
+        disk = self._seed_disk()
+        old_bytes = disk.read_bytes()
+        started = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def blocking_copy(source, destination, *, progress=None, cancel=None):
+            if progress is not None:
+                progress(1, source.stat().st_size)
+            started.set()
+            if cancel is not None:
+                cancel.wait(5)
+            original_copy(source, destination, progress=progress, cancel=cancel)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(blocking_copy)):
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/vm/backups", {"label": "Slow backup", "background": True}
+            )
+            self.assertEqual(status, 202, data)
+            self.assertEqual(data["operation"]["action"], "backup")
+            self.assertTrue(started.wait(5))
+
+            status, _headers, data = self.json_request("GET", "/api/runtime/vm/backups")
+            self.assertEqual(status, 200)
+            operation = data["operation"]
+            self.assertEqual(operation["status"], "running")
+            self.assertEqual(operation["action"], "backup")
+            self.assertEqual(operation["label"], "Slow backup")
+            self.assertEqual(operation["bytes_done"], 1)
+            self.assertEqual(operation["bytes_total"], len(old_bytes))
+            self.assertGreater(operation["progress"], 0)
+            self.assertEqual(data["backups"], [])
+
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups/cancel", {})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["canceled"])
+            self.assertIn(data["operation"]["status"], ("canceling", "canceled"))
+            self.assertEqual(data["backups"], [])
+
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                status, _headers, data = self.json_request("GET", "/api/runtime/vm/backups")
+                operation = data["operation"]
+                if operation["status"] not in ("running", "canceling"):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(operation["status"], "canceled")
+            self.assertEqual(data["backups"], [])
+            self.app.backups.wait(5)
+            self.assertFalse(self.app.backups.is_busy())
+            self.assertEqual(list(self.app.backups.backups_dir.glob(".tmp-*")), [])
+
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups/cancel", {})
+            self.assertEqual(status, 200)
+            self.assertFalse(data["canceled"])
+            self.assertIn("backups", data)
+            self.assertIn("total_bytes", data)
+
+    def test_background_restore_api_flow(self):
+        disk = self._seed_disk()
+        old_bytes = disk.read_bytes()
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "Original"})
+        self.assertEqual(status, 200, data)
+        backup = data["backup"]
+        disk.write_bytes(b"QFI\xfb" + b"changed-disk" * 10)
+        status, _headers, data = self.json_request(
+            "POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {"background": True}
+        )
+        self.assertEqual(status, 202, data)
+        self.assertEqual(data["operation"]["action"], "restore")
+        self.app.backups.wait(5)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status, _headers, data = self.json_request("GET", "/api/runtime/vm/backups")
+            if data["operation"]["status"] not in ("running", "canceling"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(data["operation"]["status"], "done")
+        self.assertEqual(data["operation"]["restored"]["id"], backup["id"])
+        self.assertTrue(data["operation"]["safety_backup"]["automatic"])
+        self.assertEqual(disk.read_bytes(), old_bytes)
+        self.assertEqual(len(data["backups"]), 2)
 
     def test_ssh_key_api_updates_settings(self):
         key_path = str(self.data_dir / "ssh" / "macrunner_ed25519")

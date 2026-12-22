@@ -339,6 +339,67 @@ def _cmd_vm_setup_status(context: AppContext, args: argparse.Namespace) -> int:
     return 0 if state["ready"] else 1
 
 
+def _vm_backup_progress_line(state: dict[str, Any]) -> str:
+    message = state.get("message") or "Working..."
+    total = int(state.get("bytes_total") or 0)
+    done = int(state.get("bytes_done") or 0)
+    percent = int(round(float(state.get("progress") or 0) * 100))
+    if total > 0:
+        return f"{message} {percent}% ({format_bytes(done)} of {format_bytes(total)})"
+    return f"{message} {percent}%"
+
+
+def _wait_vm_backup(context: AppContext, initial: dict[str, Any], *, quiet: bool) -> tuple[str, dict[str, Any]]:
+    manager = context.backups
+    state = initial
+    last_bucket: Any = None
+    try:
+        while True:
+            state = manager.operation() or state
+            status = state.get("status")
+            if status not in ("running", "canceling"):
+                return status or "error", state
+            if not quiet:
+                percent = int(round(float(state.get("progress") or 0) * 100))
+                bucket = (state.get("phase"), status, percent // 10)
+                if bucket != last_bucket:
+                    last_bucket = bucket
+                    print(f"  {_vm_backup_progress_line(state)}", flush=True)
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        action_kind = state.get("action") or "backup"
+        action_label = "backup" if action_kind == "backup" else "restore"
+        if not quiet:
+            print(f"\nStopping the VM disk {action_label}...", flush=True)
+        manager.cancel()
+        manager.wait(30)
+        final = manager.operation() or state
+        if final.get("status") == "done":
+            return "done", final
+        if quiet:
+            print(json.dumps({"ok": False, "canceled": True, "operation": final}, indent=2, ensure_ascii=False))
+        else:
+            print(final.get("message") or f"VM disk {action_label} canceled.", flush=True)
+        return "interrupted", final
+
+
+def _vm_backup_failure(state: dict[str, Any], *, as_json: bool, action: str) -> int:
+    error = state.get("error") or {}
+    message = error.get("message") or state.get("message") or f"MacRunner could not {action} the VM disk backup."
+    if as_json:
+        code = error.get("code") or ("backup_failed" if action == "create" else "restore_failed")
+        print(
+            json.dumps(
+                {"ok": False, "canceled": state.get("status") == "canceled", "error": {"code": code, "message": message}, "operation": state},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    _print_error(message)
+    return 1
+
+
 def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
     action = args.backup_command
     if action == "list":
@@ -355,7 +416,13 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
             print(f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  {item.get('created_at') or ''}")
         return 0
     if action == "create":
-        backup = context.backups.create(getattr(args, "label", None))
+        state = context.backups.start_create(getattr(args, "label", None))
+        status, state = _wait_vm_backup(context, state, quiet=args.json)
+        if status == "interrupted":
+            return 130
+        if status != "done":
+            return _vm_backup_failure(state, as_json=args.json, action="create")
+        backup = state.get("backup") or {}
         if args.json:
             print(json.dumps({"ok": True, "backup": backup, **context.backups_payload()}, indent=2, ensure_ascii=False))
             return 0
@@ -363,7 +430,13 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
         print(f"Folder: {context.backups.backups_dir / backup['id']}")
         return 0
     if action == "restore":
-        result = context.backups.restore(args.id)
+        state = context.backups.start_restore(args.id)
+        status, state = _wait_vm_backup(context, state, quiet=args.json)
+        if status == "interrupted":
+            return 130
+        if status != "done":
+            return _vm_backup_failure(state, as_json=args.json, action="restore")
+        result = {"restored": state.get("restored"), "safety_backup": state.get("safety_backup")}
         if args.json:
             print(json.dumps({"ok": True, **result, **context.backups_payload()}, indent=2, ensure_ascii=False))
             return 0
@@ -491,11 +564,11 @@ def build_parser() -> argparse.ArgumentParser:
     backup_list = backup_sub.add_parser("list", help="List VM disk backups")
     backup_list.add_argument("--json", action="store_true", help="Print JSON")
     backup_list.set_defaults(func=cmd_vm)
-    backup_create = backup_sub.add_parser("create", help="Copy the stopped macOS disk to a new backup")
+    backup_create = backup_sub.add_parser("create", help="Copy the stopped macOS disk to a new backup (Ctrl+C cancels)")
     backup_create.add_argument("--label", default=None, help="Backup name (default: current date and time)")
     backup_create.add_argument("--json", action="store_true", help="Print JSON")
     backup_create.set_defaults(func=cmd_vm)
-    backup_restore = backup_sub.add_parser("restore", help="Replace the stopped macOS disk with a backup")
+    backup_restore = backup_sub.add_parser("restore", help="Replace the stopped macOS disk with a backup (Ctrl+C cancels)")
     backup_restore.add_argument("id", help="Backup ID from `macrunner vm backup list`")
     backup_restore.add_argument("--json", action="store_true", help="Print JSON")
     backup_restore.set_defaults(func=cmd_vm)
