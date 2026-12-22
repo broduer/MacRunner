@@ -82,6 +82,8 @@ macrunner vm setup --macos sequoia --disk-gb 96
 macrunner vm setup-status
 ```
 
+The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
+
 ### What each step does
 
 | Step | What MacRunner does | Where files go |
@@ -223,6 +225,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
     recovery.json        macOS version, product ID, verification state
     macOS.qcow2          the macOS disk (your data)
     setup_state.json     setup progress and recent log lines
+    operation.lock       shared VM operation lock for the app and terminal commands
     backups\
       <backup-id>\
         disk.qcow2       copy of the macOS disk

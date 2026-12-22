@@ -366,7 +366,9 @@ class RuntimeManager:
             owner = self.gate.owner()
             if owner in ("backup", "restore"):
                 raise AppError("A VM disk backup or restore is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
-            raise AppError("The VM is busy with another action. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
+            if owner == "setup":
+                raise AppError("VM setup is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
+            raise AppError("The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
         try:
             result = self.qemu.start(self.config_store.load())
             self.invalidate()

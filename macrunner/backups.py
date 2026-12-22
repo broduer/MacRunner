@@ -283,8 +283,12 @@ class VMBackupManager:
                 f"A VM disk backup or restore is already running. Wait for it to finish before you {action}.",
                 code="backup_busy",
             )
+        if owner == "setup":
+            return BackupError(f"VM setup is running. Wait for it to finish before you {action}.", code="vm_setup_busy")
+        if owner == "vm-start":
+            return BackupError(f"The VM is starting. Wait for it to finish before you {action}.", code="vm_busy")
         return BackupError(
-            f"The VM is busy. Wait for the current VM action to finish before you {action}.",
+            f"The VM is busy with another action in MacRunner or a terminal. Wait for the current VM action to finish before you {action}.",
             code="vm_busy",
         )
 
@@ -443,7 +447,12 @@ class VMBackupManager:
         """Remove interrupted backup and restore staging files when it is safe."""
         if not self._op_lock.acquire(blocking=False):
             return
+        gate_acquired = False
         try:
+            if self.gate is not None:
+                if not self.gate.acquire("cleanup"):
+                    return
+                gate_acquired = True
             cfg = self.config_store.load()
             try:
                 vm_running = self.qemu is not None and bool(self.qemu.status(cfg).get("running"))
@@ -452,6 +461,8 @@ class VMBackupManager:
             setup_running = self.provisioner is not None and bool(self.provisioner.is_running())
             self._cleanup_staging(cfg, restore_temp=not (vm_running or setup_running))
         finally:
+            if gate_acquired:
+                self._release_gate("cleanup")
             self._end_operation()
 
     def _create_backup(
@@ -513,9 +524,11 @@ class VMBackupManager:
         self._begin_operation("create a backup")
         gate_acquired = False
         try:
+            clean = _clean_label(label, time.strftime("Backup %Y-%m-%d %H:%M"))
+            self._acquire_gate("backup", "create a backup")
+            gate_acquired = True
             cfg = self.config_store.load()
             self._ensure_stopped(cfg, "create a backup")
-            clean = _clean_label(label, time.strftime("Backup %Y-%m-%d %H:%M"))
             disk, q = self._configured_disk(cfg)
             if not disk.is_file():
                 raise BackupError(
@@ -526,8 +539,6 @@ class VMBackupManager:
                 size = disk.stat().st_size
             except OSError as exc:
                 raise BackupError(f"MacRunner could not read the macOS disk: {exc}", code="disk_missing") from None
-            self._acquire_gate("backup", "create a backup")
-            gate_acquired = True
             self._cleanup_staging(cfg, restore_temp=True)
             self._check_free_space([("create this backup", self.backups_dir, size)])
             self._reset_operation("backup", clean, bytes_total=size, message="Preparing the backup...")
@@ -551,6 +562,8 @@ class VMBackupManager:
         self._begin_operation("restore a backup")
         gate_acquired = False
         try:
+            self._acquire_gate("restore", "restore a backup")
+            gate_acquired = True
             cfg = self.config_store.load()
             self._ensure_stopped(cfg, "restore a backup")
             _folder, source_disk, meta = self._load_backup(backup_id)
@@ -561,8 +574,6 @@ class VMBackupManager:
                     f"This backup uses {meta['disk_format']} format, but Runtime settings use {current_format}. Change Disk format to {meta['disk_format']} before you restore this backup.",
                     code="disk_format_mismatch",
                 )
-            self._acquire_gate("restore", "restore a backup")
-            gate_acquired = True
             self._cleanup_staging(cfg, restore_temp=True)
             target_exists = target.is_file()
             safety_size = 0
@@ -681,31 +692,29 @@ class VMBackupManager:
         error: AppError | None = None
         canceled = False
         try:
-            self._check_cancel(prepared["cancel"])
-            if action == "backup":
-                result_fields = {"backup": self._run_create(prepared)}
-            else:
-                result = self._run_restore(prepared)
-                result_fields = {"restored": result["restored"], "safety_backup": result["safety_backup"]}
-        except _BackupCanceled:
-            canceled = True
-        except AppError as exc:
-            error = exc
-        except OSError as exc:
-            code = "backup_failed" if action == "backup" else "restore_failed"
-            verb = "create the backup" if action == "backup" else "restore the backup"
-            error = BackupError(f"MacRunner could not {verb}: {exc}", code=code, status=500)
-        except Exception as exc:
-            LOG.exception("Unexpected VM disk %s error", action)
-            code = "backup_failed" if action == "backup" else "restore_failed"
-            error = BackupError(
-                f"MacRunner hit an unexpected problem during the VM disk {action}: {truncate(str(exc), 240)}",
-                code=code,
-                status=500,
-            )
-        finally:
-            self._release_gate(owner)
-        try:
+            try:
+                self._check_cancel(prepared["cancel"])
+                if action == "backup":
+                    result_fields = {"backup": self._run_create(prepared)}
+                else:
+                    result = self._run_restore(prepared)
+                    result_fields = {"restored": result["restored"], "safety_backup": result["safety_backup"]}
+            except _BackupCanceled:
+                canceled = True
+            except AppError as exc:
+                error = exc
+            except OSError as exc:
+                code = "backup_failed" if action == "backup" else "restore_failed"
+                verb = "create the backup" if action == "backup" else "restore the backup"
+                error = BackupError(f"MacRunner could not {verb}: {exc}", code=code, status=500)
+            except Exception as exc:
+                LOG.exception("Unexpected VM disk %s error", action)
+                code = "backup_failed" if action == "backup" else "restore_failed"
+                error = BackupError(
+                    f"MacRunner hit an unexpected problem during the VM disk {action}: {truncate(str(exc), 240)}",
+                    code=code,
+                    status=500,
+                )
             if canceled:
                 message = self._finish_canceled()
                 outcome.update({"status": "canceled", "message": message, "error": None, "fields": {}})
@@ -727,6 +736,7 @@ class VMBackupManager:
                 self._finish_done(**result_fields)
                 outcome.update({"status": "done", "error": None, "fields": result_fields})
         finally:
+            self._release_gate(owner)
             self._end_operation()
 
     def _launch(self, prepared: dict[str, Any]) -> threading.Thread:
@@ -737,10 +747,15 @@ class VMBackupManager:
         try:
             thread.start()
         except BaseException:
-            self._release_gate(prepared["owner"])
             code = "backup_failed" if action == "backup" else "restore_failed"
-            self._finish_error(BackupError("MacRunner could not start the background task.", code=code, status=500))
-            self._end_operation()
+            try:
+                with self._state_lock:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._finish_error(BackupError("MacRunner could not start the background task.", code=code, status=500))
+            finally:
+                self._release_gate(prepared["owner"])
+                self._end_operation()
             raise
         return thread
 
@@ -822,7 +837,12 @@ class VMBackupManager:
                 "A VM disk backup or restore is already running. Wait for it to finish before you delete a backup.",
                 code="backup_busy",
             )
+        gate_acquired = False
         try:
+            if self.gate is not None:
+                if not self.gate.acquire("backup"):
+                    raise self._busy_error("delete a backup")
+                gate_acquired = True
             folder, _disk, meta = self._load_backup(backup_id)
             try:
                 shutil.rmtree(folder)
@@ -830,6 +850,8 @@ class VMBackupManager:
                 raise BackupError(f"MacRunner could not delete the backup: {exc}", code="backup_delete_failed", status=500) from None
             return meta
         finally:
+            if gate_acquired:
+                self._release_gate("backup")
             self._end_operation()
 
     def total_bytes(self) -> int:

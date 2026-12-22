@@ -70,6 +70,8 @@ In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtim
 
 The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle.
 
+The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
+
 - **Progress and cancel:** The Runtime card shows a progress bar, bytes copied, and a **Cancel** button while a backup or restore runs. Cancel stops the copy and removes temporary files. `macrunner vm backup create` and `macrunner vm backup restore` show progress on the command line; press Ctrl+C to cancel safely.
 - **Free-space checks:** Before a copy starts, MacRunner checks free space on the drive that holds the target. A restore checks for both the automatic safety backup and the temporary restore copy. If space is low, MacRunner stops before it changes the disk and shows how much space is needed and free.
 - **Restore** replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. If you cancel a restore, the current disk is not changed and a completed safety backup is kept. The disk format must match the backup. A full backup can be large because it copies the whole disk.
@@ -120,6 +122,7 @@ python -m macrunner vm setup
 | Installed apps | `%LOCALAPPDATA%\MacRunner\apps` |
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
+| VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |
@@ -140,7 +143,7 @@ Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated 
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

@@ -216,7 +216,7 @@ class AppContext:
         self.library = Library(self.data_dir)
         self.installer = Installer(self.library, self.data_dir)
         self.qemu = QemuManager(self.data_dir, self.config_store)
-        self.vm_gate = OperationGate()
+        self.vm_gate = OperationGate(self.data_dir)
         self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu, gate=self.vm_gate)
         self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner, gate=self.vm_gate)
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)

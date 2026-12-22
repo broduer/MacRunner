@@ -488,24 +488,32 @@ class VmProvisioner:
         with self._lock:
             if self._state.get("status") in ACTIVE_STATUSES:
                 raise VmProvisionError("The macOS VM setup is already running.", code="vm_setup_busy", status=409)
-            if self.qemu is not None and self.qemu.status().get("running"):
-                raise VmProvisionError(
-                    "The macOS VM is running. Stop the VM first, then run setup again. Setup never changes VM files while macOS is using them.",
-                    code="vm_running",
-                    status=409,
-                )
             version, disk = self._validate(macos_version, disk_gb)
-            preflight = self._preflight(self.config_store.load())
-            if not preflight["ok"]:
-                blockers = [f"{check['detail']} {check['fix']}".strip() for check in preflight["checks"] if check["status"] == "fail"]
-                raise VmProvisionError("MacRunner cannot start setup. " + " ".join(blockers), code="preflight_failed", status=409)
-            info = MACOS_VERSIONS[version]
             if self.gate is not None and not self.gate.acquire("setup"):
                 owner = self.gate.owner()
                 if owner in ("backup", "restore"):
                     raise VmProvisionError("A VM disk backup or restore is running. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
-                raise VmProvisionError("The VM is busy with another action. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "vm-start":
+                    raise VmProvisionError("The VM is starting. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "setup":
+                    raise VmProvisionError("VM setup is already running in MacRunner or a terminal. Wait for it to finish.", code="vm_busy", status=409)
+                raise VmProvisionError(
+                    "The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then run setup again.",
+                    code="vm_busy",
+                    status=409,
+                )
             try:
+                if self.qemu is not None and self.qemu.status().get("running"):
+                    raise VmProvisionError(
+                        "The macOS VM is running. Stop the VM first, then run setup again. Setup never changes VM files while macOS is using them.",
+                        code="vm_running",
+                        status=409,
+                    )
+                preflight = self._preflight(self.config_store.load())
+                if not preflight["ok"]:
+                    blockers = [f"{check['detail']} {check['fix']}".strip() for check in preflight["checks"] if check["status"] == "fail"]
+                    raise VmProvisionError("MacRunner cannot start setup. " + " ".join(blockers), code="preflight_failed", status=409)
+                info = MACOS_VERSIONS[version]
                 self._cancel = threading.Event()
                 state = _empty_state()
                 state.update(
@@ -524,15 +532,31 @@ class VmProvisioner:
                 self._state = state
                 self._last_save = 0.0
                 self._save()
-            finally:
-                if self.gate is not None:
-                    self.gate.release("setup")
+            except BaseException:
+                self._release_setup_gate()
+                raise
         return {"macos_version": version, "disk_gb": disk, "force": bool(force)}
+
+    def _release_setup_gate(self) -> None:
+        if self.gate is not None:
+            self.gate.release("setup")
 
     def start(self, macos_version: str = DEFAULT_MACOS_VERSION, disk_gb: int = DEFAULT_DISK_GB, force: bool = False) -> dict[str, Any]:
         options = self._prepare(macos_version, disk_gb, force)
-        self._thread = threading.Thread(target=self._run_thread, args=(options,), name="macrunner-vm-setup", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run_thread, args=(options,), name="macrunner-vm-setup", daemon=True)
+        with self._lock:
+            self._thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            try:
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._finish_error("internal_error", "MacRunner could not start the background setup task.")
+            finally:
+                self._release_setup_gate()
+            raise
         return self.status()
 
     def run_sync(self, macos_version: str = DEFAULT_MACOS_VERSION, disk_gb: int = DEFAULT_DISK_GB, force: bool = False) -> dict[str, Any]:
@@ -564,6 +588,7 @@ class VmProvisioner:
             with self._lock:
                 if self._thread is threading.current_thread():
                     self._thread = None
+            self._release_setup_gate()
 
     def _run(self, options: dict[str, Any]) -> None:
         macos_version = options["macos_version"]

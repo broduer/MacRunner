@@ -2,8 +2,10 @@
 
 import io
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,7 +20,7 @@ from macrunner.backups import BackupError, FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.cli import build_parser
 from macrunner.config import ConfigStore
 from macrunner.library import Library
-from macrunner.provision import VmProvisioner, VmProvisionError
+from macrunner.provision import SetupCanceled, VmProvisioner, VmProvisionError
 from macrunner.qemu import QemuManager
 from macrunner.runtime import RuntimeManager
 from macrunner.util import AppError, OperationGate
@@ -30,6 +32,112 @@ class FakeProvisioner:
 
     def is_running(self) -> bool:
         return self.running
+
+
+class OperationGateTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._procs: list[subprocess.Popen[str]] = []
+
+    def tearDown(self):
+        for proc in self._procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _env() -> dict[str, str]:
+        env = os.environ.copy()
+        root = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+        return env
+
+    def _spawn_holder(self, owner: str) -> subprocess.Popen[str]:
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from macrunner.util import OperationGate\n"
+            "gate = OperationGate(Path(sys.argv[1]))\n"
+            "if not gate.acquire(sys.argv[2]):\n"
+            "    print('busy', flush=True)\n"
+            "    raise SystemExit(2)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, str(self.root), owner],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        self._procs.append(proc)
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        if line != "ready":
+            detail = proc.stderr.read() if proc.stderr is not None else ""
+            proc.kill()
+            proc.wait(timeout=5)
+            self.fail(f"lock holder did not start: {line!r} {detail}")
+        return proc
+
+    def test_in_memory_gate_keeps_existing_behavior(self):
+        gate = OperationGate()
+        self.assertIsNone(gate.owner())
+        self.assertTrue(gate.acquire("backup"))
+        self.assertFalse(gate.acquire("restore"))
+        self.assertEqual(gate.owner(), "backup")
+        gate.release("restore")
+        self.assertEqual(gate.owner(), "backup")
+        gate.release("backup")
+        self.assertIsNone(gate.owner())
+
+    def test_file_gate_is_shared_by_two_gate_instances(self):
+        first = OperationGate(self.root)
+        second = OperationGate(self.root)
+        self.assertEqual(first.lock_path, self.root / "vm" / "operation.lock")
+        self.assertTrue(first.acquire("backup"))
+        self.assertFalse(second.acquire("restore"))
+        self.assertEqual(second.owner(), "backup")
+        first.release("backup")
+        self.assertIsNone(second.owner())
+        self.assertTrue(second.acquire("restore"))
+        self.assertEqual(first.owner(), "restore")
+        second.release("restore")
+        self.assertIsNone(first.owner())
+
+    def test_cross_process_lock_blocks_terminal_start_and_releases_on_exit(self):
+        proc = self._spawn_holder("backup")
+        other = OperationGate(self.root)
+        self.assertFalse(other.acquire("setup"))
+        self.assertEqual(other.owner(), "backup")
+        result = subprocess.run(
+            [sys.executable, "-m", "macrunner", "vm", "start"],
+            env={**self._env(), "MACRUNNER_HOME": str(self.root)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("A VM disk backup or restore is running", result.stderr)
+        proc.kill()
+        proc.wait(timeout=5)
+        acquired = False
+        for _ in range(100):
+            if other.acquire("setup"):
+                acquired = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(acquired)
+        self.assertEqual(other.owner(), "setup")
+        other.release("setup")
+        self.assertIsNone(other.owner())
+        self.assertTrue((self.root / "vm" / "operation.lock").is_file())
 
 
 class BackupTests(unittest.TestCase):
@@ -190,6 +298,207 @@ class BackupTests(unittest.TestCase):
         backup = manager.create("After release")
         self.assertEqual(backup["label"], "After release")
 
+    def test_backup_holds_shared_lock_across_gate_instances(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        other = OperationGate(self.root)
+        started = threading.Event()
+        release = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def blocking_copy(source, destination, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise OSError("timed out")
+            original_copy(source, destination, **kwargs)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(blocking_copy)):
+            try:
+                manager.start_create("Locked backup")
+                self.assertTrue(started.wait(5))
+                self.assertEqual(gate.owner(), "backup")
+                self.assertEqual(other.owner(), "backup")
+                self.assertFalse(other.acquire("setup"))
+                runtime = RuntimeManager(self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=other)
+                with self.assertRaises(AppError) as ctx:
+                    runtime.start_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+                other_manager = VMBackupManager(
+                    self.root, self.store, self.qemu, provisioner=self.provisioner, gate=OperationGate(self.root)
+                )
+                with self.assertRaises(BackupError) as ctx:
+                    other_manager.create("Blocked")
+                self.assertEqual(ctx.exception.code, "backup_busy")
+            finally:
+                release.set()
+                manager.wait(5)
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("restore"))
+        other.release("restore")
+
+    def test_restore_holds_shared_lock_and_cancel_releases_it(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        backup = manager.create("Original")
+        other = OperationGate(self.root)
+        started = threading.Event()
+        original_copy = VMBackupManager._copy_disk
+
+        def blocking_copy(source, destination, *, progress=None, cancel=None):
+            if destination.name.endswith(".restore"):
+                started.set()
+                if cancel is not None:
+                    cancel.wait(5)
+            return original_copy(source, destination, progress=progress, cancel=cancel)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(blocking_copy)):
+            try:
+                manager.start_restore(backup["id"])
+                self.assertTrue(started.wait(5))
+                self.assertEqual(gate.owner(), "restore")
+                self.assertEqual(other.owner(), "restore")
+                self.assertFalse(other.acquire("setup"))
+                runtime = RuntimeManager(self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=other)
+                with self.assertRaises(AppError) as ctx:
+                    runtime.start_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+                manager.cancel()
+                manager.wait(5)
+            finally:
+                manager.wait(5)
+        self.assertEqual(manager.operation()["status"], "canceled")
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("backup"))
+        other.release("backup")
+
+    def test_cleanup_and_remove_respect_shared_lock(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        backup = manager.create("Existing")
+        stale_backup = manager.backups_dir / ".tmp-stale"
+        stale_backup.mkdir(parents=True)
+        restore_temp = self.disk.with_name(self.disk.name + ".restore")
+        restore_temp.write_bytes(b"partial restore")
+        other = OperationGate(self.root)
+        self.assertTrue(other.acquire("restore"))
+        try:
+            manager.cleanup_stale()
+            self.assertTrue(stale_backup.exists())
+            self.assertTrue(restore_temp.exists())
+            with self.assertRaises(BackupError) as ctx:
+                manager.remove(backup["id"])
+            self.assertEqual(ctx.exception.code, "backup_busy")
+            self.assertTrue((manager.backups_dir / backup["id"]).exists())
+        finally:
+            other.release("restore")
+        self.assertIsNone(other.owner())
+        manager.cleanup_stale()
+        self.assertFalse(stale_backup.exists())
+        self.assertFalse(restore_temp.exists())
+        self.assertEqual(manager.remove(backup["id"])["id"], backup["id"])
+
+    def test_vm_start_holds_shared_lock_during_start(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        runtime = RuntimeManager(self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=gate)
+        entered = threading.Event()
+        release = threading.Event()
+        results = []
+        errors = []
+
+        def blocking_start(cfg):
+            entered.set()
+            if not release.wait(5):
+                raise OSError("timed out")
+            return {"pid": 123, "already_running": False, "log_path": "fake.log"}
+
+        def run_start():
+            try:
+                results.append(runtime.start_vm())
+            except Exception as exc:  # pragma: no cover - test failure detail
+                errors.append(exc)
+
+        with mock.patch.object(self.qemu, "start", blocking_start):
+            thread = threading.Thread(target=run_start)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(gate.owner(), "vm-start")
+                self.assertEqual(other.owner(), "vm-start")
+                self.assertFalse(other.acquire("backup"))
+                other_runtime = RuntimeManager(
+                    self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=other
+                )
+                with self.assertRaises(AppError) as ctx:
+                    other_runtime.start_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("setup"))
+        other.release("setup")
+
+    def test_backup_and_restore_check_vm_status_while_holding_lock(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        other = OperationGate(self.root)
+        seen = []
+
+        def fake_status(cfg=None):
+            seen.append(other.owner())
+            return {"running": False}
+
+        with mock.patch.object(self.qemu, "status", fake_status):
+            backup = manager.create("Ordered")
+            manager.restore(backup["id"])
+        self.assertEqual(seen, ["backup", "restore"])
+        self.assertIsNone(other.owner())
+
+    def test_worker_finalizes_state_before_releasing_lock(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        other = OperationGate(self.root)
+        statuses = []
+        original_release = gate.release
+
+        def record_release(owner):
+            operation = manager.operation()
+            statuses.append(operation["status"] if operation else None)
+            original_release(owner)
+
+        with mock.patch.object(gate, "release", side_effect=record_release):
+            manager.create("Ordered release")
+        self.assertEqual(statuses, ["done"])
+        self.assertEqual(manager.operation()["status"], "done")
+        self.assertIsNone(other.owner())
+
+    def test_background_thread_start_failure_finalizes_before_release(self):
+        gate = OperationGate(self.root)
+        manager = VMBackupManager(self.root, self.store, self.qemu, provisioner=self.provisioner, gate=gate)
+        other = OperationGate(self.root)
+        statuses = []
+        original_release = gate.release
+
+        def record_release(owner):
+            operation = manager.operation()
+            statuses.append(operation["status"] if operation else None)
+            original_release(owner)
+
+        with mock.patch.object(gate, "release", side_effect=record_release), mock.patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("thread failed")
+        ):
+            with self.assertRaises(RuntimeError):
+                manager.start_create("Thread fail")
+        self.assertEqual(statuses, ["error"])
+        self.assertEqual(manager.operation()["status"], "error")
+        self.assertFalse(manager.is_busy())
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("vm-start"))
+        other.release("vm-start")
 
     def test_list_does_not_wait_for_slow_backup(self):
         existing = self.manager.create("Existing")
@@ -718,6 +1027,104 @@ class PreflightTests(unittest.TestCase):
             gate.release("backup")
         self.assertIsNone(gate.owner())
 
+    def test_setup_holds_shared_lock_until_worker_stops(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        prov = VmProvisioner(self.root, self.store, gate=gate)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_ensure_qemu(self, force):
+            entered.set()
+            while not release.is_set():
+                if self._cancel.wait(0.02):
+                    raise SetupCanceled()
+            return {"qemu_dir": str(self.qemu_dir), "qemu_path": "", "qemu_img": "", "message": "fake"}
+
+        with self._env(), mock.patch.object(VmProvisioner, "_ensure_qemu", blocking_ensure_qemu):
+            try:
+                started = prov.start("sonoma", 80, False)
+                self.assertEqual(started["status"], "running")
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(gate.owner(), "setup")
+                self.assertEqual(other.owner(), "setup")
+                self.assertFalse(other.acquire("vm-start"))
+                with self.assertRaises(VmProvisionError) as ctx:
+                    prov.start("sequoia", 64, False)
+                self.assertEqual(ctx.exception.code, "vm_setup_busy")
+                runtime = RuntimeManager(
+                    self.store, Library(self.root), QemuManager(self.root, self.store), self.root, provisioner=prov, gate=other
+                )
+                with self.assertRaises(AppError) as ctx:
+                    runtime.start_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+                self.assertIn("VM setup is running", ctx.exception.message)
+                prov.cancel()
+                prov.wait(5)
+            finally:
+                release.set()
+                prov.wait(5)
+        self.assertEqual(prov.status()["status"], "canceled")
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("vm-start"))
+        other.release("vm-start")
+
+    def test_setup_checks_vm_status_while_holding_lock(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        seen = []
+
+        class FakeQemu:
+            def status(inner_self, cfg=None):
+                seen.append(other.owner())
+                return {"running": False}
+
+        prov = VmProvisioner(self.root, self.store, qemu=FakeQemu(), gate=gate)
+        with self._env(), mock.patch.object(
+            VmProvisioner, "_ensure_qemu", side_effect=VmProvisionError("QEMU failed.", code="qemu_failed", status=500)
+        ):
+            status = prov.run_sync("sonoma", 80, False)
+        self.assertEqual(seen, ["setup"])
+        self.assertEqual(status["status"], "error")
+        self.assertIsNone(other.owner())
+
+    def test_setup_thread_start_failure_finalizes_before_lock_release(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        prov = VmProvisioner(self.root, self.store, gate=gate)
+        statuses = []
+        original_release = gate.release
+
+        def record_release(owner):
+            statuses.append(prov.status()["status"])
+            original_release(owner)
+
+        with self._env(), mock.patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("thread failed")
+        ), mock.patch.object(gate, "release", side_effect=record_release):
+            with self.assertRaises(RuntimeError):
+                prov.start("sonoma", 80, False)
+        self.assertEqual(statuses, ["error"])
+        status = prov.status()
+        self.assertEqual(status["status"], "error")
+        self.assertEqual(status["error"]["code"], "internal_error")
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("vm-start"))
+        other.release("vm-start")
+
+    def test_setup_releases_shared_lock_after_sync_failure(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        prov = VmProvisioner(self.root, self.store, gate=gate)
+        with self._env(), mock.patch.object(
+            VmProvisioner, "_ensure_qemu", side_effect=VmProvisionError("QEMU failed.", code="qemu_failed", status=500)
+        ):
+            status = prov.run_sync("sonoma", 80, False)
+        self.assertEqual(status["status"], "error")
+        self.assertEqual(status["error"]["code"], "qemu_failed")
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("backup"))
+        other.release("backup")
 
     def test_missing_7zip_on_non_windows_stops_before_qemu_resolution(self):
         with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
