@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .config import ConfigError, ConfigStore, DEFAULT_CPU_MODEL
-from .dmg import find_7zip
+from .dmg import find_7zip, managed_7zip_dir
 from .macrecovery import RecoveryError, fetch_recovery_image, request_image_info
 from .opencore import build_opencore_image, build_ovmf_vars
 from .qemu import find_qemu, inspect_vm_files
@@ -54,6 +54,15 @@ QEMU_FALLBACK = {
     "label": "QEMU for Windows (build 20261218)",
 }
 QEMU_EXTRACT_PATTERNS = ("qemu-system-x86_64.exe", "qemu-img.exe", "*.dll", "share/*")
+SEVENZIP_RELEASE = {
+    "version": "26.06",
+    "filename": "7z2606-x64.msi",
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi",
+    "fallback_url": "https://www.7-zip.org/a/7z2606-x64.msi",
+    "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
+    "size": 2003456,
+    "label": "7-Zip 26.06 (64-bit)",
+}
 OPENCORE_VERSION = "1.0.8"
 
 ARTIFACTS: tuple[dict[str, str], ...] = (
@@ -415,16 +424,23 @@ class VmProvisioner:
                     "Set Accelerator in Runtime settings to match this PC, or use a Remote Mac instead.",
                 )
 
-        sevenzip = find_7zip()
+        sevenzip = find_7zip(self.data_dir)
         if sevenzip:
             add("sevenzip", "7-Zip", "ok", sevenzip)
+        elif is_windows():
+            add(
+                "sevenzip",
+                "7-Zip",
+                "ok",
+                f"{SEVENZIP_RELEASE['label']} will be downloaded automatically during setup.",
+            )
         else:
             add(
                 "sevenzip",
                 "7-Zip",
                 "warn",
                 "7-Zip was not found. MacRunner needs it to unpack QEMU and read DMG files on Windows.",
-                "Install 7-Zip from 7-zip.org (or run install.cmd again) and reopen MacRunner.",
+                "Install 7-Zip with your package manager, then reopen MacRunner.",
             )
 
         blockers = sum(1 for check in checks if check["status"] == "fail")
@@ -808,20 +824,151 @@ class VmProvisioner:
             }
         return None
 
+    def _is_managed_7zip(self, path: str) -> bool:
+        try:
+            return Path(path).resolve().parent == managed_7zip_dir(self.data_dir).resolve()
+        except OSError:
+            return False
+
+    def _ensure_7zip(self) -> str:
+        sevenzip = find_7zip(self.data_dir)
+        if sevenzip:
+            if is_windows() and self._is_managed_7zip(sevenzip):
+                try:
+                    self._run_tool([sevenzip, "i"], label="The managed 7-Zip copy could not start", timeout=30.0)
+                except VmProvisionError:
+                    self._log("The managed 7-Zip copy could not start. Downloading a fresh copy.")
+                    return self._install_7zip()
+            return sevenzip
+        if not is_windows():
+            raise VmProvisionError(
+                "7-Zip is needed to unpack QEMU. Install 7-Zip, then click Prepare macOS VM again.",
+                code="sevenzip_missing",
+            )
+        return self._install_7zip()
+
+    def _install_7zip(self) -> str:
+        release = SEVENZIP_RELEASE
+        label = str(release["label"])
+        self._log("7-Zip was not found. Downloading a checked copy into MacRunner's tools folder.")
+        msi_path = self.cache_dir / release["filename"]
+        self._set_step("qemu", "active", f"Downloading {label}…", progress=None)
+
+        def on_progress(done: int, total: int) -> None:
+            self._set_step(
+                "qemu",
+                "active",
+                f"Downloading {label}… {format_bytes(done)}" + (f" of {format_bytes(total)}" if total else ""),
+                progress={"done": done, "total": total or int(release.get("size") or 0), "unit": "bytes"},
+            )
+
+        urls = [str(release.get("url") or ""), str(release.get("fallback_url") or "")]
+        urls = [url for url in urls if url]
+        last_error: VmProvisionError | None = None
+        for index, url in enumerate(urls):
+            if index:
+                self._log("The first 7-Zip download source failed. Trying the second source.")
+            try:
+                self._download_file(url, msi_path, label=label, sha256=str(release["sha256"]), progress=on_progress)
+                last_error = None
+                break
+            except VmProvisionError as exc:
+                last_error = exc
+                if index + 1 < len(urls):
+                    try:
+                        msi_path.with_name(msi_path.name + ".part").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        if not msi_path.is_file():
+            raise VmProvisionError(f"MacRunner could not download {label}. Try again later.", code="sevenzip_download_failed")
+
+        self._check_cancel()
+        self._set_step("qemu", "active", f"Unpacking {label}…", progress=None)
+        self.tools_dir.mkdir(parents=True, exist_ok=True)
+        final_dir = managed_7zip_dir(self.data_dir)
+        extract_dir = self.tools_dir / "7zip-extract"
+        staging = self.tools_dir / "7zip.new"
+        backup = self.tools_dir / "7zip.old"
+        for stale in (extract_dir, staging):
+            if stale.exists():
+                shutil.rmtree(stale, ignore_errors=True)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        msiexec = Path(system_root) / "System32" / "msiexec.exe"
+        command = f'"{msiexec}" /a "{msi_path.resolve()}" /qn /norestart TARGETDIR="{extract_dir.resolve()}"'
+        try:
+            self._run_tool(command, label="Windows Installer could not unpack 7-Zip", timeout=300.0)
+            self._check_cancel()
+            candidates = [path for path in extract_dir.rglob("7z.exe") if path.is_file()]
+            if not candidates:
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain 7z.exe. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            candidates.sort(key=lambda path: (len(path.relative_to(extract_dir).parts), str(path).lower()))
+            source_dir = candidates[0].parent
+            if not (source_dir / "7z.dll").is_file():
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain 7z.dll. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            staging.mkdir(parents=True, exist_ok=True)
+            for filename in ("7z.exe", "7z.dll", "License.txt", "readme.txt"):
+                source = source_dir / filename
+                if source.is_file():
+                    shutil.copy2(source, staging / filename)
+            if not (staging / "7z.exe").is_file() or not (staging / "7z.dll").is_file():
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain the files MacRunner needs. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            self._run_tool([str(staging / "7z.exe"), "i"], label="The downloaded 7-Zip could not start", timeout=60.0)
+            self._check_cancel()
+            if final_dir.exists():
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+                try:
+                    os.replace(final_dir, backup)
+                except OSError as exc:
+                    raise VmProvisionError(f"MacRunner could not replace its 7-Zip copy. ({exc})") from None
+            try:
+                os.replace(staging, final_dir)
+            except OSError as exc:
+                if backup.exists() and not final_dir.exists():
+                    try:
+                        os.replace(backup, final_dir)
+                    except OSError:
+                        pass
+                raise VmProvisionError(f"MacRunner could not put 7-Zip in its tools folder. ({exc})") from None
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            for stale in (extract_dir, staging):
+                if stale.exists():
+                    shutil.rmtree(stale, ignore_errors=True)
+        try:
+            msi_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        sevenzip = str(final_dir / "7z.exe")
+        self._log(f"{label} is ready at {sevenzip}.")
+        return sevenzip
+
     def _ensure_qemu(self, force: bool) -> dict[str, Any]:
         if not force:
             if self._qemu_ready(self.qemu_dir):
+                if is_windows():
+                    self._ensure_7zip()
                 return self._managed_qemu_info("existing", "Using the QEMU copy that MacRunner already prepared.")
             detected = self._external_qemu()
             if detected is not None:
+                if is_windows():
+                    self._ensure_7zip()
                 self._log(detected["message"])
                 return detected
-        sevenzip = find_7zip()
-        if not sevenzip:
-            raise VmProvisionError(
-                "7-Zip is needed to unpack QEMU. Install 7-Zip from 7-zip.org (or run the MacRunner installer with Internet access), then click Prepare macOS VM again.",
-                code="sevenzip_missing",
-            )
+        sevenzip = self._ensure_7zip()
         release = resolve_qemu_release()
         filename = release["filename"]
         self._log(f"QEMU download: {release['label']}.")
@@ -1198,7 +1345,7 @@ class VmProvisioner:
 
     # ---- subprocess helper ---------------------------------------------
 
-    def _run_tool(self, cmd: list[str], *, label: str, timeout: float = 600.0) -> str:
+    def _run_tool(self, cmd: list[str] | str, *, label: str, timeout: float = 600.0) -> str:
         self._check_cancel()
         kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
         if is_windows():
@@ -1209,7 +1356,20 @@ class VmProvisioner:
             raise VmProvisionError(f"{label}: the program file was not found.", code="tool_missing") from None
         except OSError as exc:
             raise VmProvisionError(f"{label}: {exc}", code="tool_failed") from None
+        output_chunks: list[bytes] = []
+
+        def read_output() -> None:
+            try:
+                if proc.stdout is not None:
+                    output_chunks.append(proc.stdout.read())
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=read_output, name="macrunner-tool-output", daemon=True)
+        reader.start()
         deadline = time.monotonic() + timeout
+        canceled = False
+        timed_out = False
         try:
             while proc.poll() is None:
                 if self._cancel.is_set():
@@ -1218,22 +1378,34 @@ class VmProvisioner:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         pass
-                    raise SetupCanceled()
+                    canceled = True
+                    break
                 if time.monotonic() > deadline:
                     proc.kill()
                     try:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         pass
-                    raise VmProvisionError(f"{label}: the action took too long and was stopped.", code="tool_timeout")
+                    timed_out = True
+                    break
                 time.sleep(0.1)
-            output = proc.stdout.read() if proc.stdout is not None else b""
+            if not canceled and not timed_out:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            reader.join(timeout=5)
         finally:
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except Exception:
                     pass
+        if canceled:
+            raise SetupCanceled()
+        if timed_out:
+            raise VmProvisionError(f"{label}: the action took too long and was stopped.", code="tool_timeout")
+        output = output_chunks[0] if output_chunks else b""
         text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
         if proc.returncode != 0:
             detail = truncate("\n".join(text.strip().splitlines()[-6:]), 500)

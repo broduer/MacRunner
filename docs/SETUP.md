@@ -14,8 +14,8 @@ You need:
   ```
   Restart the PC after it finishes. You can also tick **Windows Hypervisor Platform** in **Turn Windows features on or off**.
 - **RAM and disk:** 8 GB of RAM or more (the VM uses 8 GB by default), and about 20 GB of free disk space. The 80 GB QEMU disk is sparse and grows as macOS stores data.
-- **Internet:** the first setup downloads about 1 GB (QEMU ~190 MB, Apple recovery image ~750 MB, OpenCore and kexts ~10 MB).
-- **Python 3.10+** and **7-Zip**: `install.cmd` finds or installs both for you when winget is available.
+- **Internet:** the first setup downloads about 1 GB (QEMU ~190 MB, Apple recovery image ~750 MB, OpenCore and kexts ~10 MB, and 7-Zip ~2 MB if 7-Zip is missing).
+- **Python 3.10+:** `install.cmd` finds it, or installs it with winget when winget is available. **7-Zip** is optional: VM setup downloads a checked copy into the MacRunner tools folder if 7-Zip is missing. No winget and no administrator rights are needed for 7-Zip.
 
 Test the PC at any time with:
 
@@ -31,7 +31,7 @@ For a quick pass/fail check, run the smoke test from the MacRunner folder (or `%
 smoke-test.cmd
 ```
 
-It checks Windows 10/11 64-bit, Python 3.10+, the MacRunner files, 7-Zip, Windows Hypervisor Platform (WHPX), and VM setup readiness (QEMU, OpenCore, macOS recovery image, disk, OVMF firmware, Apple OSK). Each check prints **PASS** or **FAIL** with a **Fix:** line for failures. The exit code is 0 only when every check passes. Set `MACRUNNER_NO_PAUSE=1` to skip the final key press.
+It checks Windows 10/11 64-bit, Python 3.10+, the MacRunner files, 7-Zip, Windows Hypervisor Platform (WHPX), and VM setup readiness (QEMU, OpenCore, macOS recovery image, disk, OVMF firmware, Apple OSK). Each check prints **PASS**, **WARN**, or **FAIL** with a **Fix:** line for failures. The 7-Zip check warns when 7-Zip is not installed yet, because VM setup can download it. Warnings do not fail the test. The exit code is 0 only when no check fails. Set `MACRUNNER_NO_PAUSE=1` to skip the final key press.
 
 ## 2. Install MacRunner on Windows
 
@@ -39,7 +39,7 @@ It checks Windows 10/11 64-bit, Python 3.10+, the MacRunner files, 7-Zip, Window
 2. Double-click **`install.cmd`**. It runs `install.ps1` for the current user; no administrator rights are needed for the app itself.
    - Program files go to `%LOCALAPPDATA%\Programs\MacRunner` (change it with `install.cmd -InstallDir "D:\Apps\MacRunner"`).
    - If Python 3.10+ is missing, the installer runs `winget install Python.Python.3.12` for your user. If winget is missing or fails, install Python from python.org (tick **Add python.exe to PATH**) and run `install.cmd` again.
-   - If 7-Zip is missing, the installer tries `winget install 7zip.7zip`. Windows may ask for permission. If that is skipped or fails, install 7-Zip from 7-zip.org; MacRunner needs it to unpack QEMU and to read DMG files on Windows.
+   - If 7-Zip is missing, the installer tries `winget install 7zip.7zip` when winget is available. If 7-Zip is still missing, no manual step is needed: during VM setup, MacRunner downloads a checked 7-Zip 26.06 x64 MSI into its tools folder. The download needs no winget and no administrator rights.
    - It adds `%LOCALAPPDATA%\Programs\MacRunner\bin` to your user PATH, so a new terminal can run `macrunner ...`.
    - It creates **MacRunner** shortcuts in the Start Menu and on the desktop, plus **Uninstall MacRunner** in the Start Menu.
    - It adds **MacRunner** to **Settings → Apps** so you can uninstall it like other apps.
@@ -72,7 +72,7 @@ Then open `http://127.0.0.1:3000/`. Use `--host` / `--port` for another address 
 4. Pick the size of a **new** disk (64 GB, 80 GB, 128 GB, or a value from 32 to 1024 GB). This size is used only when no disk exists yet.
 5. Click **Prepare macOS VM**. Setup runs in the background; you can close the dialog, keep using MacRunner, or cancel with **Cancel setup**.
 
-Before setup starts, MacRunner checks free disk space, memory, CPU cores, the accelerator, and 7-Zip. Less than 512 MB free stops setup with a fix. Less than 6 GB free, a large VM memory or core count, a mismatched accelerator, or missing 7-Zip shows a warning in the Local macOS VM card and the setup dialog; warnings do not stop setup, except that QEMU download stops with a clear message when 7-Zip is missing. Run `macrunner vm setup-status` to see the same checks as JSON.
+Before setup starts, MacRunner checks free disk space, memory, CPU cores, the accelerator, and 7-Zip. Less than 512 MB free stops setup with a fix. Less than 6 GB free, a large VM memory or core count, or a mismatched accelerator shows a warning in the Local macOS VM card and the setup dialog; warnings do not stop setup. Missing 7-Zip is not a warning on Windows because setup downloads a checked copy automatically during the QEMU step. If that download or check fails, setup stops and shows the error. A verified MSI is reused if unpacking or startup fails, and an interrupted transfer resumes from its partial file when the server supports it. Run `macrunner vm setup-status` to see the same checks as JSON.
 
 The same flow is available on the command line:
 
@@ -86,7 +86,7 @@ macrunner vm setup-status
 
 | Step | What MacRunner does | Where files go |
 | --- | --- | --- |
-| QEMU emulator | Looks for a usable QEMU that is already installed (the saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared before. If it finds none, downloads the newest `qemu-w64-setup-YYYYMMDD.exe` from `qemu.weilnetz.de` (with a pinned fallback and SHA-512 check) and unpacks it with 7-Zip. | The detected QEMU folder is saved; otherwise `tools/qemu/` (`qemu-system-x86_64.exe`, `qemu-img.exe`, DLLs, `share/edk2-x86_64-code.fd`) |
+| QEMU emulator | On Windows, if 7-Zip is missing, downloads the official 7-Zip 26.06 x64 MSI from the official GitHub release (with a 7-zip.org fallback), checks its SHA-256, and unpacks `7z.exe` and `7z.dll` with Windows Installer (`msiexec /a`, no administrator rights). A working copy in `tools/7zip/` is checked; a broken copy is downloaded again. Then looks for a usable QEMU that is already installed (the saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared before. If it finds none, downloads the newest `qemu-w64-setup-YYYYMMDD.exe` from `qemu.weilnetz.de` (with a pinned fallback and SHA-512 check) and unpacks it with 7-Zip. | The detected QEMU folder is saved; otherwise `tools/qemu/` (`qemu-system-x86_64.exe`, `qemu-img.exe`, DLLs, `share/edk2-x86_64-code.fd`), plus `tools/7zip/` (`7z.exe`, `7z.dll`, license files) when MacRunner downloaded 7-Zip |
 | OpenCore boot files | Downloads OpenCore 1.0.8, Lilu 1.7.2, VirtualSMC 1.3.8, WhateverGreen 1.7.1 (SHA-256 checked), builds the configuration, adds a codeless `AppleMCEReporterDisabler.kext`, and writes `OpenCore.img` (FAT32). Creates `OVMF_VARS.fd`. | `vm/OpenCore.img`, `vm/OpenCore/`, `vm/OVMF_VARS.fd`, `tools/cache/` |
 | macOS recovery image | Contacts Apple's recovery server for the chosen version, downloads the chunk list and verifies Apple's RSA signature, downloads `BaseSystem.dmg` and checks every chunk, then converts it to raw `BaseSystem.img` with `qemu-img`. The `.dmg` and chunk list are deleted after a good conversion. | `vm/BaseSystem.img`, `vm/recovery.json` |
 | macOS disk | Runs `qemu-img create -f qcow2` for a new sparse disk. An existing `macOS.qcow2` is always kept and is never deleted by setup, not even with Force. | `vm/macOS.qcow2` |
@@ -100,7 +100,7 @@ Setup state and the last 80 log lines are kept in `vm/setup_state.json`, so clos
 - Running setup again reuses QEMU, OpenCore, the verified recovery image, and the existing disk when they are already present.
 - Changing the macOS version downloads and converts only the new recovery image. The main disk is untouched, and the current recovery installer keeps working until the new one is ready.
 - **Download everything again** (`--force`) downloads QEMU, OpenCore, and the recovery image again and rebuilds `OVMF_VARS.fd`. It keeps the existing macOS disk, keeps your OSK, and keeps the current recovery installer until the new one is ready.
-- If a QEMU or OpenCore download stops, the next run resumes its `.part` file when the server supports it. The Apple recovery download starts again if it is interrupted; a download that already passed its checks is reused.
+- If a QEMU, 7-Zip, or OpenCore download stops, the next run resumes its `.part` file when the server supports it. The Apple recovery download starts again if it is interrupted; a download that already passed its checks is reused. A verified 7-Zip MSI is reused if unpacking fails, and is deleted after the working copy is in `tools/7zip/`.
 - If an existing `vm/macOS.qcow2` is not a qcow2 file, setup stops with a message instead of deleting it.
 
 ### The Apple OSK
@@ -174,10 +174,10 @@ macrunner vm backup remove <id>
 
 | Problem | Fix |
 | --- | --- |
-| `smoke-test.cmd` reports a FAIL | Read the **Fix:** line under that check. For WHPX, run the `dism` command as administrator and restart. For Python or 7-Zip, run `install.cmd` again. For VM setup, click **Prepare macOS VM**. |
+| `smoke-test.cmd` reports a FAIL | Read the **Fix:** line under that check. For WHPX, run the `dism` command as administrator and restart. For Python, run `install.cmd` again. For VM setup, click **Prepare macOS VM**. A 7-Zip warning before setup is normal; VM setup downloads 7-Zip when it needs it. |
 | Setup stops with “Setup needs attention” or free disk space error | Free at least 6 GB on the drive that holds the MacRunner data folder, then try setup again. The setup card and dialog show the failed check and the fix. |
 | `macrunner doctor` says QEMU is missing | In the app, open Runtime and click **Prepare macOS VM**. The installer does not bundle QEMU. |
-| Setup stops with a 7-Zip message | Install 7-Zip from 7-zip.org (or run `install.cmd` again) and click **Try setup again**. You can also set `MACRUNNER_7Z` to the full path of `7z.exe`. |
+| Setup stops with a 7-Zip message | Check your Internet connection and click **Try setup again**. On Windows, MacRunner downloads a checked 7-Zip 26.06 copy into `tools/7zip/` automatically; a verified download is reused if unpacking failed. If the download keeps failing, install 7-Zip from 7-zip.org or set `MACRUNNER_7Z` to the full path of `7z.exe`. |
 | QEMU exits at once with a WHPX or accelerator error | Turn on **Windows Hypervisor Platform**, check that virtualization is enabled in the BIOS/UEFI, and restart. On a PC without WHPX you can set the accelerator to `tcg` in Runtime settings; it is much slower. |
 | Setup fails at the recovery step | Check your Internet connection and try again. Apple's server occasionally returns errors; verified parts are reused. Choosing another macOS version also works. |
 | First boot shows a black screen or shell prompt | Wait a minute. If nothing changes, read the **QEMU log** at the bottom of the Runtime page. Make sure the OpenCore image, OVMF files, recovery image, disk, and OSK all show ready in Doctor. |
@@ -185,7 +185,7 @@ macrunner vm backup remove <id>
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
 | Browser does not open the app | Open `http://127.0.0.1:3000/` yourself. If port 3000 is busy, run `macrunner serve --port 3001`. |
-| Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. |
+| Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.
 

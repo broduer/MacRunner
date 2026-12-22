@@ -2052,7 +2052,7 @@ function guidePageHtml() {
         <h2>Local macOS VM (automatic)</h2>
         <p class="guide-lead">Best if you do not own a second Mac. Click Prepare macOS VM once. MacRunner gets every file, builds the boot disk, creates the macOS disk, and sets the Apple OSK. Then pick the macOS installer in the OpenCore boot menu and install macOS from the Recovery screen inside the display panel.</p>
         <ol class="guide-list">
-          <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. 7-Zip is needed to unpack QEMU; the MacRunner installer adds it when Internet access is available, or install it from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
+          <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. If 7-Zip is missing, MacRunner downloads a checked copy automatically during VM setup. You can also install 7-Zip from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
           <li><strong>Click Prepare macOS VM.</strong> In <a class="text-link" href="#/runtime">Runtime</a>, choose macOS Sonoma (recommended), Sequoia, or Tahoe, and the disk size. MacRunner downloads QEMU for Windows, OpenCore 1.0.8 with Lilu, VirtualSMC, and WhateverGreen, and Apple's recovery image (about 1 GB in total), builds the OpenCore boot disk, converts the recovery image, creates a qcow2 disk, and configures a working Apple OSK. You can close the window while it runs. Or run <code>macrunner vm setup</code> in a terminal.</li>
           <li><strong>Start the VM and connect the display.</strong> Click Start VM, then Connect display. The OpenCore boot menu appears in the display; choose the macOS installer entry. When macOS Recovery opens, use <strong>Disk Utility</strong> to erase the empty QEMU HARDDISK (the largest internal disk, about 80 GB) as APFS with GUID Partition Map, close Disk Utility, and choose <strong>Reinstall macOS</strong>. Pick the disk and wait for the installation, then create your macOS user in the assistant.</li>
           <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. In MacRunner, open Runtime → Mac login, click Create SSH key, and copy the public key line to <code>~/.ssh/authorized_keys</code> for your macOS user. The First-boot checklist tracks the four steps.</li>
@@ -2150,7 +2150,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         </details>
         <details>
           <summary>Prepare macOS VM failed or stopped</summary>
-          <p>Open Runtime and click Prepare macOS VM again. Finished downloads are reused. If 7-Zip is missing, install it from 7-zip.org. If Apple's recovery server does not answer, wait a few minutes and try again. Keep at least 6 GB free on the drive that holds your MacRunner data folder.</p>
+          <p>Open Runtime and click Prepare macOS VM again. Finished downloads are reused. If 7-Zip is missing, setup downloads a checked copy automatically. If that download fails, check your Internet connection and try again. If Apple's recovery server does not answer, wait a few minutes and try again. Keep at least 6 GB free on the drive that holds your MacRunner data folder.</p>
         </details>
         <details>
           <summary>The VM starts and then closes</summary>
@@ -2158,7 +2158,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         </details>
         <details>
           <summary>7-Zip was not found</summary>
-          <p>Install 7-Zip from 7-zip.org. MacRunner needs it to read DMG files and to unpack QEMU. MacRunner looks in PATH and the default Program Files folder. For a custom location, set the <code>MACRUNNER_7Z</code> environment variable to the full path of <code>7z.exe</code>, then reopen MacRunner.</p>
+          <p>VM setup downloads a checked copy of 7-Zip (SHA-256 checked) into the MacRunner tools folder if 7-Zip is missing. You can also install 7-Zip yourself. MacRunner looks in PATH, the default Program Files folder, and its tools folder. For a custom location, set the <code>MACRUNNER_7Z</code> environment variable to the full path of <code>7z.exe</code>, then reopen MacRunner.</p>
         </details>
       </article>
     </section>`;

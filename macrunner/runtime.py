@@ -417,7 +417,7 @@ class RuntimeManager:
                 )
             )
 
-        dmg_label = dmg_tool_label()
+        dmg_label = dmg_tool_label(data_dir=self.data_dir)
         if dmg_label:
             checks.append(self._check("dmg_reader", "DMG reader", "ok", dmg_label))
         elif platform.system() == "Windows":
@@ -425,9 +425,9 @@ class RuntimeManager:
                 self._check(
                     "dmg_reader",
                     "DMG reader",
-                    "fail",
-                    "7-Zip was not found. MacRunner needs it to read DMG files on Windows.",
-                    "Install 7-Zip from 7-zip.org, then reopen MacRunner. If it is in a custom folder, set MACRUNNER_7Z to the full path of 7z.exe.",
+                    "warn",
+                    "7-Zip is not installed yet. MacRunner downloads a checked copy during VM setup.",
+                    "Open Runtime and click Prepare macOS VM, or install 7-Zip from 7-zip.org. If it is in a custom folder, set MACRUNNER_7Z to the full path of 7z.exe.",
                 )
             )
         else:

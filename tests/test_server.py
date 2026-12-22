@@ -215,6 +215,20 @@ class OriginProtectionTests(ServerTestBase):
 class SetupApiTests(ServerTestBase):
     EXPECTED_DOCTOR_IDS = {"platform", "dmg_reader", "openssh", "vm_setup", "qemu", "disk", "opencore", "ovmf", "recovery", "osk", "vm", "mac_login", "display", "library"}
 
+    def test_settings_and_overview_find_managed_7zip(self):
+        folder = self.data_dir / "tools" / "7zip"
+        folder.mkdir(parents=True)
+        exe = folder / "7z.exe"
+        exe.write_bytes(b"MZ 7z")
+        (folder / "7z.dll").write_bytes(b"MZ 7z dll")
+        with mock.patch.dict(os.environ, {"MACRUNNER_7Z": ""}):
+            settings = self.app.settings_payload()
+            overview = self.app.overview(refresh=False)
+        self.assertEqual(settings["tools"]["sevenzip"], str(exe))
+        self.assertEqual(settings["tools"]["dmg_reader"], f"7-Zip ({exe})")
+        self.assertEqual(overview["extractor"], f"7-Zip ({exe})")
+        self.assertTrue(overview["dmg_reader_ready"])
+
     def test_overview_settings_and_doctor_for_fresh_install(self):
         status, _headers, overview = self.json_request("GET", "/api/overview")
         self.assertEqual(status, 200)

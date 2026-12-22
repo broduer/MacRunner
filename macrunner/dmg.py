@@ -16,7 +16,7 @@ from .archive import bundle_names_from_paths, choose_bundle_name, find_app_bundl
 from .bundle import BundleError, BundleInfo, inspect_bundle, make_bundle_info_from_parts, parse_plist, plist_fields
 from .icns import icon_bytes
 from .macho import analyze_macho_file
-from .util import AppError, sha256_file, truncate
+from .util import AppError, default_data_dir, sha256_file, truncate
 
 SEPARATOR_RE = re.compile(r"^-{5,}$")
 
@@ -38,9 +38,21 @@ def _existing_file(path: str | Path | None) -> str | None:
     return None
 
 
-def find_7zip() -> str | None:
+def managed_7zip_dir(data_dir: str | Path | None = None) -> Path:
+    base = Path(data_dir) if data_dir is not None else default_data_dir()
+    return base / "tools" / "7zip"
+
+
+def find_7zip(data_dir: str | Path | None = None) -> str | None:
     env = os.environ.get("MACRUNNER_7Z")
     found = _existing_file(env)
+    if found:
+        return found
+    managed = managed_7zip_dir(data_dir)
+    found = _existing_file(managed / "7z.exe")
+    if found and _existing_file(managed / "7z.dll"):
+        return found
+    found = _existing_file(managed / "7zz.exe")
     if found:
         return found
     project_root = Path(__file__).resolve().parent.parent
@@ -72,20 +84,20 @@ def find_7zip() -> str | None:
     return None
 
 
-def find_dmg_tool() -> tuple[str, str] | None:
+def find_dmg_tool(data_dir: str | Path | None = None) -> tuple[str, str] | None:
     """Return ("hdiutil"|"7zip", path) for the best available DMG reader."""
     if sys.platform == "darwin":
         hdiutil = shutil.which("hdiutil")
         if hdiutil:
             return ("hdiutil", hdiutil)
-    sevenzip = find_7zip()
+    sevenzip = find_7zip(data_dir)
     if sevenzip:
         return ("7zip", sevenzip)
     return None
 
 
-def dmg_tool_label() -> str | None:
-    tool = find_dmg_tool()
+def dmg_tool_label(data_dir: str | Path | None = None) -> str | None:
+    tool = find_dmg_tool(data_dir)
     if tool is None:
         return None
     kind, path = tool
@@ -380,17 +392,17 @@ def _inspect_dmg_hdiutil(dmg_path: Path, hdiutil: str) -> BundleInfo:
                 _run([hdiutil, "detach", detach_target, "-force", "-quiet"], timeout=60)
 
 
-def inspect_dmg(dmg_path: Path, workdir: Path | None = None) -> tuple[BundleInfo, str]:
+def inspect_dmg(dmg_path: Path, workdir: Path | None = None, data_dir: str | Path | None = None) -> tuple[BundleInfo, str]:
     """Inspect a DMG and return its main app bundle info plus the reader that was used."""
     dmg_path = Path(dmg_path).resolve()
     if not dmg_path.is_file():
         raise DmgError("The DMG file does not exist.")
     if dmg_path.stat().st_size < 512:
         raise DmgError("This file is too small to be a DMG disk image.", code="dmg_unreadable")
-    tool = find_dmg_tool()
+    tool = find_dmg_tool(data_dir)
     if tool is None:
         raise DmgError(
-            "MacRunner needs 7-Zip (or macOS hdiutil) to read DMG files. Install 7-Zip, then set its path with the MACRUNNER_7Z environment variable or install it in the default Program Files folder.",
+            "MacRunner needs 7-Zip (or macOS hdiutil) to read DMG files. Install 7-Zip, or on Windows click Prepare macOS VM to let setup download a checked copy, then try again. You can also set MACRUNNER_7Z to the full path of 7z.exe.",
             code="dmg_tool_missing",
             status=409,
         )

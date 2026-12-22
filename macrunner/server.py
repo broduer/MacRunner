@@ -299,7 +299,7 @@ class AppContext:
         running = set(status.get("running_ids") or [])
         for app in apps:
             app["running"] = app["id"] in running
-        extractor = dmg_tool_label()
+        extractor = dmg_tool_label(data_dir=self.data_dir)
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -322,8 +322,8 @@ class AppContext:
         return {
             "runtime": self.config_store.redacted()["runtime"],
             "tools": {
-                "dmg_reader": dmg_tool_label() or "",
-                "sevenzip": find_7zip() or "",
+                "dmg_reader": dmg_tool_label(data_dir=self.data_dir) or "",
+                "sevenzip": find_7zip(self.data_dir) or "",
                 "ssh": find_ssh_tool("ssh") or "",
                 "scp": find_ssh_tool("scp") or "",
                 "qemu": setup_state["checks"].get("qemu_path") or "",

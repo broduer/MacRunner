@@ -12,7 +12,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
    - finds Python 3.10 or newer, or installs Python 3.12 for you with winget;
    - adds a `macrunner` command to your user PATH and an uninstall entry to Windows Settings → Apps;
    - creates Start Menu and desktop shortcuts;
-   - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries to install it with winget;
+   - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries winget when it is available; if 7-Zip is still missing, VM setup downloads a checked copy automatically;
    - installs `smoke-test.cmd`, which checks Python, 7-Zip, WHPX, and VM setup readiness;
    - starts MacRunner and opens `http://127.0.0.1:3000/` in your browser.
 3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run.
@@ -30,7 +30,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
   Then restart your PC. You can also use **Turn Windows features on or off**. Run `macrunner doctor` to check your PC.
 - 8 GB of RAM or more (the VM uses 8 GB and 4 CPU cores by default).
 - About 20 GB of free disk space. The 80 GB QEMU disk grows only as macOS uses it.
-- Internet access for the first setup: QEMU is about 190 MB, and the Apple recovery image is about 750 MB.
+- Internet access for the first setup: QEMU is about 190 MB, 7-Zip is about 2 MB if 7-Zip is missing, and the Apple recovery image is about 750 MB.
 
 ### Check your PC with the smoke test
 
@@ -38,17 +38,17 @@ Run **`smoke-test.cmd`** from the MacRunner folder, or `%LOCALAPPDATA%\Programs\
 
 - Windows 10 or 11, 64-bit;
 - Python 3.10 or newer and the MacRunner program files;
-- 7-Zip;
+- 7-Zip (or a warning that VM setup can download it automatically);
 - Windows Hypervisor Platform (WHPX);
 - VM setup readiness: QEMU, OpenCore, macOS recovery image, disk, OVMF firmware, and the Apple OSK.
 
-Every check prints **PASS** or **FAIL**, with a **Fix:** line for each failure. The exit code is 0 only when every check passes. Set `MACRUNNER_NO_PAUSE=1` to stop `smoke-test.cmd` from waiting for a key press.
+Every check prints **PASS**, **WARN**, or **FAIL**, with a **Fix:** line for each failure. Warnings do not fail the test. The exit code is 0 only when no check fails. Set `MACRUNNER_NO_PAUSE=1` to stop `smoke-test.cmd` from waiting for a key press.
 
 ## What automatic VM setup does
 
 The **Prepare macOS VM** button (or `macrunner vm setup`) runs these steps:
 
-1. **QEMU:** uses a QEMU that is already installed on your PC (your saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared earlier. If it finds none, it downloads the newest Windows build from `qemu.weilnetz.de` (with a pinned fallback), checks its SHA-512, and unpacks `qemu-system-x86_64.exe`, `qemu-img.exe`, the DLLs, and `share/` with 7-Zip.
+1. **QEMU:** on Windows, if 7-Zip is missing, setup first downloads the official 7-Zip 26.06 x64 MSI (about 2 MB) from the official 7-Zip GitHub release (with a 7-zip.org fallback), checks its SHA-256, and unpacks `7z.exe` and `7z.dll` into `<data folder>/tools/7zip/` with Windows Installer. It needs no administrator rights and no winget. A working copy in `tools/7zip/` is checked when setup runs; a broken copy is downloaded again. Setup then uses a QEMU that is already installed on your PC (your saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared earlier. If it finds none, it downloads the newest QEMU Windows build from `qemu.weilnetz.de` (with a pinned fallback), checks its SHA-512, and unpacks `qemu-system-x86_64.exe`, `qemu-img.exe`, the DLLs, and `share/` with 7-Zip.
 2. **OpenCore boot disk:** downloads OpenCore 1.0.8, Lilu 1.7.2, VirtualSMC 1.3.8, and WhateverGreen 1.7.1 (all checked with SHA-256), builds a `config.plist` from OpenCore's official sample, adds a small `AppleMCEReporterDisabler.kext`, and writes a 32.75 MiB FAT32 `OpenCore.img`. It also creates the matching `OVMF_VARS.fd` for QEMU's OVMF firmware.
 3. **macOS recovery image:** asks Apple's public recovery service for macOS Sonoma (14), Sequoia (15), or Tahoe (26), verifies Apple's chunk-list signature and every chunk's SHA-256, then converts `BaseSystem.dmg` to the raw `BaseSystem.img` that QEMU needs.
 4. **Disk:** creates a sparse qcow2 disk when one does not exist. Setup never deletes or erases an existing macOS disk, even with **Download everything again** (`--force`).
@@ -56,7 +56,7 @@ The **Prepare macOS VM** button (or `macrunner vm setup`) runs these steps:
 
 Progress, logs, and errors are shown in the app and in `macrunner vm setup-status`. You can close the window while setup runs, cancel it, or run it again later; finished downloads are reused. To change options after setup, open the setup dialog, expand **Setup details, options, and log**, pick the options, and click **Prepare again**. Stop the VM first: setup refuses to run while the VM is on.
 
-Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. Setup also stops before QEMU downloads if 7-Zip is missing.
+Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. On Windows, missing 7-Zip is not a warning because setup downloads a checked copy during the QEMU step. If that download or check fails, setup stops and shows the error. A verified MSI is reused if unpacking or startup fails, and an interrupted transfer resumes from its partial file when the server supports it.
 
 ## Optional: Remote Mac
 
@@ -116,6 +116,7 @@ python -m macrunner vm setup
 | Installed apps | `%LOCALAPPDATA%\MacRunner\apps` |
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
+| VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |
@@ -136,7 +137,7 @@ Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated 
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
@@ -148,4 +149,4 @@ The test suite covers the FAT32 writer (with an independent FAT32 reader), the O
 
 ## Third-party software
 
-MacRunner downloads and uses QEMU, OpenCorePkg, Lilu, VirtualSMC, WhateverGreen, Apple's recovery images, 7-Zip (if installed), and includes noVNC and open fonts in `macrunner/static`. Each component keeps its own license; see the project sites for details.
+MacRunner downloads and uses QEMU, OpenCorePkg, Lilu, VirtualSMC, WhateverGreen, Apple's recovery images, 7-Zip (installed or downloaded on demand), and includes noVNC and open fonts in `macrunner/static`. Each component keeps its own license; see the project sites for details.

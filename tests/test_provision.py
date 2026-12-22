@@ -15,8 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from macrunner import provision
+from macrunner import dmg, provision
 from macrunner.config import DEFAULT_CPU_MODEL, ConfigStore
+from macrunner.dmg import find_7zip, managed_7zip_dir
 from macrunner.macrecovery import RecoveryError
 from macrunner.opencore import OPENCORE_MEMBERS, OPENCORE_SAMPLE_MEMBER, OVMF_VARS_SIZE
 from macrunner.qemu import QemuManager
@@ -29,6 +30,7 @@ from macrunner.provision import (
     MIN_DISK_GB,
     QEMU_FALLBACK,
     QEMU_INDEX_URL,
+    SEVENZIP_RELEASE,
     SetupCanceled,
     VmProvisioner,
     VmProvisionError,
@@ -447,6 +449,299 @@ class DownloadFileTests(ProvisionTestBase):
         self.assertFalse(destination.exists())
 
 
+class ManagedSevenZipTests(unittest.TestCase):
+    def test_release_pins_official_version_and_checksum(self):
+        self.assertEqual(SEVENZIP_RELEASE["version"], "26.06")
+        self.assertEqual(SEVENZIP_RELEASE["filename"], "7z2606-x64.msi")
+        self.assertEqual(len(SEVENZIP_RELEASE["sha256"]), 64)
+        self.assertIn("ip7z/7zip/releases/download/26.06/7z2606-x64.msi", SEVENZIP_RELEASE["url"])
+        self.assertTrue(SEVENZIP_RELEASE["fallback_url"].startswith("https://www.7-zip.org/"))
+        self.assertGreater(SEVENZIP_RELEASE["size"], 0)
+
+    def test_find_7zip_finds_managed_copy_and_respects_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            managed = managed_7zip_dir(root)
+            managed.mkdir(parents=True)
+            (managed / "7z.exe").write_bytes(b"MZ 7z")
+            env = {
+                "MACRUNNER_7Z": "",
+                "ProgramFiles": str(root / "none"),
+                "ProgramFiles(x86)": str(root / "none"),
+                "LOCALAPPDATA": str(root / "none"),
+            }
+            with mock.patch.dict(os.environ, env), mock.patch.object(dmg.shutil, "which", return_value=None):
+                self.assertIsNone(find_7zip(root))
+                (managed / "7z.dll").write_bytes(b"MZ 7z dll")
+                self.assertEqual(find_7zip(root), str(managed / "7z.exe"))
+                override = root / "custom-7z.exe"
+                override.write_bytes(b"MZ override")
+                with mock.patch.dict(os.environ, {"MACRUNNER_7Z": str(override)}):
+                    self.assertEqual(find_7zip(root), str(override))
+
+
+class SevenZipInstallTests(ProvisionTestBase):
+    def setUp(self):
+        super().setUp()
+        self.filename = "7z2606-x64.msi"
+        self.msi_payload = b"MZ fake 7-Zip MSI payload" + bytes(range(256)) * 64
+        PayloadHandler.payloads[self.filename] = self.msi_payload
+        self.release = {
+            "version": "26.06",
+            "filename": self.filename,
+            "url": f"{self.base_url}/{self.filename}",
+            "fallback_url": "",
+            "sha256": hashlib.sha256(self.msi_payload).hexdigest(),
+            "size": len(self.msi_payload),
+            "label": "7-Zip 26.06 (64-bit)",
+        }
+
+    def _make_fake_tool(self, calls, *, extract=True):
+        def fake_run_tool(_prov, cmd, *, label, timeout=600.0):
+            calls.append(cmd)
+            if isinstance(cmd, str):
+                self.assertIn("msiexec.exe", cmd)
+                self.assertIn(" /a ", cmd)
+                self.assertIn(" /qn ", cmd)
+                self.assertIn(" /norestart ", cmd)
+                target_text = cmd.split('TARGETDIR="', 1)[1].split('"', 1)[0]
+                target = Path(target_text)
+                if extract:
+                    out = target / "Files" / "7-Zip"
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "7z.exe").write_bytes(b"MZ 7z")
+                    (out / "7z.dll").write_bytes(b"MZ 7z dll")
+                    (out / "License.txt").write_text("LGPL", encoding="utf-8")
+                else:
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "readme.txt").write_text("no tools here", encoding="utf-8")
+                return ""
+            if cmd[1:] == ["i"]:
+                self.assertEqual(Path(cmd[0]).name, "7z.exe")
+                return "7-Zip 26.06"
+            if len(cmd) >= 3 and cmd[1:3] == ["x", "-y"]:
+                self.assertEqual(cmd[4], str(self.cache_dir / self.qemu_filename))
+                out_dir = Path(cmd[3][2:])
+                with zipfile.ZipFile(cmd[4]) as archive:
+                    archive.extractall(out_dir)
+                return ""
+            raise AssertionError(f"unexpected tool command: {cmd}")
+
+        return fake_run_tool
+
+    def test_windows_setup_downloads_and_installs_checked_7zip(self):
+        root = self.data_dir / "Mac Runner Data"
+        store = ConfigStore(root)
+        prov = VmProvisioner(root, store)
+        calls = []
+        fake_run_tool = self._make_fake_tool(calls)
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
+            VmProvisioner, "_run_tool", fake_run_tool
+        ):
+            path = prov._ensure_7zip()
+        final_dir = root / "tools" / "7zip"
+        self.assertEqual(Path(path), final_dir / "7z.exe")
+        self.assertEqual((final_dir / "7z.exe").read_bytes(), b"MZ 7z")
+        self.assertEqual((final_dir / "7z.dll").read_bytes(), b"MZ 7z dll")
+        self.assertEqual((final_dir / "License.txt").read_text(encoding="utf-8"), "LGPL")
+        self.assertFalse((prov.cache_dir / self.filename).exists())
+        self.assertFalse((prov.tools_dir / "7zip-extract").exists())
+        self.assertFalse((prov.tools_dir / "7zip.new").exists())
+        self.assertFalse((prov.tools_dir / "7zip.old").exists())
+        self.assertEqual(len(calls), 2)
+        self.assertIsInstance(calls[0], str)
+        target_text = calls[0].split('TARGETDIR="', 1)[1].split('"', 1)[0]
+        self.assertEqual(Path(target_text), (prov.tools_dir / "7zip-extract").resolve())
+        self.assertIn("Mac Runner Data", target_text)
+        self.assertEqual(Path(calls[1][0]), prov.tools_dir / "7zip.new" / "7z.exe")
+        self.assertEqual(calls[1][1:], ["i"])
+        self.assertIn("7-Zip 26.06 (64-bit) is ready", prov.status()["logs"][-1])
+        with mock.patch.dict(os.environ, {"MACRUNNER_7Z": ""}):
+            self.assertEqual(find_7zip(root), str(final_dir / "7z.exe"))
+
+    def test_bad_7zip_checksum_is_rejected_before_extracting(self):
+        release = dict(self.release)
+        release["sha256"] = "0" * 64
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", release), mock.patch.object(
+            VmProvisioner, "_run_tool", side_effect=AssertionError("must not unpack a bad 7-Zip download")
+        ):
+            with self.assertRaises(VmProvisionError) as ctx:
+                self.prov._ensure_7zip()
+        self.assertIn("integrity check", ctx.exception.message)
+        self.assertFalse(managed_7zip_dir(self.data_dir).exists())
+        self.assertFalse((self.prov.cache_dir / self.filename).exists())
+        self.assertFalse((self.prov.cache_dir / (self.filename + ".part")).exists())
+
+    def test_incomplete_7zip_extraction_cleans_staging_and_retry_reuses_download(self):
+        calls = []
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
+            VmProvisioner, "_run_tool", self._make_fake_tool(calls, extract=False)
+        ):
+            with self.assertRaises(VmProvisionError) as ctx:
+                self.prov._ensure_7zip()
+        self.assertEqual(ctx.exception.code, "sevenzip_extract_failed")
+        self.assertIn("7z.exe", ctx.exception.message)
+        msi_path = self.prov.cache_dir / self.filename
+        self.assertTrue(msi_path.is_file())
+        self.assertFalse((self.prov.tools_dir / "7zip-extract").exists())
+        self.assertFalse((self.prov.tools_dir / "7zip.new").exists())
+        self.assertFalse(managed_7zip_dir(self.data_dir).exists())
+        with PayloadHandler.lock:
+            before = sum(1 for key, _range in PayloadHandler.requests if key == self.filename)
+        calls.clear()
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
+            VmProvisioner, "_run_tool", self._make_fake_tool(calls)
+        ):
+            path = self.prov._ensure_7zip()
+        with PayloadHandler.lock:
+            after = sum(1 for key, _range in PayloadHandler.requests if key == self.filename)
+        self.assertEqual(after, before)
+        self.assertEqual(Path(path), managed_7zip_dir(self.data_dir) / "7z.exe")
+        self.assertFalse(msi_path.exists())
+        self.assertEqual(len(calls), 2)
+
+    def test_7zip_download_falls_back_to_second_official_source(self):
+        release = dict(self.release)
+        release["url"] = f"{self.base_url}/missing-7zip.msi"
+        release["fallback_url"] = self.release["url"]
+        with PayloadHandler.lock:
+            PayloadHandler.requests.clear()
+        calls = []
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", release), mock.patch.object(
+            VmProvisioner, "_run_tool", self._make_fake_tool(calls)
+        ):
+            self.prov._ensure_7zip()
+        with PayloadHandler.lock:
+            requested = [key for key, _range in PayloadHandler.requests]
+        self.assertEqual(requested, ["missing-7zip.msi", self.filename])
+        self.assertTrue((managed_7zip_dir(self.data_dir) / "7z.exe").is_file())
+        self.assertIn("second source", "\n".join(self.prov.status()["logs"]))
+
+    def test_windows_prepare_installs_7zip_when_managed_qemu_is_ready(self):
+        root = self.data_dir / "Mac Runner Data"
+        prov = VmProvisioner(root, ConfigStore(root))
+        install_fake_qemu(prov)
+        calls = []
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
+            provision, "resolve_qemu_release", side_effect=AssertionError("must not download QEMU")
+        ), mock.patch.object(VmProvisioner, "_run_tool", self._make_fake_tool(calls)):
+            result = prov._ensure_qemu(False)
+        self.assertEqual(result["package"], "existing")
+        self.assertTrue((prov.tools_dir / "7zip" / "7z.exe").is_file())
+        self.assertEqual(len(calls), 2)
+
+    def test_windows_prepare_installs_7zip_when_external_qemu_is_detected(self):
+        root = self.data_dir / "Mac Runner Data"
+        prov = VmProvisioner(root, ConfigStore(root))
+        external = root / "external-qemu"
+        (external / "share").mkdir(parents=True)
+        exe = external / "qemu-system-x86_64.exe"
+        exe.write_bytes(b"external qemu")
+        (external / "qemu-img.exe").write_bytes(b"external qemu-img")
+        (external / "share" / "edk2-x86_64-code.fd").write_bytes(b"CODE" * 8)
+
+        def fake_find(value=None):
+            if value:
+                return None
+            return str(exe)
+
+        calls = []
+        with mock.patch.object(provision, "find_qemu", side_effect=fake_find), mock.patch.object(
+            provision, "find_7zip", return_value=None
+        ), mock.patch.object(provision, "is_windows", return_value=True), mock.patch.object(
+            provision, "SEVENZIP_RELEASE", self.release
+        ), mock.patch.object(
+            provision, "resolve_qemu_release", side_effect=AssertionError("must not download QEMU")
+        ), mock.patch.object(VmProvisioner, "_run_tool", self._make_fake_tool(calls)):
+            result = prov._ensure_qemu(False)
+        self.assertEqual(result["package"], "detected")
+        self.assertEqual(result["qemu_dir"], str(external))
+        self.assertTrue((prov.tools_dir / "7zip" / "7z.exe").is_file())
+        self.assertEqual(len(calls), 2)
+
+    def test_corrupt_managed_7zip_is_replaced_on_setup(self):
+        root = self.data_dir / "Mac Runner Data"
+        prov = VmProvisioner(root, ConfigStore(root))
+        final_dir = prov.tools_dir / "7zip"
+        final_dir.mkdir(parents=True)
+        (final_dir / "7z.exe").write_bytes(b"broken 7z")
+        (final_dir / "7z.dll").write_bytes(b"broken dll")
+        calls = []
+        base_fake = self._make_fake_tool(calls)
+
+        def fake_run_tool(_prov, cmd, *, label, timeout=600.0):
+            if isinstance(cmd, list) and cmd[1:] == ["i"] and Path(cmd[0]).resolve().parent == final_dir.resolve():
+                calls.append(cmd)
+                raise VmProvisionError("The managed 7-Zip copy could not start.", code="tool_failed")
+            return base_fake(_prov, cmd, label=label, timeout=timeout)
+
+        with mock.patch.dict(os.environ, {"MACRUNNER_7Z": ""}), mock.patch.object(
+            provision, "find_7zip", new=dmg.find_7zip
+        ), mock.patch.object(provision, "is_windows", return_value=True), mock.patch.object(
+            provision, "SEVENZIP_RELEASE", self.release
+        ), mock.patch.object(VmProvisioner, "_run_tool", fake_run_tool):
+            path = prov._ensure_7zip()
+        self.assertEqual(Path(path), final_dir / "7z.exe")
+        self.assertEqual((final_dir / "7z.exe").read_bytes(), b"MZ 7z")
+        self.assertEqual((final_dir / "7z.dll").read_bytes(), b"MZ 7z dll")
+        self.assertIn("Downloading a fresh copy", "\n".join(prov.status()["logs"]))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(Path(calls[0][0]).resolve().parent, final_dir.resolve())
+        self.assertIsInstance(calls[1], str)
+
+    def test_qemu_setup_downloads_7zip_before_resolving_qemu(self):
+        root = self.data_dir / "Mac Runner Data"
+        store = ConfigStore(root)
+        prov = VmProvisioner(root, store)
+        package = zip_bytes(
+            {
+                "qemu-system-x86_64.exe": b"new qemu",
+                "qemu-img.exe": b"new qemu-img",
+                "share/edk2-x86_64-code.fd": b"NEWCODE" * 8,
+            }
+        )
+        self.qemu_filename = "qemu-w64-setup-20261222.exe"
+        PayloadHandler.payloads[self.qemu_filename] = package
+        self.cache_dir = prov.cache_dir
+        qemu_release = {
+            "filename": self.qemu_filename,
+            "url": f"{self.base_url}/{self.qemu_filename}",
+            "sha512": hashlib.sha512(package).hexdigest(),
+            "size": len(package),
+            "label": "QEMU for Windows (test build)",
+        }
+        calls = []
+        fake_run_tool = self._make_fake_tool(calls)
+
+        def fake_resolve():
+            self.assertTrue((prov.tools_dir / "7zip" / "7z.exe").is_file())
+            self.assertTrue((prov.tools_dir / "7zip" / "7z.dll").is_file())
+            return qemu_release
+
+        with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=True
+        ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
+            provision, "resolve_qemu_release", side_effect=fake_resolve
+        ), mock.patch.object(VmProvisioner, "_run_tool", fake_run_tool):
+            result = prov._ensure_qemu(True)
+        self.assertIn("is ready", result["message"])
+        self.assertTrue(prov._qemu_ready(prov.qemu_dir))
+        self.assertEqual(Path(calls[2][0]), prov.tools_dir / "7zip" / "7z.exe")
+        self.assertEqual(calls[2][1:3], ["x", "-y"])
+
+
 class ToolRunnerTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -464,6 +759,14 @@ class ToolRunnerTests(unittest.TestCase):
         self.assertIn("Test tool failed", ctx.exception.message)
         self.assertIn("boom", ctx.exception.message)
         self.assertEqual(ctx.exception.detail, "boom")
+
+    def test_large_output_is_read_while_the_tool_runs(self):
+        output = self.prov._run_tool(
+            [sys.executable, "-c", "print('x' * 262144)"],
+            label="Large output tool",
+            timeout=15,
+        )
+        self.assertEqual(len(output.strip()), 262144)
 
     def test_missing_program_and_timeout(self):
         with self.assertRaises(VmProvisionError) as ctx:
@@ -518,7 +821,9 @@ class QemuStepTests(ProvisionTestBase):
 
     def test_existing_qemu_is_reused_without_network(self):
         install_fake_qemu(self.prov)
-        with mock.patch.object(provision, "resolve_qemu_release", side_effect=AssertionError("must not resolve QEMU")):
+        with mock.patch.object(provision, "resolve_qemu_release", side_effect=AssertionError("must not resolve QEMU")), mock.patch.object(
+            provision, "find_7zip", return_value="/fake/7zz"
+        ):
             result = self.prov._ensure_qemu(False)
         self.assertIn("already prepared", result["message"])
         self.assertEqual(result["package"], "existing")
@@ -540,7 +845,7 @@ class QemuStepTests(ProvisionTestBase):
 
         with mock.patch.object(provision, "find_qemu", side_effect=fake_find), mock.patch.object(
             provision, "resolve_qemu_release", side_effect=AssertionError("must not download QEMU")
-        ):
+        ), mock.patch.object(provision, "find_7zip", return_value="/fake/7zz"):
             result = self.prov._ensure_qemu(False)
         self.assertEqual(result["package"], "detected")
         self.assertEqual(result["qemu_dir"], str(external))
@@ -604,7 +909,9 @@ class QemuStepTests(ProvisionTestBase):
 
     def test_missing_7zip_has_clear_error(self):
         release = self._prepare_qemu_package(self.prov, valid=True)
-        with mock.patch.object(provision, "resolve_qemu_release", return_value=release), mock.patch.object(provision, "find_7zip", return_value=None):
+        with mock.patch.object(provision, "resolve_qemu_release", return_value=release), mock.patch.object(
+            provision, "find_7zip", return_value=None
+        ), mock.patch.object(provision, "is_windows", return_value=False):
             with self.assertRaises(VmProvisionError) as ctx:
                 self.prov._ensure_qemu(True)
         self.assertEqual(ctx.exception.code, "sevenzip_missing")
@@ -620,7 +927,9 @@ class FullSetupTests(ProvisionTestBase):
         )
 
     def _run(self, fetch, *args, **kwargs):
-        with self._patch(fetch), mock.patch.object(VmProvisioner, "_run_tool", fake_qemu_img_tool):
+        with self._patch(fetch), mock.patch.object(VmProvisioner, "_run_tool", fake_qemu_img_tool), mock.patch.object(
+            provision, "find_7zip", return_value="/fake/7zz"
+        ):
             self.prov._test_tool_records = self.tool_records
             return self.prov.run_sync(*args, **kwargs)
 

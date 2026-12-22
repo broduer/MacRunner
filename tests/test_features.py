@@ -482,8 +482,10 @@ class PreflightTests(unittest.TestCase):
             gate.release("backup")
         self.assertIsNone(gate.owner())
 
-    def test_missing_7zip_is_checked_before_qemu_resolution_or_download(self):
+    def test_missing_7zip_on_non_windows_stops_before_qemu_resolution(self):
         with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
+            provision, "is_windows", return_value=False
+        ), mock.patch.object(
             provision, "resolve_qemu_release", side_effect=AssertionError("must not resolve QEMU before the 7-Zip check")
         ), mock.patch.object(VmProvisioner, "_download_file", side_effect=AssertionError("must not download before the 7-Zip check")):
             with self.assertRaises(VmProvisionError) as ctx:
@@ -491,6 +493,16 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "sevenzip_missing")
         self.assertIn("7-Zip", ctx.exception.message)
 
+
+    def test_windows_missing_7zip_is_not_a_preflight_warning(self):
+        self.store.update({"runtime": {"qemu": {"accelerator": "tcg", "memory_mb": 8192, "cpu_cores": 4}}})
+        with self._env(find_7zip=None, is_windows=True):
+            preflight = self.prov.status()["preflight"]
+        self.assertTrue(preflight["ok"])
+        self.assertEqual(preflight["warnings"], 0)
+        sevenzip = next(item for item in preflight["checks"] if item["id"] == "sevenzip")
+        self.assertEqual(sevenzip["status"], "ok")
+        self.assertIn("downloaded automatically", sevenzip["detail"])
 
 class CliParserTests(unittest.TestCase):
     def test_new_commands_parse(self):

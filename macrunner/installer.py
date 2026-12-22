@@ -136,7 +136,7 @@ class Installer:
         finalized = False
         try:
             try:
-                info, extractor = inspect_dmg(path, workdir=inspect_dir)
+                info, extractor = inspect_dmg(path, workdir=inspect_dir, data_dir=self.data_dir)
             except DmgError:
                 raise
             except BundleError as exc:

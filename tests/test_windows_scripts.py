@@ -52,6 +52,8 @@ class WindowsScriptFileTests(unittest.TestCase):
         for name in ("README.md", "install.ps1", "install.cmd", "uninstall.ps1", "uninstall.cmd", "smoke-test.ps1", "smoke-test.cmd"):
             self.assertIn(f'"{name}"', text)
         self.assertIn("macrunner_cli.py", text)
+        self.assertIn("tools\\7zip\\7z.exe", text)
+        self.assertIn("download a checked copy", text)
         self.assertIn("Get-NetTCPConnection", text)
         self.assertIn("Get-NetTCPConnection", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
 
@@ -64,6 +66,9 @@ class WindowsScriptFileTests(unittest.TestCase):
             '"--json"',
             "Find-Python",
             "Find-SevenZip",
+            "tools\\7zip\\7z.exe",
+            "7-Zip is not installed yet",
+            '"WARN"',
             "SMOKE TEST PASSED",
             "SMOKE TEST FAILED",
             "Write-Result",
