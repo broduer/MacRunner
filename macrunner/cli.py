@@ -28,9 +28,10 @@ from .server import (
     make_server,
 )
 from .sshkey import ensure_ssh_key
+from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
-COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "version")
+COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "version")
 
 
 def _print_error(message: str) -> None:
@@ -307,6 +308,30 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
         return 0
     finally:
         context.close()
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    context = _context()
+    result = context.transfers.send_local(Path(args.path), args.folder)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Sent {result['filename']} ({format_bytes(result.get('size_bytes'))}) to {result['remote_path']} on the Mac.")
+    return 0
+
+
+def cmd_receive(args: argparse.Namespace) -> int:
+    context = _context()
+    filename = transfer_filename(args.remote_path)
+    target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
+    if target.is_dir():
+        target = target / filename
+    result = context.transfers.download_to(args.remote_path, target)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Saved {result['filename']} ({format_bytes(result.get('size_bytes'))}) to {result['path']}.")
+    return 0
 
 
 def _cmd_vm_disk(context: AppContext, args: argparse.Namespace) -> int:
@@ -727,6 +752,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON")
     diagnostics.set_defaults(func=cmd_diagnostics)
+
+    send = sub.add_parser("send", help="Send one file to the Mac through SSH")
+    send.add_argument("path", help="Local file to send")
+    send.add_argument("--folder", default="MacRunner", help="Destination folder inside the Mac user's home (default: MacRunner)")
+    send.add_argument("--json", action="store_true", help="Print JSON")
+    send.set_defaults(func=cmd_send)
+
+    receive = sub.add_parser("receive", help="Download one file from the Mac through SSH")
+    receive.add_argument("remote_path", help="File path on the Mac, such as ~/Documents/report.pdf")
+    receive.add_argument("--output", "-o", default=None, help="Local file or folder path (default: current folder)")
+    receive.add_argument("--json", action="store_true", help="Print JSON")
+    receive.set_defaults(func=cmd_receive)
 
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime")
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)

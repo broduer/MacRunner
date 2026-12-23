@@ -13,7 +13,7 @@ from typing import Any
 
 from .archive import make_app_archive, validate_bundle_basename
 from .library import Library
-from .util import HOST_RE, SSH_USER_RE, AppError, is_valid_app_id, shell_quote, truncate
+from .util import HOST_RE, SSH_USER_RE, AppError, is_valid_app_id, safe_relative_path, sanitize_upload_filename, shell_quote, truncate
 
 PROBE_MARKER = "MACRUNNER_PROBE_V1"
 PS_MARKER = "MACRUNNER_PS_V1"
@@ -101,6 +101,39 @@ def parse_remote_error(result: CommandResult) -> str:
     if snippets:
         return truncate(" ".join(snippets[-4:]), MAX_REMOTE_ERROR)
     return "The command on the Mac failed."
+
+
+def _remote_path_expression(remote_path: str) -> str:
+    """Return a quoted shell expression for a path in the Mac user's home."""
+    if not isinstance(remote_path, str):
+        raise RemoteError("Enter a file path on the Mac.")
+    value = remote_path.strip()
+    if not value:
+        raise RemoteError("Enter a file path on the Mac.")
+    if len(value) > 1024 or any(ch in value for ch in ("\x00", "\r", "\n")):
+        raise RemoteError("The file path on the Mac is not valid.")
+    if value == "~" or value == "~/":
+        raise RemoteError("Enter a file path, not only the home folder.")
+    if value.startswith("~/"):
+        rest = value[2:].lstrip("/")
+        if not rest:
+            raise RemoteError("Enter a file path, not only the home folder.")
+        return f'"$HOME"/{shell_quote(rest)}'
+    if value.startswith("/"):
+        return shell_quote(value)
+    return f'"$HOME"/{shell_quote(value)}'
+
+
+def _transfer_folder(folder: str | None) -> str:
+    raw = str(folder or "").strip().replace("\\", "/") or "MacRunner"
+    try:
+        safe = safe_relative_path(raw)
+    except AppError as exc:
+        raise RemoteError("The destination folder must be a relative folder inside the Mac user's home, such as MacRunner or Downloads.") from None
+    text = safe.as_posix()
+    if len(text) > 240:
+        raise RemoteError("The destination folder path is too long.")
+    return text
 
 
 def _validate_bundle_component(name: str, label: str) -> None:
@@ -436,3 +469,98 @@ echo "MACRUNNER_REMOVED"
         result = self.run(script, timeout=60)
         if not result.ok:
             raise RemoteError(parse_remote_error(result))
+
+    # ---- file transfer --------------------------------------------------
+
+    def send_file(self, local_path: Path, folder: str = "MacRunner", timeout: int = 1800) -> dict[str, Any]:
+        """Upload one file into a folder inside the Mac user's home."""
+        self.validate(need_upload=True)
+        source = Path(local_path)
+        if not source.is_file():
+            raise RemoteError(f"The file to send is missing: {source}")
+        try:
+            filename = sanitize_upload_filename(source.name)
+        except AppError as exc:
+            raise RemoteError(exc.message) from None
+        remote_folder = _transfer_folder(folder)
+        temp_name = f"transfer-{uuid.uuid4().hex[:12]}.bin"
+        remote_rel = f".macrunner/incoming/{temp_name}"
+        self.upload(source, remote_rel, timeout=timeout)
+        quoted_dir = shell_quote(remote_folder)
+        quoted_name = shell_quote(filename)
+        script = f"""set -eu
+TMP="$HOME/.macrunner/incoming/{temp_name}"
+DEST_DIR="$HOME"/{quoted_dir}
+trap 'rm -f "$TMP"' EXIT
+mkdir -p "$DEST_DIR"
+mv -f "$TMP" "$DEST_DIR"/{quoted_name}
+echo "MACRUNNER_TRANSFER_SENT"
+"""
+        result = self.run(script, timeout=120)
+        if not result.ok:
+            raise RemoteError(parse_remote_error(result))
+        return {
+            "filename": filename,
+            "folder": remote_folder,
+            "remote_path": f"~/{remote_folder}/{filename}",
+            "size_bytes": source.stat().st_size,
+        }
+
+    def download(self, remote_path: str, local_path: Path, timeout: int = 1800) -> dict[str, Any]:
+        """Copy one file from the Mac to a local path using SSH."""
+        self.validate()
+        expression = _remote_path_expression(remote_path)
+        target = Path(local_path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RemoteError(f"Could not create the local download folder: {exc}") from None
+        args = [
+            self.ssh_path or "ssh",
+            "-T",
+            "-p",
+            str(self.port),
+            *self._common_opts(),
+            self.destination,
+            f"cat -- {expression}",
+        ]
+        proc = None
+        try:
+            with target.open("wb") as output:
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.PIPE,
+                    creationflags=_creation_flags(),
+                )
+                _stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RemoteError("Downloading the file from the Mac timed out.") from None
+        except OSError as exc:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RemoteError(f"Could not start the file download: {exc}") from None
+        if proc.returncode != 0:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            text = (stderr or b"").decode("utf-8", "replace")
+            lowered = text.lower()
+            if "no such file or directory" in lowered or "not a regular file" in lowered or "is a directory" in lowered:
+                raise RemoteError(f"MacRunner could not find a file at {remote_path.strip()} on the Mac.")
+            raise RemoteError(friendly_ssh_error(text, self.host, self.port))
+        return {"size_bytes": target.stat().st_size if target.is_file() else 0}

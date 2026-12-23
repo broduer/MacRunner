@@ -1,0 +1,273 @@
+"""Tests for SSH file send/download and the transfer manager."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from macrunner.remote import CommandResult, MacHost, RemoteError, _remote_path_expression, _transfer_folder
+from macrunner.transfer import TransferManager, TransferError, transfer_filename
+
+
+class FakeUploads:
+    def __init__(self, source: Path, kind: str = "file"):
+        self.source = source
+        self.kind = kind
+        self.discarded = []
+
+    def prepare_commit(self, session_id):
+        meta = {"kind": self.kind, "filename": self.source.name}
+        return meta, self.source, self.source.parent
+
+    def discard(self, session_id):
+        self.discarded.append(session_id)
+
+
+class FakeHost:
+    def __init__(self):
+        self.sent = []
+        self.downloads = []
+        self.fail = None
+
+    def send_file(self, source, folder="MacRunner"):
+        if self.fail:
+            raise self.fail
+        self.sent.append((Path(source), folder))
+        return {"filename": Path(source).name, "folder": "Downloads", "remote_path": f"~/Downloads/{Path(source).name}", "size_bytes": Path(source).stat().st_size}
+
+    def download(self, remote_path, local_path):
+        if self.fail:
+            raise self.fail
+        self.downloads.append((remote_path, Path(local_path)))
+        data = b"report bytes"
+        Path(local_path).write_bytes(data)
+        return {"size_bytes": len(data)}
+
+
+class FakeRuntime:
+    def __init__(self, host: FakeHost):
+        self.host = host
+        self.checks = 0
+        self.invalidated = 0
+
+    def require_online(self):
+        self.checks += 1
+
+    def get_host(self):
+        return self.host
+
+    def invalidate(self):
+        self.invalidated += 1
+
+
+class PathAndFilenameTests(unittest.TestCase):
+    def test_remote_path_expression_quotes_home_and_absolute_paths(self):
+        self.assertEqual(_remote_path_expression("~/Documents/a b.pdf"), "\"$HOME\"/'Documents/a b.pdf'")
+        self.assertEqual(_remote_path_expression("Downloads/file.txt"), "\"$HOME\"/'Downloads/file.txt'")
+        self.assertEqual(_remote_path_expression("/tmp/x'y"), "'/tmp/x'\\''y'")
+        for bad in ("", "   ", "~", "~/", "a\nb", "x" * 1025, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RemoteError):
+                    _remote_path_expression(bad)
+
+    def test_transfer_folder_is_safe_relative(self):
+        self.assertEqual(_transfer_folder(""), "MacRunner")
+        self.assertEqual(_transfer_folder("Downloads\\Work"), "Downloads/Work")
+        for bad in ("../escape", "/etc", "a/../../b", "x" * 250):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RemoteError):
+                    _transfer_folder(bad)
+
+    def test_download_filename_is_clean(self):
+        self.assertEqual(transfer_filename("~/Documents/My Report.pdf"), "My Report.pdf")
+        self.assertEqual(transfer_filename("~/Downloads/folder/"), "folder")
+        self.assertEqual(transfer_filename("~/Downloads/.."), "download")
+        self.assertEqual(transfer_filename("bad\x00name\n.txt"), "badname.txt")
+
+
+class MacHostTransferTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.host = MacHost(host="192.168.1.20", port=22, user="me", key_path="", tmp_dir=self.root / "tmp")
+        self.host.ssh_path = "ssh"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_send_file_uploads_to_incoming_then_moves(self):
+        source = self.root / "My Report.pdf"
+        source.write_bytes(b"pdf-data")
+        run_result = CommandResult(0, "MACRUNNER_TRANSFER_SENT\n", "")
+        with mock.patch.object(self.host, "validate") as validate, mock.patch.object(
+            self.host, "upload"
+        ) as upload, mock.patch.object(self.host, "run", return_value=run_result) as run:
+            result = self.host.send_file(source, folder="Downloads/Work")
+        validate.assert_called_once_with(need_upload=True)
+        remote_rel = upload.call_args.args[1]
+        self.assertRegex(remote_rel, r"^\.macrunner/incoming/transfer-[a-f0-9]{12}\.bin$")
+        script = run.call_args.args[0]
+        self.assertIn("DEST_DIR=\"$HOME\"/'Downloads/Work'", script)
+        self.assertIn("'My Report.pdf'", script)
+        self.assertIn("mv -f", script)
+        self.assertEqual(result["filename"], "My Report.pdf")
+        self.assertEqual(result["folder"], "Downloads/Work")
+        self.assertEqual(result["remote_path"], "~/Downloads/Work/My Report.pdf")
+        self.assertEqual(result["size_bytes"], 8)
+
+    def test_send_file_rejects_missing_source(self):
+        with self.assertRaises(RemoteError) as ctx:
+            self.host.send_file(self.root / "missing.txt")
+        self.assertIn("missing", ctx.exception.message)
+
+    def test_send_file_reports_remote_failure(self):
+        source = self.root / "file.txt"
+        source.write_bytes(b"data")
+        with mock.patch.object(self.host, "validate"), mock.patch.object(self.host, "upload"), mock.patch.object(
+            self.host, "run", return_value=CommandResult(1, "", "MACRUNNER_ERROR:No space left on device")
+        ):
+            with self.assertRaises(RemoteError) as ctx:
+                self.host.send_file(source, folder="Downloads")
+        self.assertIn("No space left on device", ctx.exception.message)
+
+    def test_download_streams_stdout_to_file(self):
+        target = self.root / "downloads" / "report.pdf"
+
+        def fake_popen(args, **kwargs):
+            kwargs["stdout"].write(b"remote-report")
+            fake_proc = mock.Mock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = (b"", b"")
+            fake_proc.args = args
+            return fake_proc
+
+        with mock.patch.object(self.host, "validate"), mock.patch("macrunner.remote.subprocess.Popen", side_effect=fake_popen) as popen:
+            result = self.host.download("~/Documents/My Report.pdf", target)
+        self.assertEqual(target.read_bytes(), b"remote-report")
+        self.assertEqual(result, {"size_bytes": 13})
+        args = popen.call_args.args[0]
+        self.assertEqual(args[-1], "cat -- \"$HOME\"/'Documents/My Report.pdf'")
+        self.assertEqual(args[0], "ssh")
+        self.assertIn("me@192.168.1.20", args)
+
+    def test_download_missing_remote_file_cleans_target(self):
+        target = self.root / "report.pdf"
+
+        def fake_popen(args, **kwargs):
+            kwargs["stdout"].write(b"")
+            fake_proc = mock.Mock()
+            fake_proc.returncode = 1
+            fake_proc.communicate.return_value = (b"", b"cat: report.pdf: No such file or directory\n")
+            return fake_proc
+
+        with mock.patch.object(self.host, "validate"), mock.patch("macrunner.remote.subprocess.Popen", side_effect=fake_popen):
+            with self.assertRaises(RemoteError) as ctx:
+                self.host.download("~/Documents/report.pdf", target)
+        self.assertIn("could not find a file", ctx.exception.message)
+        self.assertFalse(target.exists())
+
+
+class TransferManagerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.source = self.root / "note.txt"
+        self.source.write_bytes(b"hello")
+        self.host = FakeHost()
+        self.runtime = FakeRuntime(self.host)
+        self.uploads = FakeUploads(self.source)
+        self.manager = TransferManager(self.root / "data", self.runtime, self.uploads)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_send_uploaded_file_and_discard_session(self):
+        result = self.manager.send_uploaded("a" * 24, "Downloads")
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.host.sent, [(self.source, "Downloads")])
+        self.assertEqual(self.uploads.discarded, ["a" * 24])
+        self.assertEqual(self.runtime.checks, 1)
+
+    def test_send_rejects_folder_upload(self):
+        uploads = FakeUploads(self.root, kind="folder")
+        manager = TransferManager(self.root / "data2", self.runtime, uploads)
+        with self.assertRaises(TransferError) as ctx:
+            manager.send_uploaded("b" * 24)
+        self.assertEqual(ctx.exception.code, "invalid_transfer")
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_send_remote_error_invalidates_runtime(self):
+        self.host.fail = RemoteError("offline")
+        with self.assertRaises(RemoteError):
+            self.manager.send_uploaded("c" * 24)
+        self.assertEqual(self.runtime.invalidated, 1)
+        self.assertEqual(self.uploads.discarded, [])
+
+    def test_send_local_file(self):
+        local = self.root / "local.txt"
+        local.write_bytes(b"abc")
+        result = self.manager.send_local(local, "MacRunner")
+        self.assertEqual(result["filename"], "local.txt")
+        self.assertEqual(result["remote_path"], "~/Downloads/local.txt")
+        self.assertEqual(self.host.sent[0], (local, "MacRunner"))
+
+    def test_download_to_writes_target_atomically(self):
+        target = self.root / "out" / "report.pdf"
+        result = self.manager.download_to("~/Documents/report.pdf", target)
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), b"report bytes")
+        self.assertEqual(result["filename"], "report.pdf")
+        self.assertEqual(result["size_bytes"], 12)
+        leftovers = list(target.parent.glob(".report.pdf.download-*"))
+        self.assertEqual(leftovers, [])
+
+    def test_download_to_remote_error_keeps_existing_target(self):
+        target = self.root / "report.pdf"
+        target.write_bytes(b"keep-me")
+        self.host.fail = RemoteError("gone")
+        with self.assertRaises(RemoteError):
+            self.manager.download_to("~/report.pdf", target)
+        self.assertEqual(target.read_bytes(), b"keep-me")
+        self.assertEqual(self.runtime.invalidated, 1)
+
+    def test_prepare_download_returns_one_time_token_and_data(self):
+        prepared = self.manager.prepare_download("~/Documents/My Report.pdf")
+        self.assertTrue(prepared["ok"])
+        self.assertRegex(prepared["token"], r"^[a-f0-9]{24}$")
+        self.assertEqual(prepared["filename"], "My Report.pdf")
+        self.assertEqual(prepared["size_bytes"], 12)
+        path, meta = self.manager.download_path(prepared["token"])
+        self.assertEqual(path.read_bytes(), b"report bytes")
+        self.assertEqual(meta["filename"], "My Report.pdf")
+        self.manager.discard_download(prepared["token"])
+        self.assertFalse(path.exists())
+        with self.assertRaises(TransferError) as ctx:
+            self.manager.download_path(prepared["token"])
+        self.assertEqual(ctx.exception.code, "transfer_not_found")
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_invalid_download_token(self):
+        for token in ("../x", "a" * 23, "A" * 24, ""):
+            with self.subTest(token=token):
+                with self.assertRaises(TransferError) as ctx:
+                    self.manager.download_path(token)
+                self.assertEqual(ctx.exception.status, 404)
+
+    def test_cleanup_stale_downloads(self):
+        stale = self.manager.root / "old.bin"
+        stale.write_bytes(b"old")
+        import os, time
+
+        old = time.time() - 48 * 3600
+        os.utime(stale, (old, old))
+        fresh = self.manager.root / "new.bin"
+        fresh.write_bytes(b"new")
+        self.manager.cleanup_stale()
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

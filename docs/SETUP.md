@@ -165,6 +165,13 @@ The local QEMU VM is the default and does not need a second computer. Remote mod
 
 Remote screen sharing uses a local SSH tunnel: MacRunner forwards a loopback port on this PC to the Mac's Screen Sharing port through SSH. VNC traffic does not go over the network in clear text. The tunnel closes when MacRunner stops.
 
+In remote mode, the **File transfer** card on the Runtime page can send one file to a folder in the Mac user's home (`MacRunner` by default) or download a file from the Mac. From a terminal, use:
+
+```
+macrunner send report.pdf --folder Downloads
+macrunner receive ~/Documents/report.pdf -o report.pdf
+```
+
 MacRunner also checks an app's minimum macOS version before launch. If the connected Mac has an older macOS version, launch stops and tells you which version the app needs.
 
 ## 6. VM disk backups

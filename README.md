@@ -97,6 +97,10 @@ The **VM disk** card on the Runtime page (or `macrunner vm disk-info | disk-chec
 
 App uploads use resumable chunks. If the connection drops, MacRunner asks the server how many bytes it already has and continues from that offset. **Cancel upload** stops the transfer and deletes the partial upload session. After the upload ends, installing runs as a background job, and the install dialog shows live progress and steps until the app is in the library.
 
+## File transfer with the Mac
+
+In remote mode, use the **File transfer** card on the Runtime page to send a file from this PC to a folder inside the Mac user's home (default `MacRunner`) or to download a file from the Mac through SSH. Downloads are prepared to a temporary file and removed after the browser fetches them. The same actions are `macrunner send <file> [--folder NAME]` and `macrunner receive <remote-path> [-o LOCAL]`.
+
 ## Diagnostics
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, private SSH keys, and uploaded files. It helps when you ask for support.
@@ -131,6 +135,8 @@ python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
 python -m macrunner runtime status | test | ssh-key [--json]
+python -m macrunner send <file> [--folder NAME] [--json]
+python -m macrunner receive <remote-path> [-o LOCAL] [--json]
 ```
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:

@@ -291,6 +291,98 @@ class DiskApiTests(ApiTestBase):
         self.assertEqual(data["error"]["code"], "invalid_size")
 
 
+class TransferApiTests(ApiTestBase):
+    def _upload_file(self, data=b"hello"):
+        status, _headers, begin = self.json_request(
+            "POST", "/api/install/begin", {"kind": "file", "filename": "note.txt"}
+        )
+        self.assertEqual(status, 200)
+        session_id = begin["session_id"]
+        status, _headers, uploaded = self.json_request(
+            "PUT", f"/api/install/upload/{session_id}", raw=data, headers={"Content-Type": "application/octet-stream"}
+        )
+        self.assertEqual(status, 200, uploaded)
+        return session_id
+
+    def test_send_uploaded_file_to_mac(self):
+        session_id = self._upload_file(b"hello")
+        host = mock.Mock()
+        sent_data = []
+
+        def fake_send(source, folder="MacRunner"):
+            sent_data.append(Path(source).read_bytes())
+            return {
+                "filename": "note.txt",
+                "folder": folder,
+                "remote_path": "~/Downloads/note.txt",
+                "size_bytes": 5,
+            }
+
+        host.send_file.side_effect = fake_send
+        with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request(
+                "POST", "/api/transfer/send", {"session_id": session_id, "folder": "Downloads"}
+            )
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["remote_path"], "~/Downloads/note.txt")
+        host.send_file.assert_called_once()
+        self.assertEqual(host.send_file.call_args.kwargs["folder"], "Downloads")
+        self.assertEqual(sent_data, [b"hello"])
+        self.assertFalse((self.data_dir / "tmp" / "uploads" / session_id).exists())
+        status, _headers, data = self.json_request("POST", "/api/transfer/send", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+
+    def test_prepare_download_and_stream_once(self):
+        host = mock.Mock()
+
+        def fake_download(remote_path, local_path):
+            Path(local_path).write_bytes(b"pdf-bytes")
+            return {"size_bytes": 9}
+
+        host.download.side_effect = fake_download
+        with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request(
+                "POST", "/api/transfer/prepare-download", {"path": "~/Documents/My Report.pdf"}
+            )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["filename"], "My Report.pdf")
+        self.assertEqual(data["size_bytes"], 9)
+        token = data["token"]
+
+        status, headers, body = self.request("GET", f"/api/transfer/download/{token}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"pdf-bytes")
+        self.assertIn("attachment; filename=\"My Report.pdf\"", headers["content-disposition"])
+        self.assertEqual(headers["content-length"], "9")
+        status, _headers, data = self.json_request("GET", f"/api/transfer/download/{token}")
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"]["code"], "transfer_not_found")
+        with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request("POST", "/api/transfer/prepare-download", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+
+    def test_transfer_offline_error_is_reported(self):
+        from macrunner.runtime import RuntimeOffline
+
+        session_id = self._upload_file()
+        with mock.patch.object(self.app.runtime, "require_online", side_effect=RuntimeOffline("The Mac is offline.")):
+            status, _headers, data = self.json_request(
+                "POST", "/api/transfer/send", {"session_id": session_id, "folder": "Downloads"}
+            )
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "runtime_offline")
+        self.assertIn("offline", data["error"]["message"].lower())
+
+
 class StaticUiTests(ApiTestBase):
     def test_tunnel_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
@@ -321,6 +413,19 @@ class StaticUiTests(ApiTestBase):
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(".disk-grid", css.decode("utf-8"))
+
+    def test_transfer_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        text = app_js.decode("utf-8")
+        for marker in ("runtime-transfer-host", "pick-transfer-file", "receive-file"):
+            self.assertIn(marker, text)
+        status, _headers, index_html = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn('id="transfer-file-input"', index_html.decode("utf-8"))
+        status, _headers, css = self.request("GET", "/static/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn(".transfer-progress", css.decode("utf-8"))
 
 
 class CliTests(ApiTestBase):
@@ -358,6 +463,20 @@ class CliTests(ApiTestBase):
             code = cli.main(["vm", "disk-resize", "120"])
         self.assertEqual(code, 0)
         context.disk.resize.assert_called_once_with(120)
+
+    def test_cli_transfer_commands(self):
+        parser = cli.build_parser()
+        send = parser.parse_args(["send", "report.pdf", "--folder", "Downloads", "--json"])
+        self.assertEqual(send.command, "send")
+        self.assertEqual(send.path, "report.pdf")
+        self.assertEqual(send.folder, "Downloads")
+        self.assertTrue(send.json)
+        receive = parser.parse_args(["receive", "~/Documents/report.pdf", "-o", "out.pdf", "--json"])
+        self.assertEqual(receive.command, "receive")
+        self.assertEqual(receive.remote_path, "~/Documents/report.pdf")
+        self.assertEqual(receive.output, "out.pdf")
+        self.assertIn("send", cli.COMMANDS)
+        self.assertIn("receive", cli.COMMANDS)
 
 
 if __name__ == "__main__":

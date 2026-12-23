@@ -8,6 +8,7 @@ const ICON_PATHS = {
   guide: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 22V5.5Z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5A2.5 2.5 0 0 1 20 22V5.5Z"/>',
   install: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>',
   upload: '<path d="M12 16V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  download: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
   play: '<path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
   trash: '<path d="M4 7h16M9 7V4.8A.8.8 0 0 1 9.8 4h4.4a.8.8 0 0 1 .8.8V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 11v5.5M14 11v5.5"/>',
@@ -117,6 +118,7 @@ const state = {
   diskError: "",
   diskResult: null,
   diskResizeGb: null,
+  transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "" },
 };
 
 /* ---------- Small helpers ---------- */
@@ -1766,6 +1768,142 @@ async function resizeDisk() {
   }
 }
 
+/* ---------- SSH file transfer ---------- */
+
+function transferCardHtml() {
+  const online = Boolean(state.overview?.runtime?.online);
+  const transfer = state.transfer;
+  const busy = transfer.busy;
+  const percent = Math.round(Math.max(0, Math.min(1, Number(transfer.progress) || 0)) * 100);
+  const status = transfer.error
+    ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(transfer.error)}</span></div>`
+    : transfer.busy
+      ? `<div class="transfer-progress"><div class="progress"><span style="width:${Math.max(4, percent)}%"></span></div><span>${esc(transfer.text || "Working…")}</span></div>`
+      : transfer.result
+        ? `<div class="backup-note">${icon("check", "icon-sm")}<span>${esc(transfer.result)}</span></div>`
+        : "";
+  return `
+    <section class="form-card backup-card" id="transfer-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Transfer files</h2>
+          <p>Send one file from this PC to the Mac, or download one file from the Mac. Both directions use your SSH login and keep working when the screen is closed.</p>
+        </div>
+      </div>
+      ${!online ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Connect to the Mac before you send or download files. In local VM mode, start the VM and wait for SSH.</span></p>` : ""}
+      <div class="field-grid">
+        <div class="field">
+          <label for="transfer-send-folder">Send to a folder in the Mac home</label>
+          <input class="input" id="transfer-send-folder" value="${esc(transfer.folder)}" placeholder="MacRunner" autocomplete="off" ${busy ? "disabled" : ""}>
+          <span class="hint">Relative to the Mac user's home folder. MacRunner creates the folder when needed.</span>
+          <div class="card-actions">
+            <button class="btn btn-soft btn-sm" type="button" data-action="pick-transfer-file" ${!online || busy ? "disabled" : ""}>${busy && transfer.mode === "send" ? `<span class="spinner"></span>Sending…` : `${icon("upload")}Send file…`}</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="transfer-receive-path">File path on the Mac</label>
+          <input class="input mono" id="transfer-receive-path" value="${esc(transfer.remotePath)}" placeholder="~/Documents/report.pdf" autocomplete="off" ${busy ? "disabled" : ""}>
+          <span class="hint">Use a path inside the Mac user's home, or a full path such as /tmp/file.zip.</span>
+          <div class="card-actions">
+            <button class="btn btn-soft btn-sm" type="button" data-action="receive-file" ${!online || busy ? "disabled" : ""}>${busy && transfer.mode === "receive" ? `<span class="spinner"></span>Preparing…` : `${icon("download")}Download from Mac`}</button>
+          </div>
+        </div>
+      </div>
+      ${status}
+    </section>`;
+}
+
+function refreshTransferDom(force = false) {
+  const host = document.getElementById("runtime-transfer-host");
+  if (!host) return;
+  const transfer = state.transfer;
+  const sig = JSON.stringify([
+    state.overview?.runtime?.online, transfer.busy, transfer.mode, transfer.progress,
+    transfer.text, transfer.error, transfer.result, transfer.fileName, transfer.folder, transfer.remotePath,
+  ]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  replaceCardHtml(host, transferCardHtml());
+}
+
+async function handleTransferFileInput(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file || state.transfer.busy) return;
+  const folderInput = document.getElementById("transfer-send-folder");
+  const folder = String(folderInput?.value ?? state.transfer.folder ?? "MacRunner").trim() || "MacRunner";
+  state.transfer = { ...state.transfer, busy: true, mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder };
+  state.install.cancelRequested = false;
+  refreshTransferDom(true);
+  let sessionId = null;
+  try {
+    state.transfer.text = `Uploading ${file.name}…`;
+    refreshTransferDom(true);
+    const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: file.name } });
+    sessionId = begin.session_id;
+    await uploadResumable(sessionId, null, file, {
+      fileKey: begin.filename,
+      total: file.size,
+      chunkSize: begin.chunk_size,
+      cancellable: false,
+      onProgress: (loaded) => {
+        state.transfer.progress = file.size ? Math.min(0.96, (loaded / file.size) * 0.96) : 0.5;
+        state.transfer.text = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(file.size)}…`;
+        refreshTransferDom(true);
+      },
+    });
+    state.transfer.progress = 0.97;
+    state.transfer.text = "Sending the file to the Mac through SSH…";
+    refreshTransferDom(true);
+    const data = await api("/api/transfer/send", { method: "POST", json: { session_id: sessionId, folder } });
+    sessionId = null;
+    state.transfer.progress = 1;
+    state.transfer.result = `Sent ${data.filename} (${fmtBytes(data.size_bytes)}) to ${data.remote_path}.`;
+    toast(state.transfer.result, "success", 6500);
+  } catch (error) {
+    state.transfer.error = error.message || "MacRunner could not send the file to the Mac.";
+    if (sessionId) {
+      try { await api(`/api/install/upload/${sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
+    }
+    toast(state.transfer.error, "error", 7000);
+  } finally {
+    state.transfer.busy = false;
+    refreshTransferDom(true);
+  }
+}
+
+async function receiveFile() {
+  if (state.transfer.busy) return;
+  const input = document.getElementById("transfer-receive-path");
+  const remotePath = String(input?.value ?? state.transfer.remotePath ?? "").trim();
+  state.transfer.remotePath = remotePath;
+  if (!remotePath) {
+    toast("Enter the path of a file on the Mac, such as ~/Documents/report.pdf.", "warn");
+    return;
+  }
+  state.transfer = { ...state.transfer, busy: true, mode: "receive", progress: 0.2, text: "Copying the file from the Mac through SSH…", error: "", result: "" };
+  refreshTransferDom(true);
+  try {
+    const data = await api("/api/transfer/prepare-download", { method: "POST", json: { path: remotePath } });
+    state.transfer.progress = 1;
+    const link = document.createElement("a");
+    link.href = `/api/transfer/download/${encodeURIComponent(data.token)}`;
+    link.download = data.filename || "download";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    state.transfer.result = `Download started: ${data.filename} (${fmtBytes(data.size_bytes)}).`;
+    toast(state.transfer.result, "success", 6000);
+  } catch (error) {
+    state.transfer.error = error.message || "MacRunner could not download that file from the Mac.";
+    toast(state.transfer.error, "error", 7000);
+  } finally {
+    state.transfer.busy = false;
+    refreshTransferDom(true);
+  }
+}
+
 /* ---------- App cards ---------- */
 
 function renderAppActions(app) {
@@ -2469,6 +2607,7 @@ function runtimePageHtml() {
         <div id="runtime-setup-host"></div>
         <div id="runtime-backups-host"></div>
         <div id="runtime-disk-host"></div>
+        <div id="runtime-transfer-host"></div>
         <div id="runtime-form-host">${runtimeFormHtml()}</div>
       </div>
       <aside class="runtime-side" aria-label="Runtime status">
@@ -2693,6 +2832,7 @@ function renderRoute({ preserveFocus = false } = {}) {
     refreshRuntimeSetupCard(true);
     refreshBackupsDom(true);
     refreshDiskDom(true);
+    refreshTransferDom(true);
     refreshRuntimeLivePanel(true);
     loadSshKey();
     loadBackups({ silent: true });
@@ -2730,6 +2870,7 @@ function syncLive() {
     refreshRuntimeLivePanel(false);
     refreshBackupsDom();
     refreshDiskDom();
+    refreshTransferDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -3038,6 +3179,7 @@ async function saveRuntimeSettings({ silent = false, rerender = false } = {}) {
     refreshRuntimeCard();
     refreshRuntimeLivePanel(true);
     refreshDiskDom(true);
+    refreshTransferDom(true);
     syncStage(false);
     if (!silent) toast("Runtime settings saved.", "success");
     loadCommandPreview();
@@ -4168,6 +4310,12 @@ async function handleDocumentClick(event) {
     case "resize-disk":
       resizeDisk();
       break;
+    case "pick-transfer-file":
+      document.getElementById("transfer-file-input")?.click();
+      break;
+    case "receive-file":
+      receiveFile();
+      break;
     case "refresh-log":
       loadVmLogs();
       break;
@@ -4260,6 +4408,10 @@ function handleDocumentChange(event) {
   }
   if (target.id === "folder-input") {
     handleFolderInputChange(event);
+    return;
+  }
+  if (target.id === "transfer-file-input") {
+    handleTransferFileInput(event);
     return;
   }
   if (target.closest?.("#runtime-form")) {

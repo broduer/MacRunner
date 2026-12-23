@@ -1047,6 +1047,7 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .disk-resize-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .disk-resize-row .field { flex: 1 1 190px; max-width: 260px; }
 .disk-resize-row .btn { margin-bottom: 1px; }
+.transfer-progress { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
 .job-row.is-canceled .job-status-icon { background: #fff4d6; color: #8a5a00; }
 .job-row.is-canceled .job-status { color: #7c5a10; }
 @media (max-width: 760px) {

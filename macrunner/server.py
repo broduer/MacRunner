@@ -17,7 +17,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
 from .backups import BACKUP_ID_RE, VMBackupManager
@@ -33,6 +33,7 @@ from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
+from .transfer import TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
 from .websocket import accept_key, bridge_websocket
@@ -161,11 +162,13 @@ class AppContext:
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
+        self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
             self.uploads.cleanup_stale()
+            self.transfers.cleanup_stale()
             self.install_jobs.prune()
         except (OSError, AppError):
             pass
@@ -661,6 +664,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 payload = app.uploads.status(match.group(1), relative)
                 self._send_json(200, {"ok": True, **payload})
                 return
+            match = re.fullmatch(r"/api/transfer/download/([a-f0-9]{24})", path)
+            if match:
+                self._handle_download(match.group(1))
+                return
             if path == "/api/runtime/ssh-key":
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
@@ -790,6 +797,25 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 result = app.disk.resize(body.get("size_gb"))
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, "resize": result, "disk": app.disk.info()})
+                return
+            if path == "/api/transfer/send":
+                body = self._read_json()
+                session_id = body.get("session_id")
+                if not isinstance(session_id, str):
+                    raise AppError("session_id is required.", code="bad_request")
+                folder = body.get("folder", "MacRunner")
+                if not isinstance(folder, str):
+                    raise AppError("folder must be text.", code="bad_request")
+                result = app.transfers.send_uploaded(session_id, folder)
+                self._send_json(200, result)
+                return
+            if path == "/api/transfer/prepare-download":
+                body = self._read_json()
+                remote_path = body.get("path")
+                if not isinstance(remote_path, str):
+                    raise AppError("Enter a file path on the Mac.", code="bad_request")
+                result = app.transfers.prepare_download(remote_path)
+                self._send_json(200, result)
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
@@ -930,6 +956,38 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, **result})
         finally:
             app.uploads.discard(session_id)
+
+    def _handle_download(self, token: str) -> None:
+        app = self.app
+        path, meta = app.transfers.download_path(token)
+        try:
+            self._send_download_file(path, str(meta.get("filename") or "download"))
+        finally:
+            app.transfers.discard_download(token)
+
+    def _send_download_file(self, path: Path, filename: str) -> None:
+        try:
+            handle = path.open("rb")
+        except OSError:
+            raise AppError("This download expired. Prepare it again.", code="transfer_not_found", status=404) from None
+        with handle:
+            size = path.stat().st_size
+            ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename).strip() or "download"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    shutil.copyfileobj(handle, self.wfile, length=1024 * 1024)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            self.close_connection = True
 
     # ---- static files ---------------------------------------------------
 
