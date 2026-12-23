@@ -1,5 +1,6 @@
 """HTTP API and static file tests for the MacRunner server."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -90,11 +91,15 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"startVmSetupFromForm", body)
         self.assertIn(b"copy-first-boot", body)
         self.assertIn(b"First-boot guide", body)
+        self.assertIn(b"backupsStorage", body)
+        self.assertIn(b"f-backup-keep", body)
+        self.assertIn(b"backup-tag-ok", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(b".setup-steps", body)
         self.assertIn(b".first-boot-step.is-current", body)
+        self.assertIn(b".backup-note-warn", body)
 
     def test_static_traversal_and_missing_routes(self):
         for path in (
@@ -759,19 +764,27 @@ class NewFeatureApiTests(ServerTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(data["backups"], [])
         self.assertEqual(data["total_bytes"], 0)
+        self.assertEqual(data["storage"]["used_bytes"], 0)
+        self.assertEqual(data["storage"]["keep_count"], 5)
+        self.assertEqual(data["storage"]["limit_bytes"], 0)
+        self.assertFalse(data["storage"]["over_limit"])
 
         status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "Before update"})
         self.assertEqual(status, 200, data)
         backup = data["backup"]
         self.assertEqual(backup["label"], "Before update")
         self.assertEqual(backup["bytes"], len(old_bytes))
+        self.assertEqual(backup["sha256"], hashlib.sha256(old_bytes).hexdigest())
         self.assertEqual(len(data["backups"]), 1)
         self.assertEqual(data["total_bytes"], len(old_bytes))
+        self.assertEqual(data["storage"]["used_bytes"], len(old_bytes))
 
         disk.write_bytes(b"QFI\xfb" + b"changed-disk" * 8)
         status, _headers, data = self.json_request("POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {})
         self.assertEqual(status, 200, data)
         self.assertEqual(data["restored"]["id"], backup["id"])
+        self.assertTrue(data["checksum"]["verified"])
+        self.assertEqual(data["checksum"]["sha256"], backup["sha256"])
         safety = data["safety_backup"]
         self.assertIsNotNone(safety)
         self.assertTrue(safety["automatic"])
@@ -793,6 +806,37 @@ class NewFeatureApiTests(ServerTestBase):
             status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {})
         self.assertEqual(status, 409)
         self.assertEqual(data["error"]["code"], "vm_running")
+
+    def test_backup_restore_api_rejects_tampered_and_legacy_backups(self):
+        disk = self._seed_disk()
+        old_bytes = disk.read_bytes()
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "Original"})
+        self.assertEqual(status, 200, data)
+        backup = data["backup"]
+        backup_disk = self.app.backups.backups_dir / backup["id"] / "disk.qcow2"
+        backup_disk.write_bytes(old_bytes[:-1] + bytes([old_bytes[-1] ^ 0xFF]))
+        changed = b"QFI\xfb" + b"changed-after-tamper" * 8
+        disk.write_bytes(changed)
+
+        status, _headers, data = self.json_request("POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "backup_checksum_mismatch")
+        self.assertIn("checksum", data["error"]["message"].lower())
+        self.assertEqual(disk.read_bytes(), changed)
+        self.assertEqual([item["id"] for item in self.app.backups.list()], [backup["id"]])
+
+        meta_path = self.app.backups.backups_dir / backup["id"] / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("sha256")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        status, _headers, data = self.json_request(
+            "POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {"background": True}
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "backup_checksum_missing")
+        self.assertIn("no saved SHA-256 checksum", data["error"]["message"])
+        self.assertEqual(disk.read_bytes(), changed)
+        self.assertEqual([item["id"] for item in self.app.backups.list()], [backup["id"]])
 
     def test_backup_and_restore_api_free_space_checks(self):
         disk = self._seed_disk()

@@ -411,6 +411,34 @@ def _vm_backup_failure(state: dict[str, Any], *, as_json: bool, action: str) -> 
     return 1
 
 
+def _backup_storage_lines(payload: dict[str, Any]) -> list[str]:
+    storage = payload.get("storage") or {}
+    used = storage.get("used_bytes", payload.get("total_bytes", 0))
+    free = storage.get("free_bytes")
+    keep = int(storage.get("keep_count") or 0)
+    limit = int(storage.get("limit_bytes") or 0)
+    parts = [f"{format_bytes(used)} used"]
+    parts.append(f"{format_bytes(free)} free on drive" if free is not None else "drive free space unknown")
+    parts.append("keep all backups" if keep == 0 else f"keep newest {keep}")
+    parts.append("no storage limit" if limit == 0 else f"storage limit {format_bytes(limit)}")
+    lines = ["Backup storage: " + " · ".join(parts) + "."]
+    if storage.get("over_limit"):
+        lines.append("Warning: backup storage is above the configured limit. Delete old backups or raise the limit in Runtime settings.")
+    return lines
+
+
+def _print_backup_cleanup(cleanup: dict[str, Any] | None) -> None:
+    cleanup = cleanup or {}
+    pruned = cleanup.get("pruned") or []
+    if pruned:
+        noun = "backup" if len(pruned) == 1 else "backups"
+        print(f"Removed {len(pruned)} old {noun} to stay within the retention or storage limits:")
+        for item in pruned:
+            print(f"  - {item.get('id') or 'unknown'}: {item.get('label') or 'Backup'} ({format_bytes(item.get('bytes'))})")
+    if cleanup.get("warning"):
+        print(f"Warning: {cleanup['warning']}")
+
+
 def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
     action = args.backup_command
     if action == "list":
@@ -421,10 +449,18 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
         items = payload["backups"]
         if not items:
             print("No VM disk backups yet. Run: macrunner vm backup create")
+            for line in _backup_storage_lines(payload):
+                print(line)
             return 0
-        print(f"{'ID':<21}  {'Name':<32}  {'Size':>10}  Created")
+        print(f"{'ID':<21}  {'Name':<32}  {'Size':>10}  {'Checksum':<9}  Created")
         for item in items:
-            print(f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  {item.get('created_at') or ''}")
+            checksum = "SHA-256" if item.get("sha256") else "missing"
+            print(
+                f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  "
+                f"{checksum:<9}  {item.get('created_at') or ''}"
+            )
+        for line in _backup_storage_lines(payload):
+            print(line)
         return 0
     if action == "create":
         state = context.backups.start_create(getattr(args, "label", None))
@@ -438,7 +474,10 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
             print(json.dumps({"ok": True, "backup": backup, **context.backups_payload()}, indent=2, ensure_ascii=False))
             return 0
         print(f"Created VM disk backup {backup['id']}: {backup['label']} ({format_bytes(backup['bytes'])}).")
+        if backup.get("sha256"):
+            print(f"Recorded SHA-256 checksum: {backup['sha256']}")
         print(f"Folder: {context.backups.backups_dir / backup['id']}")
+        _print_backup_cleanup(state.get("cleanup"))
         return 0
     if action == "restore":
         state = context.backups.start_restore(args.id)
@@ -447,15 +486,22 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
             return 130
         if status != "done":
             return _vm_backup_failure(state, as_json=args.json, action="restore")
-        result = {"restored": state.get("restored"), "safety_backup": state.get("safety_backup")}
+        result = {
+            "restored": state.get("restored"),
+            "safety_backup": state.get("safety_backup"),
+            "checksum": state.get("checksum"),
+        }
         if args.json:
             print(json.dumps({"ok": True, **result, **context.backups_payload()}, indent=2, ensure_ascii=False))
             return 0
         restored = result["restored"]
+        if (result.get("checksum") or {}).get("verified"):
+            print("Verified the backup checksum (SHA-256).")
         print(f"Restored the macOS disk from backup {restored['id']} ({restored['label']}).")
         safety = result.get("safety_backup")
         if safety:
             print(f"Saved the previous disk as safety backup {safety['id']}.")
+        _print_backup_cleanup(state.get("cleanup"))
         return 0
     if action == "remove":
         removed = context.backups.remove(args.id)

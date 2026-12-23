@@ -1,5 +1,6 @@
 """Tests for setup preflight checks, SSH keys, VM disk backups, and new CLI commands."""
 
+import hashlib
 import io
 import json
 import os
@@ -16,10 +17,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from macrunner import backups as backups_module
 from macrunner import cli, provision, sshkey
 from macrunner.backups import BackupError, FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.cli import build_parser
-from macrunner.config import ConfigStore
+from macrunner.config import GB_BYTES, ConfigStore, backup_limits
 from macrunner.firstboot import authorize_key_command, build_first_boot_state
 from macrunner.library import Library
 from macrunner.provision import SetupCanceled, VmProvisioner, VmProvisionError
@@ -716,8 +718,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(running["action"], "restore")
             self.assertEqual(running["status"], "running")
             self.assertEqual(running["phase"], "restoring")
-            self.assertEqual(running["bytes_total"], len(self.old_bytes) + len(new_bytes))
-            self.assertEqual(running["bytes_done"], len(new_bytes))
+            self.assertEqual(running["bytes_total"], len(self.old_bytes) * 2 + len(new_bytes))
+            self.assertEqual(running["bytes_done"], len(self.old_bytes) + len(new_bytes))
             self.assertIsNotNone(running["safety_backup"])
             safety_id = running["safety_backup"]["id"]
             self.assertIn(safety_id, [item["id"] for item in self.manager.list()])
@@ -828,6 +830,256 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(state["error"]["code"], "restore_failed")
         self.assertIsNotNone(state["safety_backup"])
         self.assertEqual(len(self.manager.list()), 2)
+
+
+    def test_create_records_sha256_and_restore_reports_verified_checksum(self):
+        backup = self.manager.create("Hashed")
+        expected = hashlib.sha256(self.old_bytes).hexdigest()
+        self.assertEqual(backup["sha256"], expected)
+        folder = self.manager.backups_dir / backup["id"]
+        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["sha256"], expected)
+
+        new_bytes = b"QFI\xfb" + b"newer-disk-data" * 10
+        self.disk.write_bytes(new_bytes)
+        result = self.manager.restore(backup["id"])
+        self.assertEqual(result["checksum"], {"algorithm": "sha256", "sha256": expected, "verified": True})
+        self.assertEqual(self.disk.read_bytes(), self.old_bytes)
+        safety = result["safety_backup"]
+        self.assertEqual(safety["sha256"], hashlib.sha256(new_bytes).hexdigest())
+        self.assertNotEqual(safety["id"], backup["id"])
+        state = self.manager.operation()
+        self.assertTrue(state["checksum"]["verified"])
+        self.assertIn("checksum matched", state["message"])
+
+    def test_tampered_backup_fails_checksum_before_disk_or_safety_changes(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"changed-disk-data" * 12
+        self.disk.write_bytes(new_bytes)
+        backup_disk = self.manager.backups_dir / backup["id"] / "disk.qcow2"
+        tampered = bytearray(self.old_bytes)
+        tampered[-1] ^= 0xFF
+        backup_disk.write_bytes(tampered)
+
+        with self.assertRaises(BackupError) as ctx:
+            self.manager.restore(backup["id"])
+        self.assertEqual(ctx.exception.code, "backup_checksum_mismatch")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("SHA-256 checksum", ctx.exception.message)
+        self.assertIn("before the macOS disk was changed", ctx.exception.message)
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.manager.list()], [backup["id"]])
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        self.assertEqual(list(self.manager.backups_dir.glob(".tmp-*")), [])
+        state = self.manager.operation()
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["error"]["code"], "backup_checksum_mismatch")
+        self.assertIsNone(state["safety_backup"])
+        self.assertFalse(self.manager.is_busy())
+
+    def test_legacy_backup_without_checksum_is_not_restored(self):
+        backup = self.manager.create("Legacy")
+        meta_path = self.manager.backups_dir / backup["id"] / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("sha256")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertEqual(self.manager.list()[0]["sha256"], "")
+
+        new_bytes = b"QFI\xfb" + b"legacy-target" * 8
+        self.disk.write_bytes(new_bytes)
+        with self.assertRaises(BackupError) as ctx:
+            self.manager.restore(backup["id"])
+        self.assertEqual(ctx.exception.code, "backup_checksum_missing")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("no saved SHA-256 checksum", ctx.exception.message)
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.manager.list()], [backup["id"]])
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        self.assertFalse(self.manager.is_busy())
+
+    def test_restore_cancel_during_checksum_check_leaves_disk_untouched(self):
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"cancel-during-check" * 8
+        self.disk.write_bytes(new_bytes)
+        started = threading.Event()
+        original_hash = backups_module._file_sha256
+
+        def hooked_hash(path, *, cancel=None, progress=None):
+            if progress is not None:
+                progress(64, path.stat().st_size)
+            started.set()
+            if cancel is not None:
+                cancel.wait(5)
+            return original_hash(path, cancel=cancel, progress=progress)
+
+        with mock.patch("macrunner.backups._file_sha256", side_effect=hooked_hash):
+            self.manager.start_restore(backup["id"])
+            self.assertTrue(started.wait(5))
+            running = self.manager.operation()
+            self.assertEqual(running["status"], "running")
+            self.assertEqual(running["phase"], "verifying")
+            self.assertIn("checksum", running["message"].lower())
+            self.assertEqual(running["bytes_done"], 64)
+            self.assertEqual(running["bytes_total"], len(self.old_bytes) * 2 + len(new_bytes))
+            self.assertGreater(running["progress"], 0)
+            self.manager.cancel()
+            self.manager.wait(5)
+        final = self.manager.operation()
+        self.assertEqual(final["status"], "canceled")
+        self.assertIsNone(final["safety_backup"])
+        self.assertIn("current macOS disk was not changed", final["message"])
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.manager.list()], [backup["id"]])
+        self.assertFalse(self.manager.is_busy())
+
+    def test_retention_prunes_oldest_backup_after_create(self):
+        self.store.update({"runtime": {"qemu": {"backup_keep": 2, "backup_max_gb": 0}}})
+        first = self.manager.create("First")
+        second = self.manager.create("Second")
+        self.assertEqual([item["id"] for item in self.manager.list()], [second["id"], first["id"]])
+        third = self.manager.create("Third")
+
+        listed = self.manager.list()
+        self.assertEqual([item["id"] for item in listed], [third["id"], second["id"]])
+        self.assertFalse((self.manager.backups_dir / first["id"]).exists())
+        state = self.manager.operation()
+        self.assertEqual([item["id"] for item in state["cleanup"]["pruned"]], [first["id"]])
+        self.assertEqual(state["cleanup"]["removed_bytes"], len(self.old_bytes))
+        self.assertIn("Removed 1 old backup", state["message"])
+        self.assertIn(f"First ({first['id']})", state["message"])
+        snapshot = self.manager.snapshot()
+        self.assertEqual(snapshot["storage"]["used_bytes"], len(self.old_bytes) * 2)
+        self.assertEqual(snapshot["storage"]["keep_count"], 2)
+        self.assertEqual(snapshot["storage"]["limit_bytes"], 0)
+        self.assertFalse(snapshot["storage"]["over_limit"])
+        self.assertIn("free_bytes", snapshot["storage"])
+
+    def test_retention_keeps_restored_backup_and_safety_backup(self):
+        first = self.manager.create("First")
+        second = self.manager.create("Second")
+        self.store.update({"runtime": {"qemu": {"backup_keep": 1}}})
+        new_bytes = b"QFI\xfb" + b"restore-target" * 10
+        self.disk.write_bytes(new_bytes)
+
+        result = self.manager.restore(first["id"])
+        safety = result["safety_backup"]
+        self.assertIsNotNone(safety)
+        self.assertEqual({item["id"] for item in self.manager.list()}, {first["id"], safety["id"]})
+        self.assertFalse((self.manager.backups_dir / second["id"]).exists())
+        state = self.manager.operation()
+        self.assertEqual([item["id"] for item in state["cleanup"]["pruned"]], [second["id"]])
+        self.assertIn("Removed 1 old backup", state["message"])
+
+    def test_usage_uses_actual_backup_file_size(self):
+        backup = self.manager.create("Original")
+        meta_path = self.manager.backups_dir / backup["id"] / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["bytes"] = 1
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        listed = self.manager.list()
+        self.assertEqual(listed[0]["bytes"], len(self.old_bytes))
+        snapshot = self.manager.snapshot()
+        self.assertEqual(snapshot["storage"]["used_bytes"], len(self.old_bytes))
+
+    def test_tiny_positive_storage_limit_is_not_treated_as_unlimited(self):
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 1e-12}}})
+        self.assertEqual(backup_limits(self.store.load()), (0, 1))
+        snapshot = self.manager.snapshot()
+        self.assertEqual(snapshot["storage"]["limit_bytes"], 1)
+        with self.assertRaises(BackupError) as ctx:
+            self.manager.create("Too large")
+        self.assertEqual(ctx.exception.code, "backup_limit_exceeded")
+        self.assertEqual(self.manager.list(), [])
+
+    def test_storage_limit_refuses_oversized_backup_before_copy(self):
+        self.disk.write_bytes(b"Q" * 512)
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 256 / GB_BYTES}}})
+        with mock.patch.object(
+            VMBackupManager, "_copy_disk", side_effect=AssertionError("must not copy without storage room")
+        ):
+            with self.assertRaises(BackupError) as ctx:
+                self.manager.create("Too large")
+        self.assertEqual(ctx.exception.code, "backup_limit_exceeded")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("VM backup storage limit", ctx.exception.message)
+        self.assertNotIn("delete old backups", ctx.exception.message)
+        self.assertEqual(self.manager.list(), [])
+        self.assertFalse(self.manager.is_busy())
+        self.assertIsNone(self.manager.operation())
+
+    def test_storage_limit_prunes_oldest_backup_after_create(self):
+        payload = b"QFI\xfb" + b"x" * (512 - 4)
+        self.disk.write_bytes(payload)
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 1024 / GB_BYTES}}})
+        first = self.manager.create("First")
+        second = self.manager.create("Second")
+        self.assertEqual({item["id"] for item in self.manager.list()}, {first["id"], second["id"]})
+
+        third = self.manager.create("Third")
+        listed = self.manager.list()
+        self.assertEqual([item["id"] for item in listed], [third["id"], second["id"]])
+        self.assertFalse((self.manager.backups_dir / first["id"]).exists())
+        state = self.manager.operation()
+        self.assertEqual([item["id"] for item in state["cleanup"]["pruned"]], [first["id"]])
+        self.assertEqual(state["cleanup"]["removed_bytes"], 512)
+        snapshot = self.manager.snapshot()
+        self.assertEqual(snapshot["storage"]["used_bytes"], 1024)
+        self.assertEqual(snapshot["storage"]["limit_bytes"], 1024)
+        self.assertFalse(snapshot["storage"]["over_limit"])
+
+    def test_storage_limit_blocks_restore_when_safety_backup_cannot_fit(self):
+        payload = b"QFI\xfb" + b"x" * (512 - 4)
+        self.disk.write_bytes(payload)
+        backup = self.manager.create("Original")
+        new_bytes = b"QFI\xfb" + b"y" * (512 - 4)
+        self.disk.write_bytes(new_bytes)
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 768 / GB_BYTES}}})
+
+        with self.assertRaises(BackupError) as ctx:
+            self.manager.restore(backup["id"])
+        self.assertEqual(ctx.exception.code, "backup_limit_exceeded")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("safety backup", ctx.exception.message)
+        self.assertIn("VM backup storage limit", ctx.exception.message)
+        self.assertNotIn("delete old backups", ctx.exception.message)
+        self.assertEqual(self.disk.read_bytes(), new_bytes)
+        self.assertEqual([item["id"] for item in self.manager.list()], [backup["id"]])
+        self.assertFalse(self.disk.with_name(self.disk.name + ".restore").exists())
+        self.assertFalse(self.manager.is_busy())
+
+    def test_storage_limit_does_not_block_restore_without_a_safety_backup(self):
+        payload = b"QFI\xfb" + b"x" * (512 - 4)
+        self.disk.write_bytes(payload)
+        backup = self.manager.create("Original")
+        self.disk.unlink()
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 256 / GB_BYTES}}})
+
+        result = self.manager.restore(backup["id"])
+        self.assertEqual(result["restored"]["id"], backup["id"])
+        self.assertIsNone(result["safety_backup"])
+        self.assertEqual(self.disk.read_bytes(), payload)
+        snapshot = self.manager.snapshot()
+        self.assertTrue(snapshot["storage"]["over_limit"])
+
+    def test_storage_limit_prunes_oldest_backup_after_restore(self):
+        payload = b"QFI\xfb" + b"x" * (512 - 4)
+        self.disk.write_bytes(payload)
+        first = self.manager.create("First")
+        second = self.manager.create("Second")
+        new_bytes = b"QFI\xfb" + b"y" * (512 - 4)
+        self.disk.write_bytes(new_bytes)
+        self.store.update({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": 1024 / GB_BYTES}}})
+
+        result = self.manager.restore(second["id"])
+        safety = result["safety_backup"]
+        self.assertEqual({item["id"] for item in self.manager.list()}, {second["id"], safety["id"]})
+        self.assertFalse((self.manager.backups_dir / first["id"]).exists())
+        state = self.manager.operation()
+        self.assertEqual([item["id"] for item in state["cleanup"]["pruned"]], [first["id"]])
+        snapshot = self.manager.snapshot()
+        self.assertEqual(snapshot["storage"]["used_bytes"], 1024)
+        self.assertFalse(snapshot["storage"]["over_limit"])
 
 
 class SshKeyTests(unittest.TestCase):
@@ -1485,6 +1737,100 @@ class CliBackupTests(unittest.TestCase):
         self.assertIn("50%", text)
         self.assertIn("Stopping the VM disk backup...", text)
         self.assertIn("Backup was canceled", text)
+
+
+    def test_backup_list_prints_checksum_and_storage_summary(self):
+        payload = {
+            "backups": [
+                {
+                    "id": "20260101-000000-abcdef",
+                    "label": "Hashed",
+                    "bytes": 2048,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "id": "20260101-000001-abcdef",
+                    "label": "Legacy",
+                    "bytes": 1024,
+                    "created_at": "2026-01-01T00:01:00Z",
+                    "sha256": "",
+                },
+            ],
+            "total_bytes": 3072,
+            "storage": {
+                "used_bytes": 3072,
+                "free_bytes": 5 * 1024**3,
+                "limit_bytes": 10 * 1024**3,
+                "keep_count": 3,
+                "over_limit": False,
+            },
+        }
+        context = SimpleNamespace(backups_payload=lambda: payload)
+        args = SimpleNamespace(vm_command="backup", backup_command="list", json=False)
+        output = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(output):
+            code = cli.cmd_vm(args)
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Checksum", text)
+        self.assertIn("SHA-256", text)
+        self.assertIn("missing", text)
+        self.assertIn("Backup storage:", text)
+        self.assertIn("keep newest 3", text)
+        self.assertIn("storage limit 10.0 GB", text)
+        self.assertIn("free on drive", text)
+
+    def test_backup_create_prints_checksum_and_cleanup(self):
+        state = {
+            "action": "backup",
+            "status": "done",
+            "backup": {
+                "id": "20260101-000000-abcdef",
+                "label": "New",
+                "bytes": 100,
+                "sha256": "b" * 64,
+            },
+            "cleanup": {"pruned": [{"id": "old", "label": "Old backup", "bytes": 50}], "removed_bytes": 50, "warning": ""},
+        }
+        manager = mock.Mock()
+        manager.start_create.return_value = state
+        manager.operation.return_value = state
+        manager.backups_dir = Path("/backups")
+        context = SimpleNamespace(backups=manager, backups_payload=lambda: {"backups": []})
+        args = SimpleNamespace(vm_command="backup", backup_command="create", label="New", json=False)
+        output = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(output):
+            code = cli.cmd_vm(args)
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Recorded SHA-256 checksum: " + "b" * 64, text)
+        self.assertIn("Removed 1 old backup", text)
+        self.assertIn("old: Old backup", text)
+
+    def test_backup_restore_prints_verified_checksum_and_cleanup(self):
+        state = {
+            "action": "restore",
+            "status": "done",
+            "restored": {"id": "20260101-000000-abcdef", "label": "Original"},
+            "safety_backup": {"id": "20260101-000001-abcdef"},
+            "checksum": {"algorithm": "sha256", "sha256": "c" * 64, "verified": True},
+            "cleanup": {"pruned": [{"id": "old"}], "removed_bytes": 50, "warning": "cleanup warning"},
+        }
+        manager = mock.Mock()
+        manager.start_restore.return_value = state
+        manager.operation.return_value = state
+        context = SimpleNamespace(backups=manager, backups_payload=lambda: {"backups": []})
+        args = SimpleNamespace(vm_command="backup", backup_command="restore", id=state["restored"]["id"], json=False)
+        output = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(output):
+            code = cli.cmd_vm(args)
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Verified the backup checksum (SHA-256).", text)
+        self.assertIn("Saved the previous disk as safety backup", text)
+        self.assertIn("Removed 1 old backup", text)
+        self.assertIn("Warning: cleanup warning", text)
 
 
 class CliVmStopTests(unittest.TestCase):

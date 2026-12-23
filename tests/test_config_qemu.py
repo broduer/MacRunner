@@ -15,8 +15,10 @@ from macrunner.config import (
     ACCELERATORS,
     DEFAULT_CPU_MODEL,
     DEFAULT_CONFIG,
+    GB_BYTES,
     ConfigError,
     ConfigStore,
+    backup_limits,
     normalize_config,
     parse_extra_args,
     redact_config,
@@ -103,6 +105,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(qemu["osk"], "")
         self.assertEqual(qemu["accelerator"], "whpx")
         self.assertEqual(qemu["disk_format"], "qcow2")
+        self.assertEqual(qemu["backup_keep"], 5)
+        self.assertEqual(qemu["backup_max_gb"], 0)
         self.assertEqual(qemu["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertEqual(DEFAULT_CONFIG["runtime"]["qemu"]["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertNotIn("Penryn", DEFAULT_CPU_MODEL)
@@ -112,6 +116,35 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(ACCELERATORS, ("whpx", "kvm", "hvf", "tcg"))
         self.assertEqual(normalize_config({"runtime": {"qemu": {"vm_macos_version": "tahoe"}}})["runtime"]["qemu"]["vm_macos_version"], "tahoe")
         self.assertEqual(normalize_config({"runtime": {"qemu": {"installer_image": "/data/BaseSystem.img"}}})["runtime"]["qemu"]["installer_image"], "/data/BaseSystem.img")
+
+    def test_backup_retention_and_storage_settings(self):
+        cfg = normalize_config({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": "12.5"}}})
+        qemu = cfg["runtime"]["qemu"]
+        self.assertEqual(qemu["backup_keep"], 0)
+        self.assertEqual(qemu["backup_max_gb"], 12.5)
+        self.assertEqual(backup_limits(cfg), (0, int(12.5 * GB_BYTES)))
+        tiny = normalize_config({"runtime": {"qemu": {"backup_max_gb": 1e-12}}})
+        self.assertEqual(backup_limits(tiny), (5, 1))
+        updated = normalize_config({"runtime": {"qemu": {"memory_mb": 8192}}}, cfg)
+        self.assertEqual(updated["runtime"]["qemu"]["backup_keep"], 0)
+        self.assertEqual(updated["runtime"]["qemu"]["backup_max_gb"], 12.5)
+        self.assertEqual(normalize_config({"runtime": {"qemu": {"backup_keep": 100, "backup_max_gb": 4096}}})["runtime"]["qemu"]["backup_keep"], 100)
+
+        bad_payloads = {
+            "keep negative": {"backup_keep": -1},
+            "keep high": {"backup_keep": 101},
+            "keep text": {"backup_keep": "many"},
+            "keep bool": {"backup_keep": True},
+            "limit negative": {"backup_max_gb": -1},
+            "limit high": {"backup_max_gb": 4097},
+            "limit text": {"backup_max_gb": "big"},
+            "limit bool": {"backup_max_gb": True},
+            "limit infinite": {"backup_max_gb": float("inf")},
+        }
+        for label, values in bad_payloads.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ConfigError):
+                    normalize_config({"runtime": {"qemu": values}})
 
     def test_partial_input_merges_previous_values(self):
         previous = normalize_config({"runtime": {"qemu": {"osk": TEST_OSK, "memory_mb": 12288, "vm_macos_version": "sonoma"}}})

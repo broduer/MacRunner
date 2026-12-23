@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 import shlex
@@ -17,6 +18,10 @@ ACCELERATORS = ("whpx", "kvm", "hvf", "tcg")
 DISK_FORMATS = ("qcow2", "raw")
 MODES = ("qemu", "remote")
 VM_MACOS_VERSIONS = ("", "sonoma", "sequoia", "tahoe")
+DEFAULT_BACKUP_KEEP = 5
+MAX_BACKUP_KEEP = 100
+MAX_BACKUP_MAX_GB = 4096.0
+GB_BYTES = 1024 ** 3
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -50,6 +55,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "ssh_port": 2222,
             "qmp_port": 4444,
             "extra_args": "",
+            "backup_keep": DEFAULT_BACKUP_KEEP,
+            "backup_max_gb": 0,
         },
     },
 }
@@ -93,6 +100,20 @@ def _int(value: Any, field: str, low: int, high: int) -> int:
         raise ConfigError(f"{field} must be a whole number.")
     if not low <= number <= high:
         raise ConfigError(f"{field} must be between {low} and {high}.")
+    return number
+
+
+def _float(value: Any, field: str, low: float, high: float) -> float:
+    if isinstance(value, bool):
+        raise ConfigError(f"{field} must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{field} must be a number.") from None
+    if not math.isfinite(number):
+        raise ConfigError(f"{field} must be a number.")
+    if not low <= number <= high:
+        raise ConfigError(f"{field} must be between {low:g} and {high:g}.")
     return number
 
 
@@ -191,10 +212,37 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
                 "ssh_port": ssh_port,
                 "qmp_port": qmp_port,
                 "extra_args": extra_args,
+                "backup_keep": _int(qemu_in.get("backup_keep", DEFAULT_BACKUP_KEEP), "Backups to keep", 0, MAX_BACKUP_KEEP),
+                "backup_max_gb": _float(qemu_in.get("backup_max_gb", 0), "Backup storage limit", 0, MAX_BACKUP_MAX_GB),
             },
         },
     }
     return normalized
+
+
+def backup_limits(config: dict[str, Any]) -> tuple[int, int]:
+    """Return validated (keep_count, limit_bytes) from a config mapping."""
+    runtime = config.get("runtime") if isinstance(config, dict) else None
+    qemu = runtime.get("qemu") if isinstance(runtime, dict) else None
+    qemu = qemu if isinstance(qemu, dict) else {}
+    raw_keep = qemu.get("backup_keep", DEFAULT_BACKUP_KEEP)
+    keep_value = DEFAULT_BACKUP_KEEP if isinstance(raw_keep, bool) else raw_keep
+    try:
+        keep = int(keep_value)
+    except (TypeError, ValueError):
+        keep = DEFAULT_BACKUP_KEEP
+    keep = max(0, min(MAX_BACKUP_KEEP, keep))
+    raw_gb = qemu.get("backup_max_gb", 0)
+    max_gb = 0.0 if isinstance(raw_gb, bool) else raw_gb
+    try:
+        max_gb = float(max_gb)
+    except (TypeError, ValueError):
+        max_gb = 0.0
+    if not math.isfinite(max_gb) or max_gb <= 0:
+        limit = 0
+    else:
+        limit = max(1, int(round(min(MAX_BACKUP_MAX_GB, max_gb) * GB_BYTES)))
+    return keep, limit
 
 
 def redact_config(config: dict[str, Any]) -> dict[str, Any]:

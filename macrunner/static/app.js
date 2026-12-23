@@ -103,6 +103,7 @@ const state = {
   sshKey: null,
   backups: null,
   backupsTotal: 0,
+  backupsStorage: null,
   backupsDir: "",
   backupsLoading: false,
   backupsError: "",
@@ -1201,7 +1202,13 @@ function backupsCardHtml() {
   const blocked = Boolean(blockReason);
   const createActive = creating || (operationActive && operation?.action === "backup");
   const busyTitle = "Wait for the current backup or restore to finish.";
-  const total = Number(state.backupsTotal) || items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  const storage = state.backupsStorage || {};
+  const total = Number(storage.used_bytes ?? state.backupsTotal) || items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  const keepCount = Number(storage.keep_count) || 0;
+  const limitBytes = Number(storage.limit_bytes) || 0;
+  const freeBytes = storage.free_bytes === null || storage.free_bytes === undefined ? null : Number(storage.free_bytes);
+  const overLimit = Boolean(storage.over_limit);
+  const policyText = `${keepCount > 0 ? `Keep newest ${keepCount}` : "Keep all"} · ${limitBytes > 0 ? `Limit ${fmtBytes(limitBytes)}` : "No storage limit"}`;
   let body = "";
   if (state.backupsError && !items.length) {
     body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>`;
@@ -1210,24 +1217,29 @@ function backupsCardHtml() {
   } else if (!items.length) {
     body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk backups yet.</strong><span>Create a backup before you update macOS or make a major change. A backup copies the whole macOS disk, so it can be large. MacRunner checks free space before it starts.</span></div></div>`;
   } else {
-    body = `<ul class="backup-list">${items.map((item) => `
+    body = `<ul class="backup-list">${items.map((item) => {
+      const hasChecksum = Boolean(item.sha256);
+      const noChecksumReason = "This older backup has no saved checksum and cannot be verified. Create a new backup.";
+      const restoreTitle = !hasChecksum ? noChecksumReason : blockReason || (operationActive ? busyTitle : "Verify and restore this backup");
+      return `
       <li class="backup-row">
         <div class="backup-main">
-          <strong>${esc(item.label || item.id)}${item.automatic ? `<span class="backup-tag">Auto</span>` : ""}</strong>
+          <strong>${esc(item.label || item.id)}${item.automatic ? `<span class="backup-tag">Auto</span>` : ""}${hasChecksum ? `<span class="backup-tag backup-tag-ok">SHA-256</span>` : `<span class="backup-tag backup-tag-warn">No checksum</span>`}</strong>
           <span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))} · <code>${esc(item.id)}</code></span>
         </div>
         <div class="backup-actions">
-          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${blocked || working ? "disabled" : ""} title="${esc(blockReason || (operationActive ? busyTitle : "Replace the macOS disk with this backup"))}">${icon("refresh")}Restore</button>
+          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${!hasChecksum || blocked || working ? "disabled" : ""} title="${esc(restoreTitle)}">${icon("refresh")}Restore</button>
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="delete-backup" data-backup-id="${esc(item.id)}" aria-label="Delete backup ${esc(item.label || item.id)}" title="Delete backup" ${working ? "disabled" : ""}>${icon("trash")}</button>
         </div>
-      </li>`).join("")}</ul>`;
+      </li>`;
+    }).join("")}</ul>`;
   }
   return `
     <section class="form-card backup-card" id="backup-card">
       <div class="backup-card-head">
         <div>
           <h2>VM disk backups</h2>
-          <p>Save a copy of the stopped macOS disk before you change macOS. Backups stay in your MacRunner data folder. MacRunner checks free space before it copies a disk.</p>
+          <p>Save a copy of the stopped macOS disk before you change macOS. MacRunner records a SHA-256 checksum, verifies it before every restore, and checks free space before it copies a disk. Adjust backup retention and the storage limit in Runtime settings.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-backups" aria-label="Refresh VM disk backups" title="Refresh backups" ${loading ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
@@ -1237,9 +1249,10 @@ function backupsCardHtml() {
       ${blockReason ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(blockReason)}</span></p>` : ""}
       ${backupProgressHtml(operation)}
       ${restoring && !operationActive ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Starting the restore…</span></p>` : ""}
+      ${overLimit ? `<p class="backup-note backup-note-warn">${icon("alert", "icon-sm")}<span>Backups use ${esc(fmtBytes(total))}, above the ${esc(fmtBytes(limitBytes))} storage limit. Delete old backups or raise the limit in Runtime settings.</span></p>` : ""}
       ${state.backupsError && items.length ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>` : ""}
       ${body}
-      ${items.length ? `<div class="backup-foot"><span>${items.length} backup${items.length === 1 ? "" : "s"} · ${esc(fmtBytes(total))}</span><span class="mono">${esc(state.backupsDir || "")}</span></div>` : ""}
+      ${state.backups !== null ? `<div class="backup-foot"><span>${items.length} backup${items.length === 1 ? "" : "s"} · ${esc(fmtBytes(total))} used${freeBytes !== null ? ` · ${esc(fmtBytes(freeBytes))} free on drive` : ""}</span><span>${esc(policyText)}</span><span class="mono">${esc(state.backupsDir || "")}</span></div>` : ""}
     </section>`;
 }
 
@@ -1261,8 +1274,8 @@ function refreshBackupsDom(force = false) {
   const items = state.backups || [];
   const operation = state.backupsOperation;
   const sig = JSON.stringify([
-    state.backups === null, items.map((item) => [item.id, item.label, item.created_at, item.bytes, item.automatic]),
-    state.backupsTotal, state.backupsDir, state.backupsLoading, state.backupsError,
+    state.backups === null, items.map((item) => [item.id, item.label, item.created_at, item.bytes, item.automatic, item.sha256]),
+    state.backupsTotal, state.backupsStorage, state.backupsDir, state.backupsLoading, state.backupsError,
     state.overview?.runtime?.vm?.running, setupIsActive(state.vmSetup),
     isBusy("create-backup"), isBusy("restore-backup"), isBusy("delete-backup"), isBusy("refresh-backups"), isBusy("cancel-backup"),
     operation ? [operation.id, operation.action, operation.status, operation.phase, operation.message, operation.bytes_done, operation.bytes_total, operation.progress, operation.label, operation.backup_id, operation.backup?.id, operation.restored?.id, operation.safety_backup?.id] : null,
@@ -1276,6 +1289,7 @@ function refreshBackupsDom(force = false) {
 function applyBackupsPayload(data) {
   state.backups = data.backups || [];
   state.backupsTotal = data.total_bytes || 0;
+  state.backupsStorage = data.storage || null;
   state.backupsDir = data.dir || state.backupsDir;
   state.backupsOperation = data.operation || null;
   state.backupsError = "";
@@ -1296,9 +1310,10 @@ function handleBackupOperationFinished(operation) {
         }
       });
     } else {
-      toast(`VM disk backup saved: ${operation.backup?.label || operation.label || "Backup"}.`, "success", 5000);
+      toast(operation.message || `VM disk backup saved: ${operation.backup?.label || operation.label || "Backup"}.`, "success", 5000);
       refreshOverview({ silent: true });
     }
+    if (operation.cleanup?.warning) toast(operation.cleanup.warning, "warn", 8000);
   } else if (operation.status === "canceled") {
     toast(operation.message || "The backup or restore was canceled.", "info", 5500);
   } else if (operation.status === "error") {
@@ -1384,10 +1399,10 @@ function openRestoreBackupDialog(backupId) {
   openModal(
     modalShell({
       title: "Restore this VM disk backup?",
-      subtitle: "MacRunner replaces the current macOS disk with the backup.",
+      subtitle: "MacRunner verifies the backup, then replaces the current macOS disk with it.",
       size: "modal-sm",
       body: `
-        <p class="confirm-copy">MacRunner checks for enough free space first. Before it replaces the disk, it saves the current disk as an automatic safety backup. You can cancel the restore while it copies; the current disk is not changed until the copy finishes.</p>
+        <p class="confirm-copy">MacRunner checks the backup SHA-256 checksum and free space first. Before it replaces the disk, it saves the current disk as an automatic safety backup. You can cancel while it checks or copies; the current disk is not changed until the copy finishes. After a successful restore, older backups may be removed to stay within your retention and storage limits.</p>
         <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
       footer: `
         <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
@@ -2067,6 +2082,8 @@ function runtimeFormHtml() {
             ${runtimeField({ id: "f-qemu-ssh-port", label: "VM SSH port", value: q.ssh_port, type: "number", min: 1, max: 65535, hint: "Forwarded from 127.0.0.1 on this PC to port 22 in macOS." })}
             ${runtimeField({ id: "f-qemu-vnc-port", label: "VM VNC port", value: q.vnc_port, type: "number", min: 5900, max: 5999, hint: "Must be between 5900 and 5999. The built-in display connects here." })}
             ${runtimeField({ id: "f-qmp-port", label: "QMP control port", value: q.qmp_port, type: "number", min: 1, max: 65535, hint: "Local control socket so MacRunner can stop QEMU cleanly." })}
+            ${runtimeField({ id: "f-backup-keep", label: "Backups to keep", value: q.backup_keep, type: "number", min: 0, max: 100, step: 1, hint: "Keep at most this many newest backups. After a backup or restore, MacRunner removes the oldest other backups. The new or restored backup and its safety backup are always kept. Use 0 to keep all backups." })}
+            ${runtimeField({ id: "f-backup-max-gb", label: "Backup storage limit (GB)", value: q.backup_max_gb, type: "number", min: 0, max: 4096, step: "0.5", hint: "Maximum total size of all VM disk backups. Use 0 for no limit. MacRunner removes old backups after a backup or restore, and refuses a backup that cannot fit." })}
             <div class="field span-2">
               <label for="f-osk">Apple OSK <span class="optional">${q.osk_configured ? "saved" : "set by Prepare macOS VM"}</span></label>
               <input class="input mono" id="f-osk" type="password" value="" placeholder="${q.osk_configured ? "Saved — leave blank to keep it" : "Prepare macOS VM sets a default Apple OSK"}" autocomplete="off">
@@ -2718,6 +2735,8 @@ function collectRuntimeForm() {
         ssh_port: val("f-qemu-ssh-port"),
         qmp_port: val("f-qmp-port"),
         extra_args: val("f-extra-args").trim(),
+        backup_keep: val("f-backup-keep"),
+        backup_max_gb: val("f-backup-max-gb"),
       },
     },
   };

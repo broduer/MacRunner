@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import os
 import re
@@ -13,12 +14,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import ConfigStore
+from .config import ConfigStore, backup_limits
 from .qemu import QemuManager, resolve_vm_files
 from .util import AppError, atomic_write_json, disk_free_bytes, format_bytes, now_iso, read_json, truncate
 
 LOG = logging.getLogger("macrunner.backups")
 BACKUP_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
+SHA256_RE = re.compile(r"[a-f0-9]{64}")
 MAX_LABEL = 80
 COPY_CHUNK = 4 * 1024 * 1024
 FREE_SPACE_MARGIN = 16 * 1024 * 1024
@@ -34,6 +36,34 @@ class BackupError(AppError):
 
 class _BackupCanceled(Exception):
     pass
+
+
+def _file_sha256(
+    path: Path,
+    *,
+    cancel: threading.Event | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    try:
+        total = path.stat().st_size
+    except OSError:
+        total = 0
+    done = 0
+    with path.open("rb") as reader:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _BackupCanceled()
+            block = reader.read(COPY_CHUNK)
+            if not block:
+                break
+            if cancel is not None and cancel.is_set():
+                raise _BackupCanceled()
+            digest.update(block)
+            done += len(block)
+            if progress is not None:
+                progress(done, total)
+    return digest.hexdigest(), done
 
 
 def _clean_label(value: Any, default: str) -> str:
@@ -85,10 +115,12 @@ class VMBackupManager:
         with self._state_lock:
             operation = copy.deepcopy(self._operation) if self._operation is not None else None
             items = self.list()
+            storage = self._storage_summary(items)
         return {
             "backups": items,
-            "total_bytes": sum(int(item.get("bytes") or 0) for item in items),
+            "total_bytes": storage["used_bytes"],
             "dir": str(self.backups_dir),
+            "storage": storage,
             "operation": operation,
         }
 
@@ -138,6 +170,8 @@ class VMBackupManager:
                 "backup": None,
                 "restored": None,
                 "safety_backup": None,
+                "checksum": None,
+                "cleanup": None,
                 "error": None,
             }
 
@@ -180,8 +214,21 @@ class VMBackupManager:
             else:
                 restored = fields.get("restored") or {}
                 message = f"The macOS disk was restored from {restored.get('label') or restored.get('id') or 'the backup'}."
+                if (fields.get("checksum") or {}).get("verified"):
+                    message += " The backup checksum matched."
                 if fields.get("safety_backup"):
                     message += " The previous disk is saved as a safety backup."
+            cleanup = fields.get("cleanup") or {}
+            pruned_items = cleanup.get("pruned") or []
+            pruned_count = len(pruned_items)
+            if pruned_count:
+                noun = "backup" if pruned_count == 1 else "backups"
+                shown = ", ".join(
+                    f"{item.get('label') or 'Backup'} ({item.get('id') or 'unknown'})" for item in pruned_items[:3]
+                )
+                if pruned_count > 3:
+                    shown += f", and {pruned_count - 3} more"
+                message += f" Removed {pruned_count} old {noun} to stay within the retention or storage limits: {shown}."
             total = int(self._operation.get("bytes_total") or 0)
             self._operation.update(fields)
             self._operation.update(
@@ -252,6 +299,73 @@ class VMBackupManager:
             return f"dev:{probe.stat().st_dev}"
         except OSError:
             return "path:" + os.path.normcase(str(probe))
+
+    @staticmethod
+    def _retention_settings(cfg: dict[str, Any]) -> tuple[int, int]:
+        return backup_limits(cfg)
+
+    def _storage_summary(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        keep, limit = self._retention_settings(self.config_store.load())
+        used = sum(int(item.get("bytes") or 0) for item in items)
+        return {
+            "used_bytes": used,
+            "free_bytes": disk_free_bytes(self.backups_dir),
+            "limit_bytes": limit,
+            "keep_count": keep,
+            "over_limit": bool(limit > 0 and used > limit),
+        }
+
+    def _prune_after_operation(self, cfg: dict[str, Any], protected_ids: set[str]) -> dict[str, Any]:
+        keep, limit = self._retention_settings(cfg)
+        items = self.list()
+        total = sum(int(item.get("bytes") or 0) for item in items)
+        remaining = len(items)
+        pruned: list[dict[str, Any]] = []
+        removed_bytes = 0
+        warnings: list[str] = []
+        for item in reversed(items):
+            over_count = keep > 0 and remaining > keep
+            over_size = limit > 0 and total > limit
+            if not (over_count or over_size):
+                break
+            if item["id"] in protected_ids:
+                continue
+            folder = self.backups_dir / item["id"]
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                warnings.append(f"MacRunner could not remove old backup {item['id']}: {exc}")
+                continue
+            size = int(item.get("bytes") or 0)
+            pruned.append(item)
+            removed_bytes += size
+            total -= size
+            remaining -= 1
+        if limit > 0 and total > limit:
+            warnings.append(f"Backup storage is still {format_bytes(total)} after cleanup. The limit is {format_bytes(limit)}.")
+        return {
+            "pruned": pruned,
+            "removed_bytes": removed_bytes,
+            "kept": remaining,
+            "keep_count": keep,
+            "limit_bytes": limit,
+            "warning": " ".join(warnings),
+        }
+
+    def _cleanup_after_success(self, cfg: dict[str, Any], protected_ids: set[str]) -> dict[str, Any]:
+        try:
+            return self._prune_after_operation(cfg, protected_ids)
+        except Exception as exc:
+            LOG.exception("Could not clean up old VM disk backups")
+            keep, limit = self._retention_settings(cfg)
+            return {
+                "pruned": [],
+                "removed_bytes": 0,
+                "kept": 0,
+                "keep_count": keep,
+                "limit_bytes": limit,
+                "warning": f"Old backup cleanup failed: {truncate(str(exc), 200)}",
+            }
 
     def _check_free_space(self, requirements: list[tuple[str, Path, int]]) -> None:
         groups: dict[str, dict[str, Any]] = {}
@@ -344,11 +458,12 @@ class VMBackupManager:
         *,
         progress: Callable[[int, int], None] | None = None,
         cancel: threading.Event | None = None,
-    ) -> None:
+    ) -> tuple[str, int]:
         try:
             total = source.stat().st_size
         except OSError:
             total = 0
+        digest = hashlib.sha256()
         copied = 0
         with source.open("rb") as reader, destination.open("wb") as writer:
             if cancel is not None and cancel.is_set():
@@ -363,7 +478,10 @@ class VMBackupManager:
                     break
                 if cancel is not None and cancel.is_set():
                     raise _BackupCanceled()
-                writer.write(block)
+                written = writer.write(block)
+                if written != len(block):
+                    raise OSError(f"Short write to {destination.name}.")
+                digest.update(block)
                 copied += len(block)
                 if progress is not None:
                     progress(copied, total)
@@ -374,6 +492,7 @@ class VMBackupManager:
                 pass
             if cancel is not None and cancel.is_set():
                 raise _BackupCanceled()
+        return digest.hexdigest(), copied
 
     @staticmethod
     def _meta(bundle: dict[str, Any]) -> dict[str, Any] | None:
@@ -396,14 +515,20 @@ class VMBackupManager:
         disk_name = bundle.get("disk_name")
         if not isinstance(disk_name, str) or not disk_name:
             disk_name = "macOS.qcow2"
+        raw_ns = bundle.get("created_ns")
+        created_ns = raw_ns if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns >= 0 else 0
+        raw_sha = bundle.get("sha256")
+        sha256 = raw_sha.lower() if isinstance(raw_sha, str) and SHA256_RE.fullmatch(raw_sha.lower()) else ""
         return {
             "id": backup_id,
             "label": label[:MAX_LABEL],
             "created_at": created_at,
+            "created_ns": created_ns,
             "bytes": size,
             "disk_name": disk_name,
             "disk_format": disk_format,
             "automatic": bool(bundle.get("automatic")),
+            "sha256": sha256,
         }
 
     def _load_backup(self, backup_id: str) -> tuple[Path, Path, dict[str, Any]]:
@@ -414,11 +539,10 @@ class VMBackupManager:
         meta = self._meta(read_json(folder / "meta.json", None) or {})
         if not folder.is_dir() or not disk.is_file() or meta is None or meta["id"] != backup_id:
             raise BackupError("That VM disk backup was not found.", code="backup_not_found", status=404)
-        if not meta["bytes"]:
-            try:
-                meta["bytes"] = disk.stat().st_size
-            except OSError:
-                pass
+        try:
+            meta["bytes"] = disk.stat().st_size
+        except OSError:
+            pass
         return folder, disk, meta
 
     def _restore_temp(self, cfg: dict[str, Any]) -> Path | None:
@@ -496,10 +620,12 @@ class VMBackupManager:
             "id": backup_id,
             "label": label,
             "created_at": now_iso(),
+            "created_ns": time.time_ns(),
             "bytes": size,
             "disk_name": disk.name,
             "disk_format": q.get("disk_format") or "qcow2",
             "automatic": automatic,
+            "sha256": "",
         }
 
         def on_copy(done: int, _local_total: int) -> None:
@@ -509,8 +635,29 @@ class VMBackupManager:
         try:
             self.backups_dir.mkdir(parents=True, exist_ok=True)
             staging.mkdir(parents=True, exist_ok=False)
-            self._copy_disk(disk, staging / "disk.qcow2", progress=on_copy, cancel=cancel)
+            staging_disk = staging / "disk.qcow2"
+            copy_result = self._copy_disk(disk, staging_disk, progress=on_copy, cancel=cancel)
             self._check_cancel(cancel)
+            if (
+                isinstance(copy_result, tuple)
+                and len(copy_result) == 2
+                and isinstance(copy_result[0], str)
+                and SHA256_RE.fullmatch(copy_result[0])
+                and isinstance(copy_result[1], int)
+                and not isinstance(copy_result[1], bool)
+            ):
+                digest, hashed_bytes = copy_result
+            else:
+                digest, hashed_bytes = _file_sha256(staging_disk, cancel=cancel)
+            self._check_cancel(cancel)
+            copied_size = staging_disk.stat().st_size
+            if hashed_bytes != size or copied_size != size:
+                raise BackupError(
+                    f"MacRunner could not verify the new backup: expected {format_bytes(size)} but the copy is {format_bytes(copied_size)}. The backup was not saved.",
+                    code="backup_failed",
+                    status=500,
+                )
+            meta["sha256"] = digest
             atomic_write_json(staging / "meta.json", meta)
             self._check_cancel(cancel)
             os.replace(staging, final)
@@ -542,6 +689,14 @@ class VMBackupManager:
             except OSError as exc:
                 raise BackupError(f"MacRunner could not read the macOS disk: {exc}", code="disk_missing") from None
             self._cleanup_staging(cfg, restore_temp=True)
+            _keep, limit = self._retention_settings(cfg)
+            if limit > 0 and size > limit:
+                raise BackupError(
+                    f"This backup needs {format_bytes(size)}, but the VM backup storage limit is {format_bytes(limit)}. "
+                    "Raise Backup storage limit in Runtime settings, then try again.",
+                    code="backup_limit_exceeded",
+                    status=409,
+                )
             self._check_free_space([("create this backup", self.backups_dir, size)])
             self._reset_operation("backup", clean, bytes_total=size, message="Preparing the backup...")
             return {
@@ -569,6 +724,12 @@ class VMBackupManager:
             cfg = self.config_store.load()
             self._ensure_stopped(cfg, "restore a backup")
             _folder, source_disk, meta = self._load_backup(backup_id)
+            if not meta.get("sha256"):
+                raise BackupError(
+                    "This backup was made by an older MacRunner version and has no saved SHA-256 checksum, so MacRunner cannot verify it. Create a new backup before you change the disk.",
+                    code="backup_checksum_missing",
+                    status=409,
+                )
             target, q = self._configured_disk(cfg)
             current_format = q.get("disk_format") or "qcow2"
             if meta["disk_format"] != current_format:
@@ -591,8 +752,17 @@ class VMBackupManager:
             requirements = [("restore this backup", target.parent, source_size)]
             if target_exists:
                 requirements.append(("save a safety backup", self.backups_dir, safety_size))
+            _keep, limit = self._retention_settings(cfg)
+            if target_exists and limit > 0 and source_size + safety_size > limit:
+                raise BackupError(
+                    f"Restoring this backup and saving a safety backup needs {format_bytes(source_size + safety_size)} of backup storage, "
+                    f"but the VM backup storage limit is {format_bytes(limit)}. "
+                    "Raise Backup storage limit in Runtime settings, then try again.",
+                    code="backup_limit_exceeded",
+                    status=409,
+                )
             self._check_free_space(requirements)
-            total = source_size + (safety_size if target_exists else 0)
+            total = source_size + (safety_size if target_exists else 0) + source_size
             self._reset_operation(
                 "restore",
                 meta["label"],
@@ -641,7 +811,30 @@ class VMBackupManager:
         target = prepared["target"]
         source_disk = prepared["source_disk"]
         total = prepared["total_bytes"]
+        source_size = prepared["source_size"]
+        expected = str(prepared["meta"].get("sha256") or "")
         self._check_cancel(cancel)
+        if not expected:
+            raise BackupError(
+                "This backup has no saved SHA-256 checksum, so MacRunner cannot verify it. Create a new backup before you change the disk.",
+                code="backup_checksum_missing",
+                status=409,
+            )
+        self._set_phase("verifying", "Checking the backup checksum before restore...")
+        self._set_progress(0, total)
+        actual, _hashed_bytes = _file_sha256(
+            source_disk,
+            cancel=cancel,
+            progress=lambda done, _local_total: self._set_progress(done, total),
+        )
+        self._check_cancel(cancel)
+        if actual.lower() != expected.lower():
+            raise BackupError(
+                "The backup file did not match its saved SHA-256 checksum. The backup may be damaged. Restore stopped before the macOS disk was changed.",
+                code="backup_checksum_mismatch",
+                status=409,
+            )
+        verification = {"algorithm": "sha256", "sha256": actual, "verified": True}
         safety = None
         if prepared["target_exists"]:
             self._set_phase("safety_backup", "Saving a safety backup of the current disk...")
@@ -651,13 +844,13 @@ class VMBackupManager:
                 automatic=True,
                 cancel=cancel,
                 progress=lambda done, _total: self._set_progress(done, total),
-                base_bytes=0,
+                base_bytes=source_size,
                 total_bytes=total,
             )
-            self._update_operation(safety_backup=safety, bytes_done=min(prepared["safety_size"], total))
+            self._update_operation(safety_backup=safety, bytes_done=source_size + prepared["safety_size"])
         self._check_cancel(cancel)
         self._set_phase("restoring", "Restoring the macOS disk from the backup...")
-        base = prepared["safety_size"] if safety is not None else 0
+        base = source_size + (prepared["safety_size"] if safety is not None else 0)
         self._set_progress(base, total)
         staging = target.with_name(target.name + RESTORE_SUFFIX)
         try:
@@ -684,7 +877,7 @@ class VMBackupManager:
             except OSError:
                 pass
             raise
-        return {"restored": prepared["meta"], "safety_backup": safety}
+        return {"restored": prepared["meta"], "safety_backup": safety, "checksum": verification}
 
     def _worker(self, prepared: dict[str, Any]) -> None:
         action = prepared["action"]
@@ -697,10 +890,21 @@ class VMBackupManager:
             try:
                 self._check_cancel(prepared["cancel"])
                 if action == "backup":
-                    result_fields = {"backup": self._run_create(prepared)}
+                    backup = self._run_create(prepared)
+                    cleanup = self._cleanup_after_success(prepared["cfg"], {backup["id"]})
+                    result_fields = {"backup": backup, "cleanup": cleanup}
                 else:
                     result = self._run_restore(prepared)
-                    result_fields = {"restored": result["restored"], "safety_backup": result["safety_backup"]}
+                    protected = {result["restored"]["id"]}
+                    if result.get("safety_backup"):
+                        protected.add(result["safety_backup"]["id"])
+                    cleanup = self._cleanup_after_success(prepared["cfg"], protected)
+                    result_fields = {
+                        "restored": result["restored"],
+                        "safety_backup": result["safety_backup"],
+                        "checksum": result.get("checksum"),
+                        "cleanup": cleanup,
+                    }
             except _BackupCanceled:
                 canceled = True
             except AppError as exc:
@@ -779,7 +983,10 @@ class VMBackupManager:
             except AppError:
                 continue
             items.append(meta)
-        items.sort(key=lambda item: (item.get("created_at") or "", item["id"]), reverse=True)
+        items.sort(
+            key=lambda item: (item.get("created_at") or "", int(item.get("created_ns") or 0), item["id"]),
+            reverse=True,
+        )
         return items
 
     def _begin_create(self, label: Any = None) -> tuple[threading.Thread, dict[str, Any]]:
@@ -822,7 +1029,11 @@ class VMBackupManager:
         thread.join()
         if outcome.get("status") == "done":
             fields = outcome.get("fields") or {}
-            return {"restored": fields.get("restored"), "safety_backup": fields.get("safety_backup")}
+            return {
+                "restored": fields.get("restored"),
+                "safety_backup": fields.get("safety_backup"),
+                "checksum": fields.get("checksum"),
+            }
         if outcome.get("status") == "canceled":
             raise BackupError(outcome.get("message") or "The VM disk restore was canceled.", code="restore_canceled", status=409)
         error = outcome.get("error") or {}
