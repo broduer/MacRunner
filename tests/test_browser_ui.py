@@ -1,0 +1,527 @@
+"""Browser UI and fake VNC screen tests.
+
+These tests start the real MacRunner HTTP server on a free local port and
+drive it with Playwright Chromium. They skip cleanly when Playwright or its
+Chromium browser is not installed.
+"""
+
+from __future__ import annotations
+
+import copy
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+from macrunner.provision import (
+    DEFAULT_DISK_GB,
+    DEFAULT_MACOS_VERSION,
+    MACOS_VERSIONS,
+    STEP_DEFS,
+)
+from macrunner.server import AppContext, make_server
+from macrunner.util import now_iso
+
+try:
+    from .fake_vnc import FakeVncServer
+except ImportError:  # unittest discover -s tests
+    from fake_vnc import FakeVncServer
+
+try:
+    from playwright.sync_api import sync_playwright
+except Exception as exc:  # pragma: no cover - depends on the test machine
+    sync_playwright = None  # type: ignore[assignment]
+    PLAYWRIGHT_IMPORT_ERROR: Exception | None = exc
+else:
+    PLAYWRIGHT_IMPORT_ERROR = None
+
+
+def _wait_until(predicate, timeout: float = 5.0, label: str = "condition") -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for {label}.")
+
+
+def _fresh_steps() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": step_id,
+            "label": label,
+            "status": "pending",
+            "message": "",
+            "detail": "",
+            "progress": None,
+        }
+        for step_id, label in STEP_DEFS
+    ]
+
+
+class FakeSetupProvisioner:
+    """Small in-memory stand-in for VmProvisioner in browser tests."""
+
+    def __init__(self, vm_dir: Path, *, ready: bool = False):
+        self.vm_dir = Path(vm_dir)
+        self.start_calls: list[dict[str, Any]] = []
+        self.cancel_calls = 0
+        self.status_calls = 0
+        self._lock = threading.RLock()
+        self._ready = bool(ready)
+        self._status = "done" if ready else "idle"
+        self._message = "VM setup finished." if ready else ""
+        self._macos_version = DEFAULT_MACOS_VERSION
+        self._disk_gb = DEFAULT_DISK_GB
+        self._started_at = now_iso() if ready else None
+        self._finished_at = now_iso() if ready else None
+        self._current_step = None
+        self._error: dict[str, Any] | None = None
+        self._logs = ["10:00:00 VM setup finished."] if ready else []
+        self._steps = _fresh_steps()
+        if ready:
+            for step in self._steps:
+                step["status"] = "done"
+                step["message"] = "Done."
+                step["detail"] = "Ready."
+
+    def _state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": self._status,
+                "started_at": self._started_at,
+                "updated_at": now_iso(),
+                "finished_at": self._finished_at,
+                "macos_version": self._macos_version,
+                "macos_label": MACOS_VERSIONS.get(self._macos_version, {}).get("label", ""),
+                "disk_gb": self._disk_gb,
+                "current_step": self._current_step,
+                "message": self._message,
+                "steps": copy.deepcopy(self._steps),
+                "error": copy.deepcopy(self._error),
+                "logs": list(self._logs),
+                "ready": self._ready,
+                "running": self._status in ("running", "canceling"),
+                "checks": {
+                    "qemu_path": "",
+                    "installer_exists": self._ready,
+                    "installer_bytes": 1024 if self._ready else 0,
+                    "disk_exists": self._ready,
+                    "osk_configured": self._ready,
+                },
+                "preflight": {"ok": True, "blockers": 0, "warnings": 0, "checks": []},
+                "current_macos_version": self._macos_version if self._ready else "",
+                "macos_versions": [dict(item) for item in MACOS_VERSIONS.values()],
+                "default_macos_version": DEFAULT_MACOS_VERSION,
+                "default_disk_gb": DEFAULT_DISK_GB,
+                "disk_gb_range": {"min": 64, "max": 512},
+            }
+
+    def status(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.status_calls += 1
+        return self._state()
+
+    def start(
+        self,
+        macos_version: str = DEFAULT_MACOS_VERSION,
+        disk_gb: int = DEFAULT_DISK_GB,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        self.start_calls.append(
+            {
+                "macos_version": macos_version,
+                "disk_gb": int(disk_gb),
+                "force": bool(force),
+            }
+        )
+        with self._lock:
+            self._macos_version = macos_version
+            self._disk_gb = int(disk_gb)
+            self._ready = False
+            self._status = "running"
+            self._message = "Checking for QEMU…"
+            self._current_step = "qemu"
+            self._started_at = now_iso()
+            self._finished_at = None
+            self._error = None
+            self._logs = ["10:00:00 Starting VM setup."]
+            self._steps = _fresh_steps()
+            self._steps[0]["status"] = "active"
+            self._steps[0]["message"] = "Checking for QEMU…"
+            self._steps[0]["progress"] = {"done": 1, "total": 4}
+        return self._state()
+
+    def finish(self) -> dict[str, Any]:
+        with self._lock:
+            for step in self._steps:
+                step["status"] = "done"
+                step["message"] = "Finished."
+                step["detail"] = "Ready."
+                step["progress"] = None
+            self._status = "done"
+            self._ready = True
+            self._current_step = None
+            self._message = "VM setup finished."
+            self._finished_at = now_iso()
+            self._logs.append("10:00:05 VM setup finished.")
+        return self._state()
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            if self._status not in ("running", "canceling"):
+                return self._state()
+            self.cancel_calls += 1
+            for step in self._steps:
+                if step["status"] == "active":
+                    step["status"] = "canceled"
+                    step["message"] = "Canceled."
+                    step["progress"] = None
+            self._status = "canceled"
+            self._ready = False
+            self._current_step = None
+            self._message = "VM setup was canceled. Click Prepare macOS VM to continue; finished downloads are reused."
+            self._finished_at = now_iso()
+            self._error = None
+            self._logs.append("10:00:02 VM setup canceled.")
+        return self._state()
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._status in ("running", "canceling")
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return True
+
+
+class FakeHost:
+    def probe(self) -> dict[str, Any]:
+        return {
+            "online": True,
+            "macos_version": "14.6.1",
+            "arch": "arm64",
+            "hostname": "test-mac",
+            "home": "/Users/test",
+            "running_ids": [],
+            "error": "",
+        }
+
+
+def _qemu_status(*, running: bool) -> dict[str, Any]:
+    return {
+        "running": running,
+        "pid": 4321 if running else None,
+        "started_at": now_iso() if running else None,
+        "qemu_installed": running,
+        "qemu_path": "C:/fake/qemu-system-x86_64.exe" if running else "",
+        "configured": running,
+        "disk_exists": running,
+        "opencore_exists": running,
+        "ovmf_exists": running,
+        "installer_exists": running,
+        "osk_configured": running,
+    }
+
+
+def _fake_doctor(refresh: bool = False) -> dict[str, Any]:
+    return {
+        "checks": [
+            {
+                "id": "runtime",
+                "label": "Runtime connection",
+                "status": "ok",
+                "detail": "The test Mac is online.",
+                "fix": "",
+            },
+            {
+                "id": "display",
+                "label": "Screen sharing (VNC)",
+                "status": "ok",
+                "detail": "The test display is ready.",
+                "fix": "",
+            },
+        ],
+        "summary": {"fails": 0, "warns": 0, "ok": 2},
+    }
+
+
+@unittest.skipIf(sync_playwright is None, f"Playwright is not installed: {PLAYWRIGHT_IMPORT_ERROR}")
+class BrowserTestBase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._playwright = sync_playwright().start()
+        try:
+            cls.browser = cls._playwright.chromium.launch(headless=True)
+        except Exception as exc:
+            cls._playwright.stop()
+            cls._playwright = None
+            raise unittest.SkipTest(
+                "Playwright Chromium is not available. Run: python -m playwright install chromium. "
+                f"({exc})"
+            ) from None
+
+    @classmethod
+    def tearDownClass(cls):
+        browser = getattr(cls, "browser", None)
+        if browser is not None:
+            browser.close()
+            cls.browser = None
+        playwright = getattr(cls, "_playwright", None)
+        if playwright is not None:
+            playwright.stop()
+            cls._playwright = None
+
+    def configure_app(self) -> None:
+        """Override in subclasses to configure the server before it starts."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        self.app = AppContext(self.data_dir)
+        self.configure_app()
+        self.server = make_server("127.0.0.1", 0, app_context=self.app)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.context = self.browser.new_context()
+        self.page = self.context.new_page()
+        self.console_errors: list[str] = []
+        self.page_errors: list[str] = []
+        self.page.on(
+            "console",
+            lambda message: self.console_errors.append(message.text)
+            if message.type == "error"
+            else None,
+        )
+        self.page.on("pageerror", lambda error: self.page_errors.append(str(error)))
+        self.base_url = f"http://127.0.0.1:{self.port}"
+
+    def tearDown(self):
+        try:
+            if getattr(self, "context", None) is not None:
+                self.context.close()
+        finally:
+            try:
+                if getattr(self, "server", None) is not None:
+                    self.server.shutdown()
+                    self.server.server_close()
+                    self.thread.join(5)
+            finally:
+                try:
+                    self.app.backups.cancel()
+                    self.app.backups.wait(10)
+                except Exception:
+                    pass
+                try:
+                    self.app.provisioner.cancel()
+                    self.app.provisioner.wait(10)
+                except Exception:
+                    pass
+                try:
+                    self.app.runtime.close()
+                except Exception:
+                    pass
+                self._tmp.cleanup()
+
+    def open_app(self) -> None:
+        url = f"{self.base_url}/?key={self.server.access_key}"
+        self.page.goto(url, wait_until="domcontentloaded")
+        self.page.wait_for_selector("#page h1", timeout=10000)
+
+    def assert_clean_console(self) -> None:
+        self.page.wait_for_timeout(150)
+        self.assertEqual(self.page_errors, [])
+        self.assertEqual(self.console_errors, [])
+
+
+class BrowserUiTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+
+    def test_main_pages_and_install_dialog(self):
+        self.open_app()
+        self.assertEqual(self.page.locator("#page h1").inner_text(), "Run Mac apps without leaving this PC.")
+        self.page.wait_for_selector("#stage-card")
+        self.assertIn("Your Mac runs in a local VM.", self.page.locator("#stage-body").inner_text())
+
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.assertIn("No apps yet", self.page.locator("#page").inner_text())
+
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#runtime-setup-card")
+        self.page.wait_for_selector("#runtime-disk-host #disk-card")
+        self.page.wait_for_selector("#runtime-transfer-host #transfer-card")
+        self.page.wait_for_selector("#runtime-storage-host #storage-card")
+        self.assertIn("VM disk backups", self.page.locator("#runtime-backups-host").inner_text())
+
+        self.page.locator('a.nav-item[href="#/guide"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Setup guide'")
+        self.assertIn("Install the app", self.page.locator("#page").inner_text())
+
+        self.page.locator('a.nav-item[href="#/overview"]').click()
+        self.page.wait_for_selector("#stage-card")
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Install an app")
+        self.assertIn("Choose DMG or ZIP", self.page.locator("#modal-body").inner_text())
+        self.assertIn("Choose .app folder", self.page.locator("#modal-body").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assert_clean_console()
+
+    def _open_setup_dialog(self):
+        self.page.locator('button[data-action="open-vm-setup"]').first.click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Prepare macOS VM")
+        self.assertIn("Choose setup options", self.page.locator("#modal-body").inner_text())
+
+    def test_vm_setup_dialog_starts_polls_and_finishes(self):
+        self.open_app()
+        self._open_setup_dialog()
+        self.assertEqual(self.page.locator('input[name="setup-macos"]').count(), 3)
+        self.page.locator('label.setup-version:has(input[value="sequoia"])').click()
+        self.assertTrue(self.page.locator('input[name="setup-macos"][value="sequoia"]').is_checked())
+        self.page.select_option("#setup-disk-gb", "128")
+        self.page.locator('#modal-foot [data-action="start-vm-setup"]').click()
+
+        _wait_until(lambda: len(self.setup.start_calls) == 1, label="setup start call")
+        self.assertEqual(
+            self.setup.start_calls[0],
+            {"macos_version": "sequoia", "disk_gb": 128, "force": False},
+        )
+        self.page.wait_for_selector("#modal-root .setup-banner.is-active")
+        self.assertIn("Setting up your macOS VM", self.page.locator("#modal-body").inner_text())
+        self.assertIn("Checking for QEMU…", self.page.locator("#modal-body").inner_text())
+        self.page.wait_for_selector('#modal-foot [data-action="cancel-vm-setup"]')
+
+        self.setup.finish()
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-body')?.textContent.includes('Your macOS VM is ready.')",
+            timeout=7000,
+        )
+        self.page.wait_for_selector('#modal-foot [data-action="start-vm-from-setup"]')
+        self.assertIn("Start VM", self.page.locator("#modal-foot").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your macOS VM is ready.')",
+            timeout=5000,
+        )
+        self.assert_clean_console()
+
+    def test_vm_setup_cancel_flow(self):
+        self.open_app()
+        self._open_setup_dialog()
+        self.page.locator('#modal-foot [data-action="start-vm-setup"]').click()
+        self.page.wait_for_selector("#modal-root .setup-banner.is-active")
+        self.page.locator('#modal-foot [data-action="cancel-vm-setup"]').click()
+        _wait_until(lambda: self.setup.cancel_calls == 1, label="setup cancel call")
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-body')?.textContent.includes('Setup was canceled')"
+        )
+        self.assertIn("Try setup again", self.page.locator("#modal-foot").inner_text())
+        self.page.wait_for_selector('#modal-foot [data-action="start-vm-setup"]')
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assert_clean_console()
+
+
+class BrowserScreenTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.fake_vnc = FakeVncServer(port_range=(5900, 5999)).start()
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=True)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.config_store.update({"runtime": {"qemu": {"vnc_port": self.fake_vnc.port}}})
+        self.app.qemu.status = lambda config=None: _qemu_status(running=True)
+        self.host = FakeHost()
+        self.app.runtime.get_host = lambda *args, **kwargs: self.host
+        self.app.runtime.doctor = _fake_doctor
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            fake_vnc = getattr(self, "fake_vnc", None)
+            if fake_vnc is not None:
+                fake_vnc.stop()
+
+    def _wait_for_frame(self, color: list[int], *, width: int, height: int) -> None:
+        self.page.wait_for_function(
+            """([r, g, b, width, height]) => {
+                const canvas = document.querySelector('#vnc-target canvas');
+                if (!canvas || canvas.width !== width || canvas.height !== height) return false;
+                const d = canvas.getContext('2d').getImageData(0, 0, 1, 1).data;
+                return Math.abs(d[0] - r) < 4 && Math.abs(d[1] - g) < 4
+                    && Math.abs(d[2] - b) < 4 && d[3] === 255;
+            }""",
+            arg=[*color, width, height],
+            timeout=7000,
+        )
+
+    def test_screen_connects_renders_pixels_handles_input_and_disconnects(self):
+        self.open_app()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        self.page.wait_for_timeout(250)
+        self.assertEqual(self.fake_vnc.snapshot()["handshakes"], 0)
+        self.page.locator('[data-action="connect-vnc"]').first.click()
+        self.page.wait_for_selector("#vnc-target canvas")
+        self.page.wait_for_function("() => document.getElementById('vnc-connecting')?.hidden === true")
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["handshakes"] >= 1
+            and self.fake_vnc.snapshot()["updates"] >= 1,
+            label="fake VNC handshake and frame",
+        )
+        color = list(self.fake_vnc.color)
+        self._wait_for_frame(color, width=self.fake_vnc.width, height=self.fake_vnc.height)
+        self.assertIn("Live screen", self.page.locator("#stage-chip").inner_text())
+        self.assertIn("Streaming now", self.page.locator("#stage-foot").inner_text())
+
+        canvas = self.page.locator("#vnc-target canvas")
+        canvas.click()
+        self.page.keyboard.press("a")
+        _wait_until(
+            lambda: len(self.fake_vnc.snapshot()["keys"]) >= 1
+            and len(self.fake_vnc.snapshot()["pointers"]) >= 1,
+            label="fake VNC input events",
+        )
+
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
+            label="fake VNC client close",
+        )
+        self.assertIn("Display disconnected.", self.page.locator("#toast-root").inner_text())
+
+        self.page.locator('[data-action="connect-vnc"]').first.click()
+        self.page.wait_for_selector("#vnc-target canvas")
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["handshakes"] >= 2,
+            label="fake VNC reconnect handshake",
+        )
+        self._wait_for_frame(color, width=self.fake_vnc.width, height=self.fake_vnc.height)
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
+            label="fake VNC client close after reconnect",
+        )
+        self.assert_clean_console()
+
+
+if __name__ == "__main__":
+    unittest.main()

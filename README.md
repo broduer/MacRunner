@@ -190,7 +190,25 @@ Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated 
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+### Browser and screen tests
+
+The browser tests use Playwright and headless Chromium. They start the real MacRunner server and a small fake VNC server, then check the main web UI flows: page navigation and the install dialog; VM setup dialog start, progress polling, finish, and cancel; and screen connect, fake VNC frame rendering, keyboard and mouse input, disconnect, and reconnect. They do not start a real VM.
+
+The tests skip cleanly when Playwright or Chromium is not installed. Install the optional dependency and the browser, then run the browser tests:
+
+```
+python3 -m pip install ".[browser-tests]"
+python3 -m playwright install chromium
+python3 -m unittest tests.test_browser_ui
+```
+
+The fake VNC protocol also has a standalone test that needs no browser:
+
+```
+python3 -m unittest tests.test_fake_vnc
+```
+
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
@@ -198,7 +216,7 @@ The test suite covers the FAT32 writer (with an independent FAT32 reader), the O
 - `macrunner/static/` web interface (`app.js`, `styles.css`, `index.html`) and vendored assets.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.
-- `tests/` automated tests.
+- `tests/` automated tests, including browser UI tests and the fake VNC display.
 
 ## Third-party software
 
