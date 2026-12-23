@@ -89,6 +89,10 @@ The app and terminal commands share one VM operation lock at `<data folder>/vm/o
 - **Restore** replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. If you cancel a restore, the current disk is not changed and a completed safety backup is kept. The disk format must match the backup. A full backup can be large because it copies the whole disk.
 - **Sleep:** On Windows, MacRunner keeps the PC awake while a backup or restore runs and lets Windows sleep again when the operation finishes. The running VM also keeps Windows awake until the VM stops, even if the MacRunner window is closed. A small background helper watches the VM process and releases the request when the VM stops.
 
+## Uploads and install progress
+
+App uploads use resumable chunks. If the connection drops, MacRunner asks the server how many bytes it already has and continues from that offset. **Cancel upload** stops the transfer and deletes the partial upload session. After the upload ends, installing runs as a background job, and the install dialog shows live progress and steps until the app is in the library.
+
 ## Diagnostics
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, private SSH keys, and uploaded files. It helps when you ask for support.
@@ -98,6 +102,8 @@ Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to
 - **DMG:** the original `.dmg` is best. MacRunner keeps the image intact and mounts it inside macOS, so icons, signatures, and links stay valid.
 - **ZIP:** extracted and installed from the app bundle inside it.
 - **APP:** a macOS `.app` folder, uploaded from the browser (folders are supported).
+
+Uploads are resumable and can be canceled. After upload, MacRunner reads the app as a background job with live progress in the install dialog.
 
 ## Command line
 

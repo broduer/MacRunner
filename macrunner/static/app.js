@@ -92,7 +92,7 @@ const state = {
   busy: new Set(),
   qemuCommand: null,
   qemuLog: null,
-  install: { jobs: [], running: false },
+  install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   modal: null,
   lastFocus: null,
   pollFailures: 0,
@@ -3337,7 +3337,11 @@ function installModalBody() {
 function installModalFooter() {
   const jobs = state.install.jobs;
   if (state.install.running) {
-    return `<span class="install-hint" style="margin-right:auto;text-align:left">Keep this window open while MacRunner reads and stores the app.</span><button class="btn btn-primary" type="button" disabled><span class="spinner"></span>Installing…</button>`;
+    const canCancel = state.install.cancellable && !state.install.cancelRequested;
+    const cancelButton = canCancel
+      ? `<button class="btn btn-ghost" type="button" data-action="cancel-install">${icon("x")}Cancel upload</button>`
+      : state.install.cancelRequested ? `<button class="btn btn-ghost" type="button" disabled><span class="spinner"></span>Canceling…</button>` : "";
+    return `<span class="install-hint" style="margin-right:auto;text-align:left">${state.install.cancellable ? "You can cancel the upload. Finished chunks are kept on this PC until the upload ends." : "MacRunner is reading and storing the app on this PC. This usually takes a few seconds."}</span>${cancelButton}<button class="btn btn-primary" type="button" disabled><span class="spinner"></span>Installing…</button>`;
   }
   if (!jobs.length) {
     return `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>`;
@@ -3370,6 +3374,13 @@ function jobRowHtml(job) {
       <div class="job-row is-error">
         <div class="job-top"><span class="job-status-icon">${icon("x")}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
         <div class="job-error">${esc(job.error || "The app could not be installed.")}</div>
+      </div>`;
+  }
+  if (job.status === "canceled") {
+    return `
+      <div class="job-row is-canceled">
+        <div class="job-top"><span class="job-status-icon">${icon("x")}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
+        <div class="job-status">${esc(job.statusText || "Upload canceled")}</div>
       </div>`;
   }
   const analyzing = job.status === "analyzing";
@@ -3419,36 +3430,111 @@ function scheduleInstallModalUpdate() {
 
 function openInstallModal() {
   if (state.install.running) return;
-  state.install = { jobs: [], running: false };
+  state.install = { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false };
   openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
 }
 
-function uploadFileChunk(sessionId, relativePath, file, onProgress) {
+function uploadError(message, code = "upload_failed", status = 0, uploaded = null) {
+  const error = new Error(message);
+  error.code = code;
+  error.status = status;
+  if (uploaded !== null) error.uploaded = uploaded;
+  return error;
+}
+
+function sendUploadChunk(sessionId, relativePath, file, offset, end, total, onLoaded, cancellable) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : "";
-    xhr.open("PUT", `/api/install/upload/${sessionId}${query}`, true);
+    const params = new URLSearchParams();
+    if (relativePath) params.set("path", relativePath);
+    params.set("offset", String(offset));
+    params.set("total", String(total));
+    xhr.open("PUT", `/api/install/upload/${sessionId}?${params.toString()}`, true);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (total > 0) xhr.setRequestHeader("Content-Range", `bytes ${offset}-${end - 1}/${total}`);
+    if (cancellable) state.install.activeXhr = xhr;
+    const clearActive = () => {
+      if (state.install.activeXhr === xhr) state.install.activeXhr = null;
+    };
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(event.loaded);
+      if (event.lengthComputable) onLoaded(event.loaded);
     };
     xhr.onload = () => {
+      clearActive();
       let data = null;
       try { data = JSON.parse(xhr.responseText); } catch { data = null; }
       if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(file.size);
-        resolve(data);
+        onLoaded(Math.max(0, end - offset));
+        resolve(data || {});
       } else {
-        const error = new Error(data?.error?.message || `Upload failed (HTTP ${xhr.status}).`);
-        error.code = data?.error?.code || "upload_failed";
-        error.status = xhr.status;
-        reject(error);
+        reject(uploadError(
+          data?.error?.message || `Upload failed (HTTP ${xhr.status}).`,
+          data?.error?.code || "upload_failed",
+          xhr.status,
+          typeof data?.uploaded === "number" ? data.uploaded : data?.error?.uploaded,
+        ));
       }
     };
-    xhr.onerror = () => reject(new Error("The upload was interrupted. Check that MacRunner is still running, then try again."));
-    xhr.onabort = () => reject(new Error("The upload was canceled."));
-    xhr.send(file);
+    xhr.onerror = () => {
+      clearActive();
+      reject(uploadError("The upload connection dropped. Trying to resume…", "network"));
+    };
+    xhr.onabort = () => {
+      clearActive();
+      reject(uploadError("The upload was canceled.", "upload_canceled"));
+    };
+    xhr.send(total === 0 ? new Blob([]) : file.slice(offset, end));
   });
+}
+
+async function uploadResumable(sessionId, relativePath, file, { fileKey, total = file.size, chunkSize = 2 * 1024 * 1024, cancellable = false, onProgress = () => {} } = {}) {
+  const size = Math.max(0, Number(total) || 0);
+  const chunkBytes = Math.max(64 * 1024, Number(chunkSize) || 2 * 1024 * 1024);
+  let offset = 0;
+  let attempts = 0;
+  if (size === 0) {
+    await sendUploadChunk(sessionId, relativePath, file, 0, 0, 0, () => {}, cancellable);
+    onProgress(0);
+    return { ok: true, uploaded: 0, complete: true };
+  }
+  while (offset < size) {
+    if (cancellable && state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
+    const end = Math.min(size, offset + chunkBytes);
+    try {
+      const result = await sendUploadChunk(sessionId, relativePath, file, offset, end, size, (loaded) => onProgress(offset + loaded), cancellable);
+      const next = Number(result?.uploaded);
+      offset = Number.isFinite(next) ? Math.max(offset, Math.min(size, next)) : end;
+      attempts = 0;
+      onProgress(offset);
+      if (result?.complete) offset = size;
+    } catch (error) {
+      if (error.code === "upload_canceled") throw error;
+      const resumable = ["network", "upload_offset_mismatch", "upload_incomplete"].includes(error.code);
+      if (!resumable) throw error;
+      attempts += 1;
+      if (attempts > 5) {
+        throw uploadError("The upload could not be resumed. Check that MacRunner is still running, then try again.", "upload_resume_failed");
+      }
+      await sleep(Math.min(4000, 400 * attempts));
+      if (cancellable && state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
+      try {
+        const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : "";
+        const data = await api(`/api/install/upload/${sessionId}${query}`);
+        const info = data.files?.[fileKey];
+        if (info?.complete) {
+          offset = size;
+          onProgress(size);
+          break;
+        }
+        const serverOffset = Number(info?.uploaded);
+        if (Number.isFinite(serverOffset) && serverOffset >= 0 && serverOffset <= size) offset = serverOffset;
+        onProgress(offset);
+      } catch (statusError) {
+        if (statusError.code === "upload_not_found") throw statusError;
+      }
+    }
+  }
+  return { ok: true, uploaded: offset, complete: true };
 }
 
 async function runInstallJob(job) {
@@ -3456,55 +3542,134 @@ async function runInstallJob(job) {
   job.status = "uploading";
   job.statusText = "Preparing upload…";
   job.progress = 0;
+  job.error = "";
+  state.install.cancelRequested = false;
+  state.install.cancellable = true;
   renderInstallModal();
   try {
     if (job.kind === "file") {
       const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: job.name } });
       job.sessionId = begin.session_id;
-      await uploadFileChunk(begin.session_id, null, job.file, (loaded) => {
-        job.uploaded = loaded;
-        job.progress = job.size ? (loaded / job.size) * 0.96 : 0.5;
-        const pct = job.size ? Math.round((loaded / job.size) * 100) : 100;
-        job.statusText = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(job.size)} · ${pct}%`;
-        scheduleInstallModalUpdate();
+      state.install.currentSessionId = begin.session_id;
+      await uploadResumable(begin.session_id, null, job.file, {
+        fileKey: begin.filename,
+        total: job.size,
+        chunkSize: begin.chunk_size,
+        cancellable: true,
+        onProgress: (loaded) => {
+          job.uploaded = loaded;
+          job.progress = job.size ? (loaded / job.size) * 0.96 : 0.5;
+          const pct = job.size ? Math.round((loaded / job.size) * 100) : 100;
+          job.statusText = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(job.size)} · ${pct}%`;
+          scheduleInstallModalUpdate();
+        },
       });
     } else {
       const begin = await api("/api/install/begin", { method: "POST", json: { kind: "folder", filename: job.rootName } });
       job.sessionId = begin.session_id;
+      state.install.currentSessionId = begin.session_id;
       job.uploaded = 0;
       for (let index = 0; index < job.entries.length; index += 1) {
+        if (state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
         const entry = job.entries[index];
-        job.statusText = `Uploading file ${index + 1} of ${job.entries.length}…`;
+        job.statusText = `Uploading file ${index + 1} of ${job.entries.length} · ${fmtBytes(job.uploaded)} of ${fmtBytes(job.totalBytes)}`;
         scheduleInstallModalUpdate();
         const base = job.uploaded;
-        await uploadFileChunk(begin.session_id, entry.path, entry.file, (loaded) => {
-          const overall = base + loaded;
-          job.uploaded = overall;
-          job.progress = job.totalBytes ? Math.min(0.96, (overall / job.totalBytes) * 0.96) : 0.5;
-          job.statusText = `Uploading file ${index + 1} of ${job.entries.length} · ${fmtBytes(overall)} of ${fmtBytes(job.totalBytes)}`;
-          scheduleInstallModalUpdate();
+        await uploadResumable(begin.session_id, entry.path, entry.file, {
+          fileKey: entry.path,
+          total: entry.file.size,
+          chunkSize: begin.chunk_size,
+          cancellable: true,
+          onProgress: (loaded) => {
+            const overall = base + loaded;
+            job.uploaded = overall;
+            job.progress = job.totalBytes ? Math.min(0.96, (overall / job.totalBytes) * 0.96) : 0.5;
+            job.statusText = `Uploading file ${index + 1} of ${job.entries.length} · ${fmtBytes(overall)} of ${fmtBytes(job.totalBytes)}`;
+            scheduleInstallModalUpdate();
+          },
         });
         job.uploaded = base + entry.file.size;
       }
     }
+    state.install.cancellable = false;
+    state.install.currentSessionId = null;
     job.status = "analyzing";
-    job.progress = 0.98;
-    job.statusText = job.name.toLowerCase().endsWith(".dmg") ? "Reading the DMG, app metadata, and icon…" : "Reading Info.plist, CPU types, and icon…";
+    job.progress = 0.97;
+    job.statusText = "Reading the app and adding it to the library…";
     renderInstallModal();
-    const result = await api("/api/install/commit", { method: "POST", json: { session_id: job.sessionId } });
+    const started = await api("/api/install/commit", { method: "POST", json: { session_id: job.sessionId, background: true } });
+    let info = started.job;
+    const jobId = info?.id;
+    if (!jobId) throw uploadError("MacRunner did not start the install job.", "install_failed");
+    let pollFailures = 0;
+    while (info && info.status === "running") {
+      await sleep(250);
+      try {
+        const data = await api(`/api/install/jobs/${encodeURIComponent(jobId)}`);
+        info = data.job;
+        pollFailures = 0;
+      } catch (error) {
+        pollFailures += 1;
+        if (pollFailures >= 4 || error.status === 404) throw error;
+        continue;
+      }
+      job.progress = 0.97 + Math.max(0, Math.min(0.029, (Number(info.progress) || 0) * 0.029));
+      job.statusText = info.message || (info.phase === "installing" ? "Installing the app…" : "Reading the app…");
+      scheduleInstallModalUpdate();
+    }
+    if (!info || info.status !== "done") {
+      const failure = info?.error;
+      throw uploadError(failure?.message || "The app could not be installed.", failure?.code || "install_failed");
+    }
     job.status = "done";
     job.progress = 1;
     job.statusText = "Installed";
-    job.app = result.app;
-    job.warnings = result.warnings || [];
+    job.app = info.app;
+    job.warnings = info.warnings || [];
+    job.sessionId = null;
     await refreshOverview({ silent: true });
     loadDoctor({ quiet: true });
   } catch (error) {
-    job.status = "error";
-    job.statusText = "Not installed";
-    job.error = error.message || "The app could not be installed.";
-    job.progress = 0;
+    if (state.install.cancelRequested || error.code === "upload_canceled") {
+      job.canceled = true;
+      job.status = "canceled";
+      job.statusText = "Upload canceled";
+      job.error = "";
+      job.progress = 0;
+      if (job.sessionId) {
+        try { await api(`/api/install/upload/${job.sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
+        job.sessionId = null;
+      }
+    } else {
+      job.status = "error";
+      job.statusText = "Not installed";
+      job.error = error.message || "The app could not be installed.";
+      job.progress = 0;
+      if (job.sessionId) {
+        try { await api(`/api/install/upload/${job.sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
+        job.sessionId = null;
+      }
+    }
+  } finally {
+    state.install.cancellable = false;
+    state.install.activeXhr = null;
+    state.install.currentSessionId = null;
   }
+}
+
+async function cancelInstallUpload() {
+  if (!state.install.running || !state.install.cancellable) return;
+  state.install.cancelRequested = true;
+  const xhr = state.install.activeXhr;
+  if (xhr) {
+    try { xhr.abort(); } catch { /* ignore */ }
+  }
+  const sessionId = state.install.currentSessionId;
+  if (sessionId) {
+    try { await api(`/api/install/upload/${sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
+  }
+  renderInstallModal();
+  toast("Canceling the upload…", "info", 3000);
 }
 
 function refreshAppsAfterInstall() {
@@ -3536,14 +3701,25 @@ async function startInstallJobs(jobs) {
     return;
   }
   if (state.modal?.type !== "install") {
-    state.install = { jobs: [], running: false };
+    state.install = { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false };
     openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
   }
   state.install.jobs = list;
   state.install.running = true;
   renderInstallModal();
   for (const job of state.install.jobs) {
+    state.install.cancelRequested = false;
     await runInstallJob(job);
+    if (state.install.cancelRequested) {
+      for (const rest of state.install.jobs) {
+        if (rest.status === "pending") {
+          rest.status = "canceled";
+          rest.statusText = "Canceled";
+        }
+      }
+      renderInstallModal();
+      break;
+    }
     renderInstallModal();
   }
   state.install.running = false;
@@ -3724,6 +3900,9 @@ async function handleDocumentClick(event) {
       break;
     case "cancel-backup":
       cancelBackupOperation();
+      break;
+    case "cancel-install":
+      cancelInstallUpload();
       break;
     case "refresh-log":
       loadVmLogs();

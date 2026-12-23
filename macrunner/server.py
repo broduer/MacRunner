@@ -12,13 +12,11 @@ import secrets
 import shutil
 import socket
 import threading
-import time
 import traceback
-import uuid
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
@@ -27,21 +25,21 @@ from .config import ConfigStore, ConfigError
 from .dmg import dmg_tool_label, find_7zip
 from .firstboot import build_first_boot_state
 from .installer import Installer
+from .installjobs import InstallJobManager
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
-from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path, sanitize_upload_filename
+from .uploads import UploadStore as ResumableUploadStore
+from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
 from .websocket import accept_key, bridge_websocket
 
 LOG = logging.getLogger("macrunner.server")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_PORT = 3847
-SESSION_RE = re.compile(r"^[a-f0-9]{24}$")
 MAX_JSON_BYTES = 1024 * 1024
-CHUNK = 1024 * 1024
 ACCESS_KEY_HEADER = "X-MacRunner-Key"
 ACCESS_COOKIE = "macrunner_access"
 ACCESS_KEY_PARAM = "key"
@@ -132,16 +130,6 @@ def host_is_allowed(value: str, port: int, *, allow_remote: bool = False, bind_h
         return False
 
 
-def _max_upload_bytes() -> int:
-    raw = os.environ.get("MACRUNNER_MAX_UPLOAD_MB", "16384")
-    try:
-        megabytes = int(raw)
-    except ValueError:
-        megabytes = 16384
-    megabytes = max(1, min(megabytes, 262144))
-    return megabytes * 1024 * 1024
-
-
 MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -157,147 +145,6 @@ MIME_TYPES = {
 }
 
 
-class UploadStore:
-    def __init__(self, data_dir: Path, max_bytes: int | None = None):
-        self.root = Path(data_dir) / "tmp" / "uploads"
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
-        self._lock = threading.RLock()
-        self._totals: dict[str, int] = {}
-
-    def cleanup_stale(self, max_age_hours: int = 24) -> None:
-        cutoff = time.time() - max_age_hours * 3600
-        try:
-            children = list(self.root.iterdir())
-        except OSError:
-            return
-        for child in children:
-            try:
-                if child.is_dir() and child.stat().st_mtime < cutoff:
-                    shutil.rmtree(child, ignore_errors=True)
-            except OSError:
-                continue
-
-    def _session_dir(self, session_id: str) -> Path:
-        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
-            raise AppError("This upload session is not valid. Choose the file again.", code="upload_not_found", status=404)
-        directory = self.root / session_id
-        if not (directory / "meta.json").is_file():
-            raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
-        return directory
-
-    def _meta(self, session_id: str) -> tuple[Path, dict[str, Any]]:
-        directory = self._session_dir(session_id)
-        meta = read_json(directory / "meta.json", None)
-        if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
-            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
-        return directory, meta
-
-    def create(self, kind: str, filename: str) -> dict[str, Any]:
-        if kind not in ("file", "folder"):
-            raise AppError("Upload kind must be “file” or “folder”.", code="invalid_upload")
-        cleaned = sanitize_upload_filename(filename)
-        session_id = secrets.token_hex(12)
-        directory = self.root / session_id
-        (directory / "files").mkdir(parents=True, exist_ok=False)
-        meta = {"kind": kind, "filename": cleaned, "created_at": now_iso()}
-        atomic_write_json(directory / "meta.json", meta)
-        with self._lock:
-            self._totals[session_id] = 0
-        return {"session_id": session_id, "kind": kind, "filename": cleaned, "max_bytes": self.max_bytes}
-
-    def write_file(self, session_id: str, relative: str | None, rfile: BinaryIO, length: int) -> int:
-        directory, meta = self._meta(session_id)
-        files_root = (directory / "files").resolve()
-        if meta["kind"] == "file":
-            relative_path = Path(meta["filename"])
-        else:
-            if not relative:
-                raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
-            relative_path = safe_relative_path(relative)
-        target = (files_root / relative_path).resolve()
-        if files_root not in target.parents:
-            raise AppError("The upload path is unsafe.", code="invalid_path")
-        if length < 0:
-            raise AppError("A valid Content-Length header is required.", code="length_required", status=411)
-        if length > self.max_bytes:
-            raise AppError(
-                f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
-                code="upload_too_large",
-                status=413,
-            )
-        old_size = target.stat().st_size if target.is_file() else 0
-        with self._lock:
-            current_total = self._totals.get(session_id, 0)
-            if current_total - old_size + length > self.max_bytes:
-                raise AppError(
-                    f"This upload is larger than the {self.max_bytes // (1024 * 1024)} MB limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
-                    code="upload_too_large",
-                    status=413,
-                )
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise AppError(f"MacRunner could not create an upload folder: {exc}", code="upload_failed") from None
-        temp = target.with_name(f".{target.name}.part-{uuid.uuid4().hex[:8]}")
-        written = 0
-        try:
-            with temp.open("wb") as output:
-                remaining = length
-                while remaining > 0:
-                    chunk = rfile.read(min(CHUNK, remaining))
-                    if not chunk:
-                        break
-                    output.write(chunk)
-                    written += len(chunk)
-                    remaining -= len(chunk)
-            if written != length:
-                raise AppError("The upload ended early. Try again.", code="upload_incomplete")
-            os.replace(temp, target)
-        except AppError:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        except OSError as exc:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise AppError(f"MacRunner could not save the uploaded file: {exc}", code="upload_failed") from None
-        with self._lock:
-            self._totals[session_id] = self._totals.get(session_id, 0) - old_size + length
-        return written
-
-    def prepare_commit(self, session_id: str) -> tuple[dict[str, Any], Path, Path]:
-        directory, meta = self._meta(session_id)
-        files_root = directory / "files"
-        if meta["kind"] == "file":
-            source = files_root / meta["filename"]
-            if not source.is_file():
-                raise AppError("No file was uploaded for this install. Choose the file again.", code="upload_missing")
-            return meta, source, directory
-        if not files_root.is_dir():
-            raise AppError("No folder was uploaded for this install. Choose the folder again.", code="upload_missing")
-        has_file = False
-        for _root, _dirs, files in os.walk(files_root):
-            if files:
-                has_file = True
-                break
-        if not has_file:
-            raise AppError("The uploaded folder is empty.", code="upload_missing")
-        return meta, files_root, directory
-
-    def discard(self, session_id: str) -> None:
-        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
-            return
-        directory = self.root / session_id
-        shutil.rmtree(directory, ignore_errors=True)
-        with self._lock:
-            self._totals.pop(session_id, None)
-
-
 class AppContext:
     def __init__(self, data_dir: Path | None = None, max_upload_bytes: int | None = None):
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
@@ -311,11 +158,13 @@ class AppContext:
         self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu, gate=self.vm_gate)
         self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner, gate=self.vm_gate)
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
-        self.uploads = UploadStore(self.data_dir, max_upload_bytes)
+        self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
+        self.install_jobs = InstallJobManager(self.uploads, self.installer)
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
             self.uploads.cleanup_stale()
+            self.install_jobs.prune()
         except (OSError, AppError):
             pass
         try:
@@ -794,6 +643,19 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/vm/backups":
                 self._send_json(200, {"ok": True, **app.backups_payload()})
                 return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
+            if match:
+                job = app.install_jobs.status(match.group(1))
+                if job is None:
+                    raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
+                self._send_json(200, {"ok": True, "job": job})
+                return
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
+            if match:
+                relative = (query.get("path") or [None])[0]
+                payload = app.uploads.status(match.group(1), relative)
+                self._send_json(200, {"ok": True, **payload})
+                return
             if path == "/api/runtime/ssh-key":
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
@@ -925,6 +787,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "DELETE":
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
+            if match:
+                app.uploads.discard(match.group(1))
+                self._send_json(200, {"ok": True, "canceled": True})
+                return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})", path)
             if match:
                 app_id = match.group(1)
@@ -942,6 +809,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
         raise AppError("Method not allowed.", code="method_not_allowed", status=405)
 
+    @staticmethod
+    def _upload_int(value: Any, label: str) -> int:
+        if not isinstance(value, str) or not re.fullmatch(r"\d+", value.strip()):
+            raise AppError(f"The upload {label} is not a valid whole number.", code="invalid_offset", status=400)
+        return int(value.strip())
+
     def _handle_upload(self, session_id: str, query: dict[str, list[str]]) -> None:
         app = self.app
         # Look up the session first so we can give useful errors before reading the body.
@@ -953,14 +826,58 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             length = int(raw_length)
         except ValueError:
             raise AppError("Content-Length is not valid.", code="bad_request") from None
+        if length < 0:
+            raise AppError("Content-Length is not valid.", code="bad_request")
         relative = None
         if meta["kind"] == "folder":
             values = query.get("path", [])
             if not values or not values[0]:
                 raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
             relative = values[0]
-        written = app.uploads.write_file(session_id, relative, self.rfile, length)
-        self._send_json(200, {"ok": True, "received": written})
+
+        content_range = (self.headers.get("Content-Range") or "").strip()
+        offset_raw = (query.get("offset") or [None])[0]
+        total_raw = (query.get("total") or [None])[0]
+
+        # Older clients send the whole file in one PUT without offset or total.
+        if not content_range and offset_raw is None and total_raw is None:
+            written = app.uploads.write_file(session_id, relative, self.rfile, length)
+            self._send_json(200, {"ok": True, "received": written})
+            return
+
+        if content_range:
+            match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", content_range)
+            if match is None:
+                raise AppError("The Content-Range header is not valid.", code="invalid_offset", status=400)
+            start = int(match.group(1))
+            end = int(match.group(2))
+            if end < start or end - start + 1 != length:
+                raise AppError("The Content-Range header does not match the chunk size.", code="invalid_offset", status=400)
+            offset = start
+            total = None if match.group(3) == "*" else int(match.group(3))
+            if total is not None and end + 1 > total:
+                raise AppError("The upload chunk goes past the declared file size.", code="upload_size_mismatch", status=400)
+        else:
+            offset = self._upload_int(offset_raw, "offset") if offset_raw is not None else 0
+            total = self._upload_int(total_raw, "size") if total_raw is not None else None
+            if total is not None and offset + length > total:
+                raise AppError("The upload chunk goes past the declared file size.", code="upload_size_mismatch", status=400)
+
+        try:
+            payload = app.uploads.write_chunk(session_id, relative, offset, self.rfile, length, total=total)
+        except AppError as exc:
+            uploaded = getattr(exc, "uploaded", None)
+            if uploaded is not None:
+                self._send_json(
+                    exc.status,
+                    {
+                        "error": {"code": exc.code, "message": exc.message, "uploaded": uploaded},
+                        "uploaded": uploaded,
+                    },
+                )
+                return
+            raise
+        self._send_json(200, payload)
 
     def _handle_install_commit(self) -> None:
         app = self.app
@@ -968,6 +885,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         session_id = body.get("session_id")
         if not isinstance(session_id, str):
             raise AppError("session_id is required.", code="bad_request")
+        background = body.get("background", False)
+        if not isinstance(background, bool):
+            raise AppError("background must be true or false.", code="bad_request")
+        if background:
+            job = app.install_jobs.start(session_id)
+            self._send_json(202, {"ok": True, "job": job})
+            return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
         try:
             if meta["kind"] == "file":

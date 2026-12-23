@@ -1038,6 +1038,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
   .first-boot-action { margin-left: 36px; }
   .setup-preflight-head { align-items: flex-start; }
 }
+.job-row.is-canceled .job-status-icon { background: #fff4d6; color: #8a5a00; }
+.job-row.is-canceled .job-status { color: #7c5a10; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
 }

@@ -1,0 +1,410 @@
+"""Resumable, cancellable upload sessions for app installs and file transfers."""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from .util import AppError, atomic_write_json, now_iso, read_json, safe_relative_path, sanitize_upload_filename
+
+SESSION_RE = re.compile(r"^[a-f0-9]{24}$")
+CHUNK = 1024 * 1024
+CHUNK_SIZE = 2 * 1024 * 1024
+PART_PREFIX = "."
+PART_SUFFIX = ".upload.part"
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("MACRUNNER_MAX_UPLOAD_MB", "16384")
+    try:
+        megabytes = int(raw)
+    except ValueError:
+        megabytes = 16384
+    megabytes = max(1, min(megabytes, 262144))
+    return megabytes * 1024 * 1024
+
+
+def _part_name(filename: str) -> str:
+    return f"{PART_PREFIX}{filename}{PART_SUFFIX}"
+
+
+def _original_name(filename: str) -> str | None:
+    if len(filename) > len(PART_PREFIX) + len(PART_SUFFIX) and filename.startswith(PART_PREFIX) and filename.endswith(PART_SUFFIX):
+        return filename[len(PART_PREFIX):-len(PART_SUFFIX)]
+    return None
+
+
+def _part_path(target: Path) -> Path:
+    return target.with_name(_part_name(target.name))
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _upload_error(message: str, code: str, status: int, uploaded: int | None = None) -> AppError:
+    exc = AppError(message, code=code, status=status)
+    if uploaded is not None:
+        exc.uploaded = uploaded  # type: ignore[attr-defined]
+    return exc
+
+
+class UploadStore:
+    def __init__(self, data_dir: Path, max_bytes: int | None = None):
+        self.root = Path(data_dir) / "tmp" / "uploads"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
+        self.chunk_size = CHUNK_SIZE
+        self._lock = threading.RLock()
+
+    # ---- sessions -------------------------------------------------------
+
+    def cleanup_stale(self, max_age_hours: int = 24) -> None:
+        cutoff = time.time() - max_age_hours * 3600
+        with self._lock:
+            try:
+                children = list(self.root.iterdir())
+            except OSError:
+                return
+            for child in children:
+                try:
+                    if child.is_symlink():
+                        continue
+                    if child.is_dir() and child.stat().st_mtime < cutoff:
+                        shutil.rmtree(child, ignore_errors=True)
+                except OSError:
+                    continue
+
+    def _session_dir(self, session_id: str) -> Path:
+        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+            raise AppError("This upload session is not valid. Choose the file again.", code="upload_not_found", status=404)
+        directory = self.root / session_id
+        if not (directory / "meta.json").is_file():
+            raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
+        return directory
+
+    def _meta(self, session_id: str) -> tuple[Path, dict[str, Any]]:
+        directory = self._session_dir(session_id)
+        meta = read_json(directory / "meta.json", None)
+        if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
+            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
+        filename = meta.get("filename")
+        if not isinstance(filename, str) or not filename or sanitize_upload_filename(filename) != filename:
+            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
+        return directory, meta
+
+    def create(self, kind: str, filename: str) -> dict[str, Any]:
+        if kind not in ("file", "folder"):
+            raise AppError("Upload kind must be “file” or “folder”.", code="invalid_upload")
+        cleaned = sanitize_upload_filename(filename)
+        session_id = secrets.token_hex(12)
+        directory = self.root / session_id
+        with self._lock:
+            (directory / "files").mkdir(parents=True, exist_ok=False)
+            meta = {"kind": kind, "filename": cleaned, "created_at": now_iso(), "updated_at": now_iso()}
+            atomic_write_json(directory / "meta.json", meta)
+            atomic_write_json(directory / "state.json", {"files": {}})
+        return {
+            "session_id": session_id,
+            "kind": kind,
+            "filename": cleaned,
+            "max_bytes": self.max_bytes,
+            "chunk_size": self.chunk_size,
+        }
+
+    def discard(self, session_id: str) -> None:
+        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+            return
+        with self._lock:
+            shutil.rmtree(self.root / session_id, ignore_errors=True)
+
+    # ---- paths and state ------------------------------------------------
+
+    def _files_root(self, directory: Path) -> Path:
+        return (directory / "files").resolve()
+
+    def _resolve_target(
+        self,
+        directory: Path,
+        meta: dict[str, Any],
+        relative: str | None,
+        *,
+        required: bool,
+    ) -> tuple[Path, str]:
+        files_root = self._files_root(directory)
+        if meta["kind"] == "file":
+            target = files_root / meta["filename"]
+            return target, meta["filename"]
+        if relative is None:
+            if required:
+                raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
+            raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
+        relative_path = safe_relative_path(relative)
+        target = (files_root / relative_path).resolve()
+        if target == files_root or files_root not in target.parents:
+            raise AppError("The upload path is unsafe.", code="invalid_path")
+        return target, relative_path.as_posix()
+
+    def _load_state(self, directory: Path) -> dict[str, Any]:
+        state = read_json(directory / "state.json", {})
+        if not isinstance(state, dict) or not isinstance(state.get("files"), dict):
+            return {"files": {}}
+        return state
+
+    def _save_state(self, directory: Path, files: dict[str, Any]) -> None:
+        try:
+            atomic_write_json(directory / "state.json", {"files": files})
+        except OSError:
+            pass
+
+    @staticmethod
+    def _state_total(entry: Any) -> int | None:
+        if isinstance(entry, dict) and _is_non_negative_int(entry.get("total")):
+            return int(entry["total"])
+        return None
+
+    def _scan(self, directory: Path, meta: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int]:
+        """Return per-file upload state and the physical byte total of the session."""
+        files_root = directory / "files"
+        state = self._load_state(directory)
+        state_files = state["files"]
+        entries: dict[str, dict[str, Any]] = {}
+        parts: dict[str, dict[str, Any]] = {}
+        physical_total = 0
+        if files_root.is_dir():
+            for root, _dirs, names in os.walk(files_root):
+                for name in names:
+                    path = Path(root) / name
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    physical_total += size
+                    relative = path.relative_to(files_root).as_posix()
+                    original = _original_name(name)
+                    if original is not None:
+                        key_path = (path.parent.relative_to(files_root) / original).as_posix()
+                        parts[key_path] = {
+                            "uploaded": size,
+                            "complete": False,
+                            "total": self._state_total(state_files.get(key_path)),
+                        }
+                    else:
+                        entries[relative] = {"uploaded": size, "complete": True, "total": size}
+        entries.update(parts)
+        if meta["kind"] == "file":
+            key = meta["filename"]
+            target = files_root / key
+            part = _part_path(target)
+            if key not in entries and not target.is_file() and not part.is_file():
+                entries[key] = {"uploaded": 0, "complete": False, "total": self._state_total(state_files.get(key))}
+        return entries, physical_total
+
+    def status(self, session_id: str, relative: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            directory, meta = self._meta(session_id)
+            entries, physical_total = self._scan(directory, meta)
+            if meta["kind"] == "folder" and relative is not None:
+                _target, key = self._resolve_target(directory, meta, relative, required=True)
+                entries = {key: entries.get(key, {"uploaded": 0, "complete": False, "total": None})}
+            return {
+                "session_id": session_id,
+                "kind": meta["kind"],
+                "filename": meta["filename"],
+                "max_bytes": self.max_bytes,
+                "chunk_size": self.chunk_size,
+                "total_bytes": physical_total,
+                "files": entries,
+            }
+
+    # ---- writing --------------------------------------------------------
+
+    def write_chunk(
+        self,
+        session_id: str,
+        relative: str | None,
+        offset: int,
+        rfile: BinaryIO,
+        length: int,
+        *,
+        total: int | None = None,
+    ) -> dict[str, Any]:
+        if not _is_non_negative_int(offset):
+            raise AppError("The upload offset must be a whole number of zero or more.", code="invalid_offset")
+        if not _is_non_negative_int(length):
+            raise AppError("A valid Content-Length header is required.", code="length_required", status=411)
+        if total is not None and not _is_non_negative_int(total):
+            raise AppError("The upload size must be a whole number of zero or more.", code="invalid_offset")
+        if length > self.max_bytes:
+            raise AppError(
+                f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
+                code="upload_too_large",
+                status=413,
+            )
+        new_end = offset + length
+        if total is not None and new_end > total:
+            raise AppError("The upload chunk goes past the declared file size.", code="upload_size_mismatch")
+        if new_end > self.max_bytes:
+            raise AppError(
+                f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
+                code="upload_too_large",
+                status=413,
+            )
+
+        with self._lock:
+            directory, meta = self._meta(session_id)
+            target, key = self._resolve_target(directory, meta, relative, required=True)
+            part = _part_path(target)
+            old_part_size = part.stat().st_size if part.is_file() else 0
+            if offset != 0 and old_part_size != offset:
+                raise _upload_error(
+                    "The upload offset does not match the server. Resume from the saved position.",
+                    "upload_offset_mismatch",
+                    409,
+                    uploaded=old_part_size,
+                )
+            _entries, physical_total = self._scan(directory, meta)
+            projected = physical_total - old_part_size + new_end
+            if projected > self.max_bytes:
+                raise AppError(
+                    f"This upload is larger than the {self.max_bytes // (1024 * 1024)} MB limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
+                    code="upload_too_large",
+                    status=413,
+                )
+            state = self._load_state(directory)
+            state_files = state["files"]
+            previous_state = state_files.get(key) if isinstance(state_files.get(key), dict) else {}
+            effective_total = total if total is not None else self._state_total(previous_state)
+            if effective_total is not None and effective_total > self.max_bytes:
+                raise AppError(
+                    f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
+                    code="upload_too_large",
+                    status=413,
+                )
+
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise AppError(f"MacRunner could not create an upload folder: {exc}", code="upload_failed", status=500) from None
+
+            written = 0
+            try:
+                if offset == 0:
+                    with part.open("wb"):
+                        pass
+                else:
+                    if not part.is_file():
+                        raise _upload_error(
+                            "The upload offset does not match the server. Resume from the saved position.",
+                            "upload_offset_mismatch",
+                            409,
+                            uploaded=old_part_size,
+                        )
+                if length > 0:
+                    with part.open("r+b") as output:
+                        output.seek(offset)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = rfile.read(min(CHUNK, remaining))
+                            if not chunk:
+                                break
+                            output.write(chunk)
+                            written += len(chunk)
+                            remaining -= len(chunk)
+                        output.flush()
+            except AppError:
+                raise
+            except (ConnectionError, TimeoutError) as exc:
+                current_size = part.stat().st_size if part.is_file() else old_part_size
+                raise _upload_error(
+                    "The upload connection closed early. Resume to continue.",
+                    "upload_incomplete",
+                    400,
+                    uploaded=current_size,
+                ) from None
+            except OSError as exc:
+                current_size = part.stat().st_size if part.is_file() else old_part_size
+                raise _upload_error(f"MacRunner could not save the uploaded file: {exc}", "upload_failed", 500, uploaded=current_size) from None
+
+            current_size = part.stat().st_size if part.is_file() else 0
+            if effective_total is not None:
+                state_files[key] = {"total": effective_total}
+                self._save_state(directory, state_files)
+            if written != length:
+                raise _upload_error("The upload ended early. Resume to continue.", "upload_incomplete", 400, uploaded=current_size)
+            new_offset = offset + length
+            if total is not None and new_offset == total:
+                try:
+                    os.replace(part, target)
+                except OSError as exc:
+                    raise _upload_error(f"MacRunner could not finish the uploaded file: {exc}", "upload_failed", 500, uploaded=current_size) from None
+                state_files[key] = {"total": total}
+                self._save_state(directory, state_files)
+                return {"ok": True, "received": length, "uploaded": new_offset, "complete": True, "total": total}
+            return {"ok": True, "received": length, "uploaded": new_offset, "complete": False, **({"total": total} if total is not None else {})}
+
+    def finish_file(self, session_id: str, relative: str | None, total: int) -> dict[str, Any]:
+        if not _is_non_negative_int(total):
+            raise AppError("The upload size must be a whole number of zero or more.", code="invalid_offset")
+        if total > self.max_bytes:
+            raise AppError(
+                f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
+                code="upload_too_large",
+                status=413,
+            )
+        with self._lock:
+            directory, meta = self._meta(session_id)
+            target, key = self._resolve_target(directory, meta, relative, required=True)
+            part = _part_path(target)
+            if not part.is_file():
+                if target.is_file() and target.stat().st_size == total:
+                    return {"ok": True, "uploaded": total, "complete": True, "total": total}
+                raise _upload_error("No partial upload was found for this file.", "upload_missing", 404, uploaded=0)
+            current_size = part.stat().st_size
+            if current_size != total:
+                raise _upload_error(
+                    "The saved upload size does not match the expected file size. Resume or restart the upload.",
+                    "upload_offset_mismatch",
+                    409,
+                    uploaded=current_size,
+                )
+            try:
+                os.replace(part, target)
+            except OSError as exc:
+                raise _upload_error(f"MacRunner could not finish the uploaded file: {exc}", "upload_failed", 500, uploaded=current_size) from None
+            state = self._load_state(directory)
+            state["files"][key] = {"total": total}
+            self._save_state(directory, state["files"])
+            return {"ok": True, "uploaded": total, "complete": True, "total": total}
+
+    def write_file(self, session_id: str, relative: str | None, rfile: BinaryIO, length: int) -> int:
+        result = self.write_chunk(session_id, relative, 0, rfile, length, total=length)
+        return int(result["received"])
+
+    def prepare_commit(self, session_id: str) -> tuple[dict[str, Any], Path, Path]:
+        directory, meta = self._meta(session_id)
+        files_root = directory / "files"
+        if meta["kind"] == "file":
+            source = files_root / meta["filename"]
+            if not source.is_file():
+                raise AppError("No file was uploaded for this install. Choose the file again.", code="upload_missing")
+            return meta, source, directory
+        if not files_root.is_dir():
+            raise AppError("No folder was uploaded for this install. Choose the folder again.", code="upload_missing")
+        has_file = False
+        for _root, _dirs, files in os.walk(files_root):
+            for name in files:
+                if _original_name(name) is None:
+                    has_file = True
+                    break
+            if has_file:
+                break
+        if not has_file:
+            raise AppError("The uploaded folder is empty.", code="upload_missing")
+        return meta, files_root, directory

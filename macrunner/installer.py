@@ -23,6 +23,7 @@ from .library import Library
 from .util import AppError, now_iso
 
 LogFn = Callable[[str], None] | None
+ProgressFn = Callable[[float, str], None] | None
 
 
 class InstallError(AppError):
@@ -36,17 +37,25 @@ class Installer:
         self.tmp_root = self.data_dir / "tmp"
         self.tmp_root.mkdir(parents=True, exist_ok=True)
 
-    def install_path(self, path: Path, *, move_source: bool = False, log: LogFn = None) -> dict[str, Any]:
+    def install_path(
+        self,
+        path: Path,
+        *,
+        move_source: bool = False,
+        log: LogFn = None,
+        progress: ProgressFn = None,
+    ) -> dict[str, Any]:
         path = Path(path)
         if not path.exists():
             raise InstallError("The selected file or folder does not exist.")
+        self._progress(progress, 0.05, "Checking the uploaded app…")
         if path.is_dir():
-            return self._install_app_directory(path, log=log)
+            return self._install_app_directory(path, log=log, progress=progress)
         suffix = path.suffix.lower()
         if suffix == ".dmg":
-            return self._install_dmg(path, move_source=move_source, log=log)
+            return self._install_dmg(path, move_source=move_source, log=log, progress=progress)
         if suffix == ".zip":
-            return self._install_zip(path, log=log)
+            return self._install_zip(path, log=log, progress=progress)
         if suffix == ".app":
             raise InstallError("A .app bundle is a folder. Select the whole .app folder (or upload a DMG or ZIP), not a single file inside it.")
         raise InstallError("Unsupported file type. Choose a .dmg file, a .zip archive, or an .app folder.")
@@ -54,6 +63,10 @@ class Installer:
     def _log(self, log: LogFn, message: str) -> None:
         if log:
             log(message)
+
+    def _progress(self, progress: ProgressFn, value: float, message: str) -> None:
+        if progress:
+            progress(value, message)
 
     def _new_staging(self) -> Path:
         staging = self.library.staging_root / uuid.uuid4().hex
@@ -75,6 +88,7 @@ class Installer:
         steps: list[str],
         extra_warnings: list[str] | None = None,
         log: LogFn = None,
+        progress: ProgressFn = None,
     ) -> dict[str, Any]:
         bundle_name = validate_bundle_basename(info.bundle_name)
         identity = self._identity(info)
@@ -120,17 +134,20 @@ class Installer:
             "last_launched_at": (existing or {}).get("last_launched_at"),
             "run_count": int((existing or {}).get("run_count") or 0),
         }
+        self._progress(progress, 0.9, f"Saving {info.name} to the library…")
         saved = self.library.finalize_install(app_id, staging, record)
         steps.append("Added to library")
+        self._progress(progress, 0.98, f"Installed {saved['name']}")
         self._log(log, f"Installed {saved['name']} ({app_id})")
         return {"app": saved, "steps": steps, "warnings": warnings}
 
-    def _install_dmg(self, path: Path, *, move_source: bool, log: LogFn = None) -> dict[str, Any]:
+    def _install_dmg(self, path: Path, *, move_source: bool, log: LogFn = None, progress: ProgressFn = None) -> dict[str, Any]:
         path = path.resolve()
         if not path.is_file():
             raise InstallError("The DMG file could not be found.")
         steps = [f"Reading {path.name}"]
         self._log(log, steps[-1])
+        self._progress(progress, 0.12, "Reading the DMG and app metadata…")
         inspect_dir = Path(tempfile.mkdtemp(prefix="inspect-", dir=str(self.tmp_root)))
         staging: Path | None = None
         finalized = False
@@ -145,6 +162,7 @@ class Installer:
             steps.append("Read version, architectures, and minimum macOS")
             if not info.bundle_id:
                 steps.append("No bundle identifier in Info.plist; using app name as identity")
+            self._progress(progress, 0.3, "Read the app metadata. Saving the original DMG…")
             staging = self._new_staging()
             destination = staging / "source.dmg"
             if move_source:
@@ -158,6 +176,7 @@ class Installer:
                 except OSError as exc:
                     raise InstallError(f"MacRunner could not copy the DMG into the library: {exc}", code="copy_failed") from None
             steps.append("Kept the original DMG for the Mac")
+            self._progress(progress, 0.6, "Saved the DMG. Adding the app to the library…")
             result = self._finalize(
                 staging=staging,
                 info=info,
@@ -167,6 +186,7 @@ class Installer:
                 app_dir=None,
                 steps=steps,
                 log=log,
+                progress=progress,
             )
             finalized = True
             return result
@@ -175,7 +195,7 @@ class Installer:
             if not finalized and staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
 
-    def _install_zip(self, path: Path, *, log: LogFn = None) -> dict[str, Any]:
+    def _install_zip(self, path: Path, *, log: LogFn = None, progress: ProgressFn = None) -> dict[str, Any]:
         path = path.resolve()
         try:
             is_zip = zipfile.is_zipfile(path)
@@ -185,6 +205,7 @@ class Installer:
             raise InstallError("This file is not a valid ZIP archive.", code="invalid_zip")
         steps = [f"Extracting {path.name}"]
         self._log(log, steps[-1])
+        self._progress(progress, 0.15, "Extracting the ZIP archive…")
         staging = self._new_staging()
         finalized = False
         try:
@@ -210,10 +231,12 @@ class Installer:
                     "This archive contains other apps that MacRunner did not install: " + ", ".join(others[:4])
                 )
             steps.append(f"Found {bundle_name}")
+            self._progress(progress, 0.35, f"Copying {bundle_name}…")
             dest_bundle = copy_app_bundle(chosen, staging / "App", bundle_name)
             shutil.rmtree(extracted, ignore_errors=True)
             info = inspect_bundle(dest_bundle)
             steps.append("Read version, architectures, and minimum macOS")
+            self._progress(progress, 0.65, "Read the app metadata. Adding to the library…")
             result = self._finalize(
                 staging=staging,
                 info=info,
@@ -224,6 +247,7 @@ class Installer:
                 steps=steps,
                 extra_warnings=warnings,
                 log=log,
+                progress=progress,
             )
             finalized = True
             return result
@@ -231,7 +255,7 @@ class Installer:
             if not finalized:
                 shutil.rmtree(staging, ignore_errors=True)
 
-    def _install_app_directory(self, path: Path, *, log: LogFn = None) -> dict[str, Any]:
+    def _install_app_directory(self, path: Path, *, log: LogFn = None, progress: ProgressFn = None) -> dict[str, Any]:
         path = path.resolve()
         steps: list[str] = []
         if is_app_bundle_dir(path):
@@ -255,12 +279,15 @@ class Installer:
         bundle_name = validate_bundle_basename(chosen.name)
         steps.append(f"Copying {bundle_name}")
         self._log(log, steps[-1])
+        self._progress(progress, 0.2, f"Copying {bundle_name}…")
         staging = self._new_staging()
         finalized = False
         try:
             dest_bundle = copy_app_bundle(chosen, staging / "App", bundle_name)
+            self._progress(progress, 0.55, "Reading Info.plist, CPU types, and icon…")
             info = inspect_bundle(dest_bundle)
             steps.append("Read version, architectures, and minimum macOS")
+            self._progress(progress, 0.75, "Adding the app to the library…")
             result = self._finalize(
                 staging=staging,
                 info=info,
@@ -270,6 +297,7 @@ class Installer:
                 app_dir="App",
                 steps=steps,
                 log=log,
+                progress=progress,
             )
             finalized = True
             return result
