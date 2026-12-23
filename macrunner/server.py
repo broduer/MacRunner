@@ -27,7 +27,7 @@ from .firstboot import build_first_boot_state
 from .installer import Installer
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
-from .qemu import OSK_RE, QemuError, QemuManager
+from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
@@ -651,7 +651,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **result, "runtime": app.runtime.status(cfg=app.config_store.load())})
                 return
             if path == "/api/runtime/qemu/stop":
-                result = app.runtime.stop_vm()
+                body = self._read_optional_json()
+                try:
+                    timeout = normalize_shutdown_timeout(body.get("timeout_seconds"))
+                except ValueError as exc:
+                    raise AppError(str(exc), code="bad_request") from None
+                result = app.runtime.stop_vm(timeout=timeout)
                 self._send_json(200, {"ok": True, **result, "runtime": app.runtime.status(cfg=app.config_store.load())})
                 return
             if path == "/api/runtime/vm/setup":

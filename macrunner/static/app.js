@@ -657,7 +657,7 @@ function runtimeCardInner() {
   if (mode === "qemu") {
     const setup = vm.setup || {};
     if (vm.running) {
-      modeAction = `<button class="btn btn-danger-soft" type="button" data-action="stop-vm" ${stopBusy ? "disabled" : ""}>${stopBusy ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Stop VM`}</button>`;
+      modeAction = `<button class="btn btn-danger-soft" type="button" data-action="stop-vm" ${stopBusy ? "disabled" : ""}${stopBusy ? "" : ` title="Ask macOS to shut down cleanly. MacRunner forces the VM to stop if macOS does not exit in time."`}>${stopBusy ? `<span class="spinner"></span>Shutting down…` : `${icon("stop")}Stop VM`}</button>`;
     } else if (setup.running) {
       modeAction = `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>`;
     } else if (!vm.setup_ready) {
@@ -2316,7 +2316,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         <div class="cmd-row"><code>macrunner doctor</code><span>Check 7-Zip, OpenSSH, QEMU, VM setup, SSH, and VNC.</span></div>
         <div class="cmd-row"><code>macrunner vm setup</code><span>Download QEMU, OpenCore, and the recovery image, create the disk, and set up the OSK. Options: --macos sonoma|sequoia|tahoe, --disk-gb 80, --force.</span></div>
         <div class="cmd-row"><code>macrunner vm setup-status</code><span>Show each VM setup step and whether the VM is ready to start.</span></div>
-        <div class="cmd-row"><code>macrunner vm start</code><span>Start the prepared QEMU VM (also: stop, status, logs, command).</span></div>
+        <div class="cmd-row"><code>macrunner vm start</code><span>Start the prepared QEMU VM (also: stop, status, logs, command). Stop asks macOS to shut down cleanly first.</span></div>
         <div class="cmd-row"><code>macrunner runtime test</code><span>Test the connection to the configured Mac or VM.</span></div>
       </article>
 
@@ -2842,9 +2842,13 @@ async function stopVm() {
   refreshRuntimeCard();
   refreshRuntimeLivePanel(true);
   syncStage(false);
+  toast("Requesting a clean macOS shutdown. MacRunner forces the VM to stop if macOS does not exit in time.", "info", 5000);
   try {
-    await api("/api/runtime/qemu/stop", { method: "POST" });
-    toast("The macOS VM stopped.", "success");
+    const data = await api("/api/runtime/qemu/stop", { method: "POST" });
+    if (!data.was_running) toast("The macOS VM was not running.", "info");
+    else if (data.forced) toast("macOS did not shut down in time. MacRunner forced the VM to stop.", "warn", 7000);
+    else if (data.shutdown === "exited") toast("The macOS VM exited before the shutdown request was delivered.", "info", 6000);
+    else toast("The macOS VM shut down cleanly.", "success");
     if (state.vnc.status !== "idle") await disconnectVNC({ silent: true });
     await refreshOverview({ silent: true });
     if (state.route === "runtime") {

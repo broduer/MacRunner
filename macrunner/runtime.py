@@ -368,6 +368,8 @@ class RuntimeManager:
                 raise AppError("A VM disk backup or restore is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
             if owner == "setup":
                 raise AppError("VM setup is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
+            if owner == "vm-stop":
+                raise AppError("The macOS VM is stopping. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
             raise AppError("The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
         try:
             result = self.qemu.start(self.config_store.load())
@@ -377,10 +379,22 @@ class RuntimeManager:
             if self.gate is not None:
                 self.gate.release("vm-start")
 
-    def stop_vm(self) -> dict[str, Any]:
-        result = self.qemu.stop(self.config_store.load())
-        self.invalidate()
-        return result
+    def stop_vm(self, timeout: float | None = None) -> dict[str, Any]:
+        if self.gate is not None and not self.gate.acquire("vm-stop"):
+            owner = self.gate.owner()
+            if owner in ("backup", "restore"):
+                raise AppError("A VM disk backup or restore is running. Wait for it to finish before you stop the VM.", code="vm_busy", status=409)
+            if owner == "setup":
+                raise AppError("VM setup is running. Wait for it to finish before you stop the VM.", code="vm_busy", status=409)
+            if owner == "vm-stop":
+                raise AppError("The macOS VM is already stopping in MacRunner or a terminal. Wait for it to finish.", code="vm_busy", status=409)
+            raise AppError("The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then stop the VM.", code="vm_busy", status=409)
+        try:
+            return self.qemu.stop(self.config_store.load(), timeout=timeout)
+        finally:
+            if self.gate is not None:
+                self.gate.release("vm-stop")
+            self.invalidate()
 
     # ---- doctor ---------------------------------------------------------
 

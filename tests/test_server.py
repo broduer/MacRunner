@@ -662,7 +662,7 @@ def _write_fake_qemu_exe(exe: Path) -> None:
 class FakeQemuLifecycleTests(ServerTestBase):
     def tearDown(self):
         try:
-            self.app.qemu.stop(self.app.config_store.load())
+            self.app.qemu.stop(self.app.config_store.load(), timeout=0.1)
         except Exception:
             pass
         finally:
@@ -729,11 +729,14 @@ class FakeQemuLifecycleTests(ServerTestBase):
         self.assertEqual(status, 200)
         self.assertIn("logs", data)
 
-        status, _headers, data = self.json_request("POST", "/api/runtime/qemu/stop")
-        self.assertEqual(status, 200)
+        status, _headers, data = self.json_request("POST", "/api/runtime/qemu/stop", {"timeout_seconds": 0.2})
+        self.assertEqual(status, 200, data)
         self.assertTrue(data["ok"])
         self.assertTrue(data["stopped"])
         self.assertTrue(data["was_running"])
+        self.assertEqual(data["shutdown"], "forced")
+        self.assertTrue(data["forced"])
+        self.assertEqual(data["timeout_seconds"], 0.2)
         self.assertFalse(self.data_dir.joinpath("vm_state.json").exists())
 
         status, _headers, overview = self.json_request("GET", "/api/overview")
@@ -1007,6 +1010,36 @@ class NewFeatureApiTests(ServerTestBase):
         steps = {step["id"]: step for step in overview["first_boot"]["steps"]}
         self.assertFalse(steps["ssh_key_ready"]["done"])
         self.assertIn("could not be read", steps["ssh_key_ready"]["detail"])
+
+    def test_qemu_stop_passes_timeout_and_validates_it(self):
+        clean_result = {
+            "stopped": True,
+            "was_running": True,
+            "shutdown": "clean",
+            "forced": False,
+            "timeout_seconds": 1.5,
+        }
+        with mock.patch.object(self.app.qemu, "stop", return_value=clean_result) as stop:
+            status, _headers, data = self.json_request("POST", "/api/runtime/qemu/stop", {"timeout_seconds": 1.5})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["shutdown"], "clean")
+        self.assertFalse(data["forced"])
+        self.assertEqual(data["timeout_seconds"], 1.5)
+        stop.assert_called_once()
+        self.assertEqual(stop.call_args.kwargs, {"timeout": 1.5})
+
+        for body in (
+            {"timeout_seconds": -1},
+            {"timeout_seconds": 301},
+            {"timeout_seconds": "10"},
+            {"timeout_seconds": True},
+        ):
+            with self.subTest(body=body):
+                status, _headers, data = self.json_request("POST", "/api/runtime/qemu/stop", body)
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["code"], "bad_request")
+                self.assertIn("timeout", data["error"]["message"])
 
     def test_diagnostics_redacts_osk_and_private_values(self):
         secret = "DIAGSECRET-" + "Z" * 53

@@ -16,7 +16,7 @@ from typing import Any
 
 from . import APP_NAME, __version__
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
-from .qemu import _is_pid_alive
+from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
 from .server import AppContext, DEFAULT_PORT, make_server
 from .sshkey import ensure_ssh_key
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
@@ -26,6 +26,17 @@ COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "d
 
 def _print_error(message: str) -> None:
     print(f"Error: {message}", file=sys.stderr)
+
+
+def _stop_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds.") from None
+    try:
+        return normalize_shutdown_timeout(parsed)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def _check_existing_server(port: int) -> bool:
@@ -473,8 +484,16 @@ def cmd_vm(args: argparse.Namespace) -> int:
             print(f"Started the macOS VM (process {result.get('pid')}). Log: {result.get('log_path')}")
         return 0
     if action == "stop":
-        result = context.runtime.stop_vm()
-        print("Stopped the macOS VM." if result.get("was_running") else "The VM was not running.")
+        result = context.runtime.stop_vm(timeout=getattr(args, "timeout", None))
+        if not result.get("was_running"):
+            print("The VM was not running.")
+        elif result.get("forced"):
+            waited = result.get("timeout_seconds", DEFAULT_SHUTDOWN_TIMEOUT)
+            print(f"macOS did not shut down within {waited:g} seconds. Forced the macOS VM to stop.")
+        elif result.get("shutdown") == "exited":
+            print("The macOS VM exited before the shutdown request was delivered.")
+        else:
+            print("The macOS VM shut down cleanly.")
         return 0
     if action == "status":
         state = context.qemu.status()
@@ -545,8 +564,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     vm = sub.add_parser("vm", help="Control the managed QEMU macOS VM")
     vm_sub = vm.add_subparsers(dest="vm_command", required=True)
-    for name, help_text in (("start", "Start the VM"), ("stop", "Stop the VM"), ("status", "Show VM status"), ("command", "Show the QEMU command (OSK hidden)")):
+    for name, help_text in (("start", "Start the VM"), ("status", "Show VM status"), ("command", "Show the QEMU command (OSK hidden)")):
         vm_sub.add_parser(name, help=help_text).set_defaults(func=cmd_vm)
+    vm_stop = vm_sub.add_parser("stop", help="Shut down the VM cleanly, then force stop after a timeout")
+    vm_stop.add_argument(
+        "--timeout",
+        type=_stop_timeout,
+        default=None,
+        metavar="SECONDS",
+        help=f"Seconds to wait for a clean macOS shutdown before a forced stop (default: {DEFAULT_SHUTDOWN_TIMEOUT:g}, max: {MAX_SHUTDOWN_TIMEOUT:g})",
+    )
+    vm_stop.set_defaults(func=cmd_vm)
     vm_logs = vm_sub.add_parser("logs", help="Show recent VM log lines")
     vm_logs.add_argument("--lines", type=int, default=80)
     vm_logs.set_defaults(func=cmd_vm)

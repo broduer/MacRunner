@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -443,6 +443,64 @@ class BackupTests(unittest.TestCase):
         self.assertIsNone(other.owner())
         self.assertTrue(other.acquire("setup"))
         other.release("setup")
+
+    def test_vm_stop_holds_shared_lock_and_blocks_other_actions(self):
+        gate = OperationGate(self.root)
+        other = OperationGate(self.root)
+        runtime = RuntimeManager(self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=gate)
+        entered = threading.Event()
+        release = threading.Event()
+        seen_timeouts = []
+        results = []
+        errors = []
+
+        def blocking_stop(cfg, timeout=None):
+            seen_timeouts.append(timeout)
+            entered.set()
+            if not release.wait(5):
+                raise OSError("timed out")
+            return {"stopped": True, "was_running": True, "shutdown": "clean", "forced": False, "timeout_seconds": timeout}
+
+        def run_stop():
+            try:
+                results.append(runtime.stop_vm(timeout=12.5))
+            except Exception as exc:  # pragma: no cover - test failure detail
+                errors.append(exc)
+
+        with mock.patch.object(self.qemu, "stop", blocking_stop):
+            thread = threading.Thread(target=run_stop)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(gate.owner(), "vm-stop")
+                self.assertEqual(other.owner(), "vm-stop")
+                self.assertFalse(other.acquire("backup"))
+                other_runtime = RuntimeManager(self.store, Library(self.root), self.qemu, self.root, provisioner=self.provisioner, gate=other)
+                with self.assertRaises(AppError) as ctx:
+                    other_runtime.stop_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+                self.assertIn("already stopping", ctx.exception.message)
+                with mock.patch.object(self.qemu, "start", side_effect=AssertionError("must not start during stop")):
+                    with self.assertRaises(AppError) as ctx:
+                        other_runtime.start_vm()
+                self.assertEqual(ctx.exception.code, "vm_busy")
+                self.assertIn("stopping", ctx.exception.message)
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(seen_timeouts, [12.5])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["shutdown"], "clean")
+        self.assertIsNone(other.owner())
+        self.assertTrue(other.acquire("setup"))
+        other.release("setup")
+
+        with mock.patch.object(self.qemu, "stop", side_effect=RuntimeError("stop failed")):
+            with self.assertRaises(RuntimeError):
+                runtime.stop_vm()
+        self.assertIsNone(other.owner())
 
     def test_backup_and_restore_check_vm_status_while_holding_lock(self):
         gate = OperationGate(self.root)
@@ -1429,6 +1487,46 @@ class CliBackupTests(unittest.TestCase):
         self.assertIn("Backup was canceled", text)
 
 
+class CliVmStopTests(unittest.TestCase):
+    def _run_stop(self, result, timeout=None):
+        runtime = mock.Mock()
+        runtime.stop_vm.return_value = result
+        context = SimpleNamespace(runtime=runtime)
+        args = SimpleNamespace(vm_command="stop", timeout=timeout)
+        output = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(output):
+            code = cli.cmd_vm(args)
+        return code, output.getvalue(), runtime
+
+    def test_stop_prints_clean_forced_and_not_running_messages(self):
+        code, text, runtime = self._run_stop(
+            {"was_running": True, "forced": False, "timeout_seconds": 12.5}, timeout=12.5
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("shut down cleanly", text)
+        runtime.stop_vm.assert_called_once_with(timeout=12.5)
+
+        code, text, runtime = self._run_stop(
+            {"was_running": True, "forced": True, "timeout_seconds": 2.5}, timeout=2.5
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("did not shut down within 2.5 seconds", text)
+        self.assertIn("Forced the macOS VM to stop", text)
+        runtime.stop_vm.assert_called_once_with(timeout=2.5)
+
+        code, text, runtime = self._run_stop(
+            {"was_running": True, "forced": False, "shutdown": "exited", "timeout_seconds": 5.0}, timeout=5.0
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("exited before the shutdown request was delivered", text)
+        runtime.stop_vm.assert_called_once_with(timeout=5.0)
+
+        code, text, runtime = self._run_stop({"was_running": False, "forced": False, "timeout_seconds": 30.0})
+        self.assertEqual(code, 0)
+        self.assertIn("was not running", text)
+        runtime.stop_vm.assert_called_once_with(timeout=None)
+
+
 class CliParserTests(unittest.TestCase):
     def test_new_commands_parse(self):
         parser = build_parser()
@@ -1442,6 +1540,16 @@ class CliParserTests(unittest.TestCase):
         self.assertEqual((args.backup_command, args.id), ("remove", "20260101-000000-abcdef"))
         args = parser.parse_args(["runtime", "ssh-key", "--json"])
         self.assertEqual((args.runtime_command, args.json), ("ssh-key", True))
+        args = parser.parse_args(["vm", "stop"])
+        self.assertEqual((args.vm_command, args.timeout), ("stop", None))
+        args = parser.parse_args(["vm", "stop", "--timeout", "12.5"])
+        self.assertEqual((args.vm_command, args.timeout), ("stop", 12.5))
+        for bad in ("-1", "301", "soon"):
+            with self.subTest(bad=bad):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args(["vm", "stop", "--timeout", bad])
+                self.assertEqual(ctx.exception.code, 2)
         args = parser.parse_args(["diagnostics"])
         self.assertEqual(args.func.__name__, "cmd_diagnostics")
 

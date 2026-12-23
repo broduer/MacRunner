@@ -1,9 +1,11 @@
 """Tests for settings validation and the QEMU command builder."""
 
 import json
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -19,7 +21,15 @@ from macrunner.config import (
     parse_extra_args,
     redact_config,
 )
-from macrunner.qemu import QemuError, QemuManager, _mask_osk, find_qemu
+from macrunner.qemu import (
+    DEFAULT_SHUTDOWN_TIMEOUT,
+    MAX_SHUTDOWN_TIMEOUT,
+    QemuError,
+    QemuManager,
+    _mask_osk,
+    find_qemu,
+    normalize_shutdown_timeout,
+)
 
 TEST_OSK = "TEST-OSK-" + "A" * 55
 assert len(TEST_OSK) == 64
@@ -27,6 +37,55 @@ assert len(TEST_OSK) == 64
 
 def fresh_config(tmp: Path) -> ConfigStore:
     return ConfigStore(tmp)
+
+
+class FakeQmpServer:
+    """Small QMP server for testing the real command handshake and order."""
+
+    def __init__(self):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self.commands: list[str] = []
+        self.connections = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _address = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            with conn:
+                stream = conn.makefile("rwb", buffering=0)
+                stream.write(json.dumps({"QMP": {"version": {}, "capabilities": []}}).encode() + b"\n")
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        break
+                    request = json.loads(line.decode())
+                    command = str(request.get("execute"))
+                    self.commands.append(command)
+                    stream.write(json.dumps({"return": {}, "id": request.get("id")}).encode() + b"\n")
+                    if command == "quit":
+                        self._stop.set()
+                        break
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(2)
 
 
 class ConfigTests(unittest.TestCase):
@@ -408,11 +467,181 @@ class QemuCommandTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 sleeper.kill()
 
+    def _seed_running_state(self, pid: int = 4242) -> None:
+        self.qemu.state_path.write_text(
+            json.dumps({"pid": pid, "command": "old qemu command", "started_at": "2026-01-01T00:00:00Z"}),
+            encoding="utf-8",
+        )
+
     def test_stop_when_not_running(self):
         result = self.qemu.stop(self.cfg)
         self.assertTrue(result["stopped"])
         self.assertFalse(result["was_running"])
+        self.assertEqual(result["shutdown"], "not_running")
+        self.assertFalse(result["forced"])
+        self.assertEqual(result["timeout_seconds"], DEFAULT_SHUTDOWN_TIMEOUT)
         self.assertEqual(self.qemu.logs(10), "")
+
+    def test_stop_requests_clean_shutdown_and_exits_without_force(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=True
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", return_value=True) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=7.5)
+        self.assertTrue(result["stopped"])
+        self.assertTrue(result["was_running"])
+        self.assertEqual(result["shutdown"], "clean")
+        self.assertFalse(result["forced"])
+        self.assertEqual(result["timeout_seconds"], 7.5)
+        self.assertFalse(result["running"])
+        qmp.assert_called_once_with(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5)
+        wait.assert_called_once_with(4242, 7.5)
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_forces_qemu_after_timeout(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=4.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(result["timeout_seconds"], 4.0)
+        self.assertFalse(result["running"])
+        self.assertEqual(
+            qmp.call_args_list,
+            [
+                mock.call(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5),
+                mock.call(4455, ["qmp_capabilities", "quit"], timeout=2.5),
+            ],
+        )
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 4.0), mock.call(4242, 3.0)])
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_kills_qemu_when_quit_does_not_exit(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ), mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 1.0), mock.call(4242, 3.0), mock.call(4242, 3.0)])
+        kill.assert_called_once_with(4242)
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_kills_qemu_when_quit_qmp_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[False, False]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=0.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 0.0), mock.call(4242, 3.0)])
+        kill.assert_called_once_with(4242)
+        self.assertEqual(qmp.call_args_list[0], mock.call(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5))
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_waits_full_timeout_even_when_powerdown_qmp_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[False, True]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=2.0)
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 2.0), mock.call(4242, 3.0)])
+        kill.assert_not_called()
+        self.assertIn(mock.call(4455, ["qmp_capabilities", "quit"], timeout=2.5), qmp.call_args_list)
+
+    def test_stop_reports_exited_when_powerdown_is_not_delivered(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=False
+        ), mock.patch.object(self.qemu, "_wait_exit", return_value=True), mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "exited")
+        self.assertFalse(result["forced"])
+        self.assertTrue(result["stopped"])
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_does_not_clear_newer_state_for_another_pid(self):
+        self._seed_running_state(4242)
+
+        def replace_state(_pid, _seconds):
+            self._seed_running_state(9999)
+            return True
+
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=True
+        ), mock.patch.object(self.qemu, "_wait_exit", side_effect=replace_state):
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "clean")
+        self.assertTrue(self.qemu.state_path.exists())
+        self.assertEqual(json.loads(self.qemu.state_path.read_text())["pid"], 9999)
+
+    def test_stop_uses_real_qmp_wire_for_clean_and_forced_paths(self):
+        for forced in (False, True):
+            with self.subTest(forced=forced):
+                server = FakeQmpServer()
+                try:
+                    cfg = self.store.update({"runtime": {"qemu": {"qmp_port": server.port}}})
+                    self._seed_running_state(4242)
+                    wait = mock.Mock(side_effect=[False, True]) if forced else mock.Mock(return_value=True)
+                    with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+                        self.qemu, "_wait_exit", wait
+                    ), mock.patch.object(self.qemu, "_force_kill") as kill:
+                        result = self.qemu.stop(cfg, timeout=1.0)
+                    self.assertTrue(result["stopped"])
+                    self.assertEqual(result["shutdown"], "forced" if forced else "clean")
+                    kill.assert_not_called()
+                    expected = ["qmp_capabilities", "system_powerdown"]
+                    if forced:
+                        expected += ["qmp_capabilities", "quit"]
+                    self.assertEqual(server.commands, expected)
+                    self.assertEqual(server.connections, 2 if forced else 1)
+                finally:
+                    server.close()
+
+    def test_stop_raises_when_forced_stop_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ), mock.patch.object(self.qemu, "_wait_exit", return_value=False), mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            with self.assertRaises(QemuError) as ctx:
+                self.qemu.stop(self.cfg, timeout=0.5)
+        self.assertEqual(ctx.exception.code, "qemu_stop_failed")
+        self.assertIn("did not stop", ctx.exception.message)
+        kill.assert_called_once_with(4242)
+        self.assertTrue(self.qemu.state_path.exists())
+
+    def test_normalize_shutdown_timeout_validation(self):
+        self.assertEqual(normalize_shutdown_timeout(None), DEFAULT_SHUTDOWN_TIMEOUT)
+        self.assertEqual(normalize_shutdown_timeout(0), 0.0)
+        self.assertEqual(normalize_shutdown_timeout(MAX_SHUTDOWN_TIMEOUT), MAX_SHUTDOWN_TIMEOUT)
+        for bad in (-0.1, MAX_SHUTDOWN_TIMEOUT + 1, True, "5", float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    normalize_shutdown_timeout(bad)
+        with self.assertRaises(ValueError):
+            self.qemu.stop(self.cfg, timeout=-1)
 
     def test_logs_mask_the_osk(self):
         self.qemu.logs_dir.mkdir(parents=True, exist_ok=True)

@@ -82,7 +82,7 @@ macrunner vm setup --macos sequoia --disk-gb 96
 macrunner vm setup-status
 ```
 
-The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
+The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, stop, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
 
 ### What each step does
 
@@ -129,6 +129,10 @@ It is stored in `config.json` and is never written to logs or shown in the comma
 5. When installation finishes, macOS restarts into Setup Assistant. Create your account (for example `macrunner`, which matches the default SSH user in MacRunner).
 
 The macOS disk keeps its state between runs. Later starts boot straight into macOS from OpenCore, so you do not need to install it again. The recovery image stays available for reinstalling.
+
+### Stop the VM cleanly
+
+Click **Stop VM** (or run `macrunner vm stop`). MacRunner first asks macOS to shut down cleanly with a power-button event and waits up to 30 seconds for macOS and QEMU to exit. If the VM does not exit in time, MacRunner sends QEMU a quit command, waits up to 3 seconds, and then force-kills QEMU if needed. The forced fallback can add a few more seconds for QEMU control connection timeouts and process exit, so a full stop can take about 40 seconds. macOS can show a shutdown confirmation dialog, or it can ignore the request while the installer or an app is busy; the timeout then ends the wait. Use `macrunner vm stop --timeout SECONDS` (0 to 300) to change the clean-shutdown wait. `--timeout 0` sends the shutdown request and forces the VM to stop at once if it does not exit immediately. A forced stop can lose unsaved work inside macOS, so save your work first. The Stop button on the Runtime page uses the 30-second default.
 
 ### Let MacRunner manage apps inside macOS
 
@@ -189,6 +193,7 @@ macrunner vm backup remove <id>
 | macOS installer does not list a disk | In Disk Utility use **View → Show All Devices**, select the QEMU HARDDISK, and erase it as APFS with GUID Partition Map. |
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
+| Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Open `http://127.0.0.1:3000/` yourself. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
 

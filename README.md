@@ -68,11 +68,15 @@ In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtim
 
 The **First-boot guide** on the Runtime page is a live five-step flow: VM files ready, VM running, Display ready, SSH key ready, and SSH online. MacRunner checks the VM, display, SSH key, and SSH connection after each status refresh, marks finished steps, and expands the current step. The current step shows its buttons and copyable commands: `macrunner vm setup`, `macrunner vm start`, `macrunner runtime ssh-key`, a command that adds the public key to `~/.ssh/authorized_keys` inside macOS, and `macrunner runtime test`. Click **Copy** to put a command on the clipboard, then paste it into a terminal on this PC or inside macOS. If a configured key already logs in over SSH, the guide counts SSH as online.
 
+## Stopping the macOS VM
+
+**Stop VM** (or `macrunner vm stop`) first asks macOS to shut down cleanly with an ACPI power-button event. MacRunner waits up to 30 seconds for macOS and QEMU to exit. If the VM does not exit in time, MacRunner sends QEMU a quit command, waits up to 3 seconds, and then force-kills QEMU if needed. The forced fallback can add a few more seconds for QEMU control connection timeouts and process exit, so a full stop can take about 40 seconds. macOS can show a confirmation dialog or ignore the request while an installer or app is busy; the timeout then ends the wait. Use `macrunner vm stop --timeout SECONDS` (0 to 300) to change the clean-shutdown wait. `--timeout 0` sends the shutdown request and forces the VM to stop at once if it does not exit immediately. A forced stop can lose unsaved work inside macOS, so save your work first.
+
 ## VM disk backups
 
 The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle.
 
-The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
+The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, stop, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
 
 - **Progress and cancel:** The Runtime card shows a progress bar, bytes copied, and a **Cancel** button while a backup or restore runs. Cancel stops the copy and removes temporary files. `macrunner vm backup create` and `macrunner vm backup restore` show progress on the command line; press Ctrl+C to cancel safely.
 - **Free-space checks:** Before a copy starts, MacRunner checks free space on the drive that holds the target. A restore checks for both the automatic safety backup and the temporary restore copy. If space is low, MacRunner stops before it changes the disk and shows how much space is needed and free.
@@ -94,7 +98,7 @@ Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to
 python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--no-browser]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
-python -m macrunner vm start | stop | status | logs | command
+python -m macrunner vm start | stop [--timeout SECONDS] | status | logs | command
 python -m macrunner vm backup list [--json]
 python -m macrunner vm backup create [--label NAME] [--json]
 python -m macrunner vm backup restore <id> [--json]

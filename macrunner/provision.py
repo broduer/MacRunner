@@ -495,6 +495,8 @@ class VmProvisioner:
                     raise VmProvisionError("A VM disk backup or restore is running. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
                 if owner == "vm-start":
                     raise VmProvisionError("The VM is starting. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "vm-stop":
+                    raise VmProvisionError("The macOS VM is stopping. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
                 if owner == "setup":
                     raise VmProvisionError("VM setup is already running in MacRunner or a terminal. Wait for it to finish.", code="vm_busy", status=409)
                 raise VmProvisionError(

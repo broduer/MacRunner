@@ -287,6 +287,8 @@ class VMBackupManager:
             return BackupError(f"VM setup is running. Wait for it to finish before you {action}.", code="vm_setup_busy")
         if owner == "vm-start":
             return BackupError(f"The VM is starting. Wait for it to finish before you {action}.", code="vm_busy")
+        if owner == "vm-stop":
+            return BackupError(f"The macOS VM is stopping. Wait for it to finish before you {action}.", code="vm_busy")
         return BackupError(
             f"The VM is busy with another action in MacRunner or a terminal. Wait for the current VM action to finish before you {action}.",
             code="vm_busy",
