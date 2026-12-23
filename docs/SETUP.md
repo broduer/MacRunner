@@ -90,7 +90,7 @@ The app and terminal commands share one VM operation lock at `<data folder>/vm/o
 | --- | --- | --- |
 | QEMU emulator | On Windows, if 7-Zip is missing, downloads the official 7-Zip 26.06 x64 MSI from the official GitHub release (with a 7-zip.org fallback), checks its SHA-256, and unpacks `7z.exe` and `7z.dll` with Windows Installer (`msiexec /a`, no administrator rights). A working copy in `tools/7zip/` is checked; a broken copy is downloaded again. Then looks for a usable QEMU that is already installed (the saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared before. If it finds none, downloads the newest `qemu-w64-setup-YYYYMMDD.exe` from `qemu.weilnetz.de` (with a pinned fallback and SHA-512 check) and unpacks it with 7-Zip. | The detected QEMU folder is saved; otherwise `tools/qemu/` (`qemu-system-x86_64.exe`, `qemu-img.exe`, DLLs, `share/edk2-x86_64-code.fd`), plus `tools/7zip/` (`7z.exe`, `7z.dll`, license files) when MacRunner downloaded 7-Zip |
 | OpenCore boot files | Downloads OpenCore 1.0.8, Lilu 1.7.2, VirtualSMC 1.3.8, WhateverGreen 1.7.1 (SHA-256 checked), builds the configuration, adds a codeless `AppleMCEReporterDisabler.kext`, and writes `OpenCore.img` (FAT32). Creates `OVMF_VARS.fd`. | `vm/OpenCore.img`, `vm/OpenCore/`, `vm/OVMF_VARS.fd`, `tools/cache/` |
-| macOS recovery image | Contacts Apple's recovery server for the chosen version, downloads the chunk list and verifies Apple's RSA signature, downloads `BaseSystem.dmg` and checks every chunk, then converts it to raw `BaseSystem.img` with `qemu-img`. The `.dmg` and chunk list are deleted after a good conversion. | `vm/BaseSystem.img`, `vm/recovery.json` |
+| macOS recovery image | Contacts Apple's recovery server for the chosen version, downloads the chunk list and verifies Apple's RSA signature, downloads `BaseSystem.dmg` and checks every chunk, then converts it to raw `BaseSystem.img` with `qemu-img`. Complete verified chunks stay in `BaseSystem.dmg.part` if the download stops, so the next run checks them against the fresh signed chunk list and resumes instead of starting again. The temporary `.dmg`, `.dmg.part`, and chunk list are deleted after a good conversion. | `vm/BaseSystem.img`, `vm/recovery.json` |
 | macOS disk | Runs `qemu-img create -f qcow2` for a new sparse disk. An existing `macOS.qcow2` is always kept and is never deleted by setup, not even with Force. | `vm/macOS.qcow2` |
 | VM settings | Switches the runtime to **On this PC**, saves the paths, updates an old CPU model, and sets the default OSK if none is set. | `config.json` |
 
@@ -102,7 +102,7 @@ Setup state and the last 80 log lines are kept in `vm/setup_state.json`, so clos
 - Running setup again reuses QEMU, OpenCore, the verified recovery image, and the existing disk when they are already present.
 - Changing the macOS version downloads and converts only the new recovery image. The main disk is untouched, and the current recovery installer keeps working until the new one is ready.
 - **Download everything again** (`--force`) downloads QEMU, OpenCore, and the recovery image again and rebuilds `OVMF_VARS.fd`. It keeps the existing macOS disk, keeps your OSK, and keeps the current recovery installer until the new one is ready.
-- If a QEMU, 7-Zip, or OpenCore download stops, the next run resumes its `.part` file when the server supports it. The Apple recovery download starts again if it is interrupted; a download that already passed its checks is reused. A verified 7-Zip MSI is reused if unpacking fails, and is deleted after the working copy is in `tools/7zip/`.
+- If a QEMU, 7-Zip, OpenCore, or macOS recovery download stops, the next run resumes its `.part` file when the server supports it. For the Apple recovery image, only complete chunks that passed Apple's chunk list checks are kept in `BaseSystem.dmg.part`; the next run verifies them again, requests only the rest, and removes any bad or incomplete tail. If the server ignores the byte-range request, MacRunner still keeps the verified pieces and checks them again. A download that already passed its checks is reused. A verified 7-Zip MSI is reused if unpacking fails, and is deleted after the working copy is in `tools/7zip/`.
 - If an existing `vm/macOS.qcow2` is not a qcow2 file, setup stops with a message instead of deleting it.
 
 ### The Apple OSK
@@ -192,7 +192,7 @@ macrunner vm backup remove <id>
 | `macrunner doctor` says QEMU is missing | In the app, open Runtime and click **Prepare macOS VM**. The installer does not bundle QEMU. |
 | Setup stops with a 7-Zip message | Check your Internet connection and click **Try setup again**. On Windows, MacRunner downloads a checked 7-Zip 26.06 copy into `tools/7zip/` automatically; a verified download is reused if unpacking failed. If the download keeps failing, install 7-Zip from 7-zip.org or set `MACRUNNER_7Z` to the full path of `7z.exe`. |
 | QEMU exits at once with a WHPX or accelerator error | Turn on **Windows Hypervisor Platform**, check that virtualization is enabled in the BIOS/UEFI, and restart. On a PC without WHPX you can set the accelerator to `tcg` in Runtime settings; it is much slower. |
-| Setup fails at the recovery step | Check your Internet connection and try again. Apple's server occasionally returns errors; verified parts are reused. Choosing another macOS version also works. |
+| Setup fails at the recovery step | Check your Internet connection and try again. Apple's server occasionally returns errors; verified parts are kept and the download resumes. Choosing another macOS version also works. |
 | First boot shows a black screen or shell prompt | Wait a minute. If nothing changes, read the **QEMU log** at the bottom of the Runtime page. Make sure the OpenCore image, OVMF files, recovery image, disk, and OSK all show ready in Doctor. |
 | macOS installer does not list a disk | In Disk Utility use **View → Show All Devices**, select the QEMU HARDDISK, and erase it as APFS with GUID Partition Map. |
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
@@ -231,6 +231,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
     OpenCore\            unpacked copy of the same EFI files
     OVMF_VARS.fd         UEFI variable store
     BaseSystem.img       raw macOS recovery image
+    BaseSystem.dmg.part  verified pieces kept while a recovery download is unfinished
     recovery.json        macOS version, product ID, verification state
     macOS.qcow2          the macOS disk (your data)
     setup_state.json     setup progress and recent log lines

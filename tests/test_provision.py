@@ -978,6 +978,7 @@ class FullSetupTests(ProvisionTestBase):
         self.assertEqual(Path(qemu["ovmf_code"]).name, "edk2-x86_64-code.fd")
         self.assertFalse((self.prov.vm_dir / "BaseSystem.dmg").exists())
         self.assertFalse((self.prov.vm_dir / "BaseSystem.chunklist").exists())
+        self.assertFalse((self.prov.vm_dir / "BaseSystem.dmg.part").exists())
         recovery_meta = json.loads((self.prov.vm_dir / "recovery.json").read_text())
         self.assertEqual(recovery_meta["product"], "696-08090")
         self.assertTrue(recovery_meta["installer_ready"])
@@ -1102,6 +1103,46 @@ class FullSetupTests(ProvisionTestBase):
         self.assertTrue(meta["installer_ready"])
         self.assertFalse((self.prov.vm_dir / "recovery_pending.json").exists())
         self.assertFalse((self.prov.vm_dir / "BaseSystem.dmg").exists())
+
+    def test_failed_recovery_keeps_part_for_retry_and_force_clears_it(self):
+        install_fake_qemu(self.prov)
+        part_path = self.prov.vm_dir / "BaseSystem.dmg.part"
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def failing_fetch(destination, board_id, mlb="00000000000000000", os_type="default", *, progress=None, cancel_event=None, timeout=60.0):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            part_path.write_bytes(b"verified pieces")
+            raise RecoveryError("The macOS download ended early.", code="recovery_failed")
+
+        status = self._run(failing_fetch, "sonoma", 80, False)
+        self.assertEqual(status["status"], "error")
+        self.assertEqual(part_path.read_bytes(), b"verified pieces")
+
+        seen = []
+        fetch = make_fake_fetch(self.fetch_calls)
+
+        def checking_fetch(*args, **kwargs):
+            seen.append(part_path.exists())
+            return fetch(*args, **kwargs)
+
+        status = self._run(checking_fetch, "sonoma", 80, False)
+        self.assertEqual(status["status"], "done", status.get("error"))
+        self.assertEqual(seen, [True])
+        self.assertFalse(part_path.exists())
+
+        part_path.write_bytes(b"stale verified pieces")
+        calls_before = len(self.fetch_calls)
+        status = self._run(fetch, "sonoma", 80, False)
+        self.assertEqual(status["status"], "done", status.get("error"))
+        self.assertEqual(len(self.fetch_calls), calls_before)
+        self.assertFalse(part_path.exists())
+
+        part_path.write_bytes(b"stale verified pieces")
+        with self._patch(checking_fetch), mock.patch.object(VmProvisioner, "_run_tool", fake_qemu_img_tool):
+            self.prov._test_tool_records = self.tool_records
+            self.prov._ensure_recovery("sonoma", True, {"qemu_img": "/fake/qemu-img"})
+        self.assertEqual(seen, [True, False])
+        self.assertFalse(part_path.exists())
 
     def test_force_keeps_disk_and_custom_osk(self):
         install_fake_qemu(self.prov)

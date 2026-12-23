@@ -1142,6 +1142,7 @@ class VmProvisioner:
     def _ensure_recovery(self, macos_version: str, force: bool, qemu_info: dict[str, Any]) -> dict[str, Any]:
         info = MACOS_VERSIONS[macos_version]
         dmg_path = self.vm_dir / "BaseSystem.dmg"
+        part_path = dmg_path.with_name(dmg_path.name + ".part")
         chunklist_path = self.vm_dir / "BaseSystem.chunklist"
         image_path = self.vm_dir / "BaseSystem.img"
         meta_path = self.vm_dir / "recovery.json"
@@ -1155,11 +1156,20 @@ class VmProvisioner:
         # installer lives in recovery_pending.json so a failed or canceled
         # switch never removes the installer that still works.
         pending_path = self.vm_dir / "recovery_pending.json"
+        if force:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         pending = read_json(pending_path, {})
         if not isinstance(pending, dict) or pending.get("macos_version") != macos_version:
             pending = {}
         stored_version = meta.get("macos_version")
         if not force and image_path.is_file() and image_path.stat().st_size > 1024 * 1024 and meta.get("installer_ready") and stored_version == macos_version:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             return {
                 "installer_image": str(image_path),
                 "product": meta.get("product", ""),
@@ -1264,7 +1274,7 @@ class VmProvisioner:
             atomic_write_json(meta_path, final_meta)
         except OSError as exc:
             raise VmProvisionError(f"MacRunner could not save the recovery image details: {exc}", code="recovery_meta_failed") from None
-        for path in (dmg_path, chunklist_path, pending_path):
+        for path in (dmg_path, chunklist_path, pending_path, part_path):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
