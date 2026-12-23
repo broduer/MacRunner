@@ -89,6 +89,10 @@ The app and terminal commands share one VM operation lock at `<data folder>/vm/o
 - **Restore** replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. If you cancel a restore, the current disk is not changed and a completed safety backup is kept. The disk format must match the backup. A full backup can be large because it copies the whole disk.
 - **Sleep:** On Windows, MacRunner keeps the PC awake while a backup or restore runs and lets Windows sleep again when the operation finishes. The running VM also keeps Windows awake until the VM stops, even if the MacRunner window is closed. A small background helper watches the VM process and releases the request when the VM stops.
 
+## VM disk maintenance
+
+The **VM disk** card on the Runtime page (or `macrunner vm disk-info | disk-check | disk-compact | disk-resize`) shows the virtual size, real size on disk, and free space. Check and compact need the VM to be stopped. Resize grows a stopped qcow2 or raw disk to a larger size in GB (32 to 1024) and never shrinks it. After a resize, macOS still needs Disk Utility or `diskutil` inside the guest to grow its APFS container into the new space.
+
 ## Uploads and install progress
 
 App uploads use resumable chunks. If the connection drops, MacRunner asks the server how many bytes it already has and continues from that offset. **Cancel upload** stops the transfer and deletes the partial upload session. After the upload ends, installing runs as a background job, and the install dialog shows live progress and steps until the app is in the library.
@@ -116,6 +120,10 @@ python -m macrunner vm backup list [--json]
 python -m macrunner vm backup create [--label NAME] [--json]
 python -m macrunner vm backup restore <id> [--json]
 python -m macrunner vm backup remove <id> [--json]
+python -m macrunner vm disk-info [--json]
+python -m macrunner vm disk-check [--json]
+python -m macrunner vm disk-compact [--json]
+python -m macrunner vm disk-resize <size-gb> [--json]
 python -m macrunner install <path> [--json]
 python -m macrunner list [--json]
 python -m macrunner launch <app> | quit <app>

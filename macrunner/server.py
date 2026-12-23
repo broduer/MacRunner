@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import __version__
 from .backups import BACKUP_ID_RE, VMBackupManager
 from .config import ConfigStore, ConfigError
+from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
 from .firstboot import build_first_boot_state
 from .installer import Installer
@@ -159,6 +160,7 @@ class AppContext:
         self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner, gate=self.vm_gate)
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
+        self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         try:
             self.backups.cleanup_stale()
@@ -643,6 +645,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/vm/backups":
                 self._send_json(200, {"ok": True, **app.backups_payload()})
                 return
+            if path == "/api/runtime/vm/disk":
+                self._send_json(200, {"ok": True, "disk": app.disk.info()})
+                return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
@@ -768,6 +773,23 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 result = app.backups.restore(match.group(1))
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, **result, **app.backups_payload()})
+                return
+            if path == "/api/runtime/vm/disk/check":
+                self._read_optional_json()
+                result = app.disk.check()
+                self._send_json(200, {"ok": True, "check": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/vm/disk/compact":
+                self._read_optional_json()
+                result = app.disk.compact()
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "compact": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/vm/disk/resize":
+                body = self._read_json()
+                result = app.disk.resize(body.get("size_gb"))
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "resize": result, "disk": app.disk.info()})
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 

@@ -253,6 +253,44 @@ class BackgroundInstallApiTests(ApiTestBase):
         self.assertEqual(data["error"]["code"], "bad_request")
 
 
+class DiskApiTests(ApiTestBase):
+    def test_disk_endpoints_call_disk_manager_and_refresh(self):
+        status, _headers, data = self.json_request("GET", "/api/runtime/vm/disk")
+        self.assertEqual(status, 200, data)
+        self.assertIn("disk", data)
+        self.assertFalse(data["disk"]["disk_exists"])
+
+        with mock.patch.object(self.app.disk, "info", return_value={"disk_exists": True, "available": True}):
+            with mock.patch.object(self.app.disk, "check", return_value={"ok": True, "errors": 0}) as check:
+                status, _headers, data = self.json_request("POST", "/api/runtime/vm/disk/check", {})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["check"]["errors"], 0)
+            check.assert_called_once()
+            with mock.patch.object(self.app.disk, "compact", return_value={"ok": True, "saved_bytes": 100}) as compact:
+                with mock.patch.object(self.app.runtime, "invalidate") as invalidate:
+                    status, _headers, data = self.json_request("POST", "/api/runtime/vm/disk/compact", {})
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["compact"]["saved_bytes"], 100)
+                compact.assert_called_once()
+                invalidate.assert_called_once()
+            with mock.patch.object(self.app.disk, "resize", return_value={"ok": True, "size_gb": 120}) as resize:
+                with mock.patch.object(self.app.runtime, "invalidate") as invalidate:
+                    status, _headers, data = self.json_request("POST", "/api/runtime/vm/disk/resize", {"size_gb": 120})
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["resize"]["size_gb"], 120)
+                resize.assert_called_once_with(120)
+                invalidate.assert_called_once()
+
+    def test_disk_errors_use_error_envelope(self):
+        with mock.patch.object(self.app.disk, "check", side_effect=AppError("Stop the VM first.", code="vm_running", status=409)):
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/disk/check")
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "vm_running")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/disk/resize", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "invalid_size")
+
+
 class StaticUiTests(ApiTestBase):
     def test_tunnel_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
@@ -273,6 +311,53 @@ class StaticUiTests(ApiTestBase):
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(".job-row.is-canceled", css.decode("utf-8"))
+
+    def test_disk_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        text = app_js.decode("utf-8")
+        for marker in ("runtime-disk-host", "confirm-compact-disk"):
+            self.assertIn(marker, text)
+        status, _headers, css = self.request("GET", "/static/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn(".disk-grid", css.decode("utf-8"))
+
+
+class CliTests(ApiTestBase):
+    def test_cli_disk_commands(self):
+        parser = cli.build_parser()
+        resize = parser.parse_args(["vm", "disk-resize", "120", "--json"])
+        self.assertEqual(resize.command, "vm")
+        self.assertEqual(resize.vm_command, "disk-resize")
+        self.assertEqual(resize.size_gb, 120)
+        info = parser.parse_args(["vm", "disk-info", "--json"])
+        self.assertEqual(info.vm_command, "disk-info")
+
+    def test_cli_disk_command_calls_context_disk(self):
+        context = mock.Mock()
+        context.disk.info.return_value = {
+            "disk_path": "C:/data/vm/macOS.qcow2",
+            "disk_format": "qcow2",
+            "virtual_size_bytes": 80 * 1024 ** 3,
+            "actual_size_bytes": 10 * 1024 ** 3,
+            "vm_running": False,
+            "available": True,
+            "reason": "",
+        }
+        context.disk.resize.return_value = {
+            "old_virtual_size_bytes": 80 * 1024 ** 3,
+            "new_virtual_size_bytes": 120 * 1024 ** 3,
+            "note": "Restart the VM after resizing.",
+        }
+        with mock.patch.object(cli, "_context", return_value=context):
+            code = cli.main(["vm", "disk-info", "--json"])
+        self.assertEqual(code, 0)
+        context.disk.info.assert_called_once()
+        context.disk.resize.assert_not_called()
+        with mock.patch.object(cli, "_context", return_value=context):
+            code = cli.main(["vm", "disk-resize", "120"])
+        self.assertEqual(code, 0)
+        context.disk.resize.assert_called_once_with(120)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,12 @@ const state = {
   backupsTimer: null,
   backupsPollBusy: false,
   backupsNotifiedKey: "",
+  disk: null,
+  diskLoading: false,
+  diskBusy: "",
+  diskError: "",
+  diskResult: null,
+  diskResizeGb: null,
 };
 
 /* ---------- Small helpers ---------- */
@@ -1522,6 +1528,244 @@ async function deleteBackup(backupId) {
   }
 }
 
+/* ---------- VM disk maintenance ---------- */
+
+function replaceCardHtml(host, html) {
+  const active = document.activeElement;
+  let keep = null;
+  if (active && host.contains(active) && active.matches?.("input:not([type=checkbox]):not([type=file])") && active.id) {
+    let start = null;
+    let end = null;
+    try {
+      if (typeof active.selectionStart === "number") {
+        start = active.selectionStart;
+        end = active.selectionEnd;
+      }
+    } catch { /* number inputs do not support selection */ }
+    keep = { id: active.id, value: active.value, start, end };
+  }
+  host.innerHTML = html;
+  if (!keep) return;
+  const input = document.getElementById(keep.id);
+  if (!input) return;
+  input.value = keep.value;
+  if (input.disabled) return;
+  input.focus({ preventScroll: true });
+  if (keep.start !== null) {
+    try { input.setSelectionRange(keep.start, keep.end ?? keep.start); } catch { /* ignore */ }
+  }
+}
+
+function diskGigabytes(bytes) {
+  return Math.round(((Number(bytes) || 0) / (1024 ** 3)) * 10) / 10;
+}
+
+function diskBlockedReason() {
+  if (setupIsActive(state.vmSetup)) return "Wait for VM setup to finish before checking or changing the disk.";
+  if (state.overview?.runtime?.vm?.running) return "Stop the macOS VM before checking, compacting, or resizing its disk.";
+  const disk = state.disk;
+  if (!disk) return "";
+  if (!disk.disk_exists) return disk.reason || "The macOS disk image is not configured or was not found.";
+  if (!disk.qemu_img) return disk.reason || "qemu-img was not found next to QEMU.";
+  return "";
+}
+
+function diskCardHtml() {
+  const disk = state.disk;
+  const busy = state.diskBusy;
+  const blocked = diskBlockedReason();
+  let body = "";
+  if (state.diskError && !disk) {
+    body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.diskError)}</span></div>`;
+  } else if (state.disk === null && state.diskLoading) {
+    body = `<div class="doctor-loading"><span class="spinner"></span>Reading the macOS disk…</div>`;
+  } else if (!disk) {
+    body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk information yet.</strong><span>Run Prepare macOS VM to create the disk, or refresh this card.</span></div></div>`;
+  } else {
+    const currentGb = Math.max(disk.min_gb || 32, Math.ceil(diskGigabytes(disk.virtual_size_bytes)));
+    const resizeGb = state.diskResizeGb ?? Math.min(disk.max_gb || 1024, currentGb + 20);
+    const checkBlocked = Boolean(blocked) || !disk.can_check || Boolean(busy);
+    const compactBlocked = Boolean(blocked) || !disk.can_compact || Boolean(busy);
+    const resizeBlocked = Boolean(blocked) || !disk.can_resize || Boolean(busy);
+    const result = state.diskResult;
+    body = `
+      <div class="disk-grid">
+        <div class="disk-stat"><span>Virtual size</span><strong>${esc(fmtBytes(disk.virtual_size_bytes))}</strong></div>
+        <div class="disk-stat"><span>Space used on this PC</span><strong>${esc(fmtBytes(disk.actual_size_bytes))}</strong></div>
+        <div class="disk-stat"><span>Format</span><strong>${esc(String(disk.disk_format || "unknown").toUpperCase())}</strong></div>
+      </div>
+      ${disk.reason && !blocked ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(disk.reason)}</span></p>` : ""}
+      ${blocked ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(blocked)}</span></p>` : ""}
+      <div class="disk-actions">
+        <button class="btn btn-soft btn-sm" type="button" data-action="check-disk" ${checkBlocked ? "disabled" : ""} title="${esc(blocked || (disk.can_check ? "Check the stopped disk image for errors" : disk.reason || "Disk check is not available"))}">${busy === "check" ? `<span class="spinner"></span>Checking…` : `${icon("check")}Check disk`}</button>
+        <button class="btn btn-soft btn-sm" type="button" data-action="compact-disk" ${compactBlocked ? "disabled" : ""} title="${esc(blocked || (disk.can_compact ? "Reclaim unused space in the qcow2 disk" : disk.reason || "Disk compact is not available"))}">${busy === "compact" ? `<span class="spinner"></span>Compacting…` : `${icon("refresh")}Compact disk`}</button>
+      </div>
+      <div class="disk-resize-row">
+        <div class="field">
+          <label for="disk-resize-gb">New virtual size (GB)</label>
+          <input class="input" id="disk-resize-gb" type="number" min="${esc(disk.min_gb || 32)}" max="${esc(disk.max_gb || 1024)}" step="1" value="${esc(resizeGb)}" ${resizeBlocked ? "disabled" : ""}>
+        </div>
+        <button class="btn btn-soft btn-sm" type="button" data-action="resize-disk" ${resizeBlocked ? "disabled" : ""} title="${esc(blocked || (disk.can_resize ? "Grow the virtual disk size; shrinking is not supported" : disk.reason || "Disk resize is not available"))}">${busy === "resize" ? `<span class="spinner"></span>Resizing…` : `${icon("desktop")}Resize disk`}</button>
+      </div>
+      <p class="hint">Resizing only grows the virtual disk. After you start macOS, expand the APFS partition in Disk Utility if macOS does not use the new space yet. Compact needs free space on this PC for a temporary copy and keeps the original disk until the copy passes its size check.</p>
+      ${result ? `<div class="backup-note ${result.ok === false ? "backup-note-warn" : ""}">${icon(result.ok === false ? "alert" : "check", "icon-sm")}<span>${esc(result.message)}</span></div>${result.output ? `<pre class="code-block is-log">${esc(result.output)}</pre>` : ""}` : ""}`;
+  }
+  return `
+    <section class="form-card backup-card" id="disk-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>VM disk maintenance</h2>
+          <p>Check the stopped macOS disk for errors, reclaim unused space, or grow its virtual size. Keep the VM stopped while these actions run.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-disk" aria-label="Refresh disk information" title="Refresh disk information" ${state.diskLoading || busy ? "disabled" : ""}>${state.diskLoading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+        </div>
+      </div>
+      ${state.diskError && disk ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.diskError)}</span></div>` : ""}
+      ${body}
+    </section>`;
+}
+
+function refreshDiskDom(force = false) {
+  const host = document.getElementById("runtime-disk-host");
+  if (!host) return;
+  const sig = JSON.stringify([state.disk, state.diskLoading, state.diskError, state.diskBusy, state.diskResult, state.overview?.runtime?.vm?.running, setupIsActive(state.vmSetup)]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  replaceCardHtml(host, diskCardHtml());
+}
+
+async function loadDisk({ silent = false } = {}) {
+  if (state.diskLoading || state.diskBusy) return;
+  state.diskLoading = true;
+  state.diskError = "";
+  refreshDiskDom(true);
+  try {
+    const data = await api("/api/runtime/vm/disk");
+    state.disk = data.disk || null;
+    if (state.disk) {
+      const currentGb = Math.ceil(diskGigabytes(state.disk.virtual_size_bytes));
+      const minGb = Number(state.disk.min_gb) || 32;
+      const maxGb = Number(state.disk.max_gb) || 1024;
+      const value = Number(state.diskResizeGb);
+      if (!Number.isFinite(value) || value <= currentGb || value > maxGb) state.diskResizeGb = Math.min(maxGb, Math.max(minGb, currentGb + 20));
+    }
+  } catch (error) {
+    state.diskError = error.message || "MacRunner could not read the VM disk information.";
+    if (!silent) showError(error, "MacRunner could not read the VM disk information.");
+  } finally {
+    state.diskLoading = false;
+    refreshDiskDom(true);
+  }
+}
+
+async function diskCheck() {
+  if (state.diskBusy || diskBlockedReason()) return;
+  state.diskBusy = "check";
+  state.diskError = "";
+  state.diskResult = null;
+  refreshDiskDom(true);
+  try {
+    const data = await api("/api/runtime/vm/disk/check", { method: "POST", json: {} });
+    state.disk = data.disk || state.disk;
+    const check = data.check || {};
+    state.diskResult = {
+      kind: "check",
+      ok: Boolean(check.ok),
+      message: check.ok ? "Disk check passed. No errors were found." : "The disk check found errors. Read the output below before you start the VM.",
+      output: check.output || "",
+    };
+    toast(check.ok ? "Disk check passed." : "Disk check found errors.", check.ok ? "success" : "warn", 6000);
+  } catch (error) {
+    state.diskError = error.message || "MacRunner could not check the VM disk.";
+    showError(error, "MacRunner could not check the VM disk.");
+  } finally {
+    state.diskBusy = "";
+    refreshDiskDom(true);
+  }
+}
+
+function openCompactDiskDialog() {
+  if (state.diskBusy || diskBlockedReason()) return;
+  openModal(
+    modalShell({
+      title: "Compact the macOS disk?",
+      subtitle: "MacRunner copies the stopped qcow2 disk without unused blocks, then replaces the original only after the copy passes a size check.",
+      size: "modal-sm",
+      body: `<p class="confirm-copy">MacRunner needs free space next to the disk for a temporary copy. The original disk stays in place if converting fails. The VM must stay stopped until this finishes. Create a backup first if the data is important.</p>`,
+      footer: `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button><button class="btn btn-primary" type="button" data-action="confirm-compact-disk">${icon("refresh")}Compact disk</button>`,
+    }),
+    { type: "confirm", dismissible: true }
+  );
+}
+
+async function compactDisk() {
+  if (state.diskBusy || diskBlockedReason()) return;
+  closeModal({ force: true });
+  state.diskBusy = "compact";
+  state.diskError = "";
+  state.diskResult = null;
+  refreshDiskDom(true);
+  try {
+    const data = await api("/api/runtime/vm/disk/compact", { method: "POST", json: {} });
+    state.disk = data.disk || state.disk;
+    const compact = data.compact || {};
+    state.diskResult = {
+      kind: "compact",
+      ok: true,
+      message: `Disk compacted. Reclaimed ${fmtBytes(compact.reclaimed_bytes)} (${fmtBytes(compact.before_bytes)} to ${fmtBytes(compact.after_bytes)}).`,
+      output: "",
+    };
+    toast(`Disk compacted. ${fmtBytes(compact.reclaimed_bytes)} reclaimed.`, "success", 6500);
+    await refreshOverview({ silent: true });
+  } catch (error) {
+    state.diskError = error.message || "MacRunner could not compact the VM disk.";
+    showError(error, "MacRunner could not compact the VM disk.");
+  } finally {
+    state.diskBusy = "";
+    refreshDiskDom(true);
+    refreshRuntimeLivePanel(true);
+  }
+}
+
+async function resizeDisk() {
+  if (state.diskBusy || diskBlockedReason()) return;
+  const input = document.getElementById("disk-resize-gb");
+  const sizeGb = Number(input?.value ?? state.diskResizeGb);
+  const minGb = Number(state.disk?.min_gb) || 32;
+  const maxGb = Number(state.disk?.max_gb) || 1024;
+  if (!Number.isInteger(sizeGb) || sizeGb < minGb || sizeGb > maxGb) {
+    toast(`Enter a whole number from ${minGb} to ${maxGb} GB.`, "warn");
+    return;
+  }
+  state.diskResizeGb = sizeGb;
+  state.diskBusy = "resize";
+  state.diskError = "";
+  state.diskResult = null;
+  refreshDiskDom(true);
+  try {
+    const data = await api("/api/runtime/vm/disk/resize", { method: "POST", json: { size_gb: sizeGb } });
+    state.disk = data.disk || state.disk;
+    const resize = data.resize || {};
+    state.diskResult = {
+      kind: "resize",
+      ok: true,
+      message: `Disk virtual size is now ${fmtBytes(resize.new_virtual_size_bytes)}. ${resize.note || ""}`.trim(),
+      output: "",
+    };
+    state.diskResizeGb = null;
+    toast("The disk virtual size was updated. Expand the macOS partition in Disk Utility after boot if needed.", "success", 7000);
+    await refreshOverview({ silent: true });
+  } catch (error) {
+    state.diskError = error.message || "MacRunner could not resize the VM disk.";
+    showError(error, "MacRunner could not resize the VM disk.");
+  } finally {
+    state.diskBusy = "";
+    refreshDiskDom(true);
+    refreshRuntimeLivePanel(true);
+  }
+}
+
 /* ---------- App cards ---------- */
 
 function renderAppActions(app) {
@@ -2224,6 +2468,7 @@ function runtimePageHtml() {
       <div class="runtime-main-col">
         <div id="runtime-setup-host"></div>
         <div id="runtime-backups-host"></div>
+        <div id="runtime-disk-host"></div>
         <div id="runtime-form-host">${runtimeFormHtml()}</div>
       </div>
       <aside class="runtime-side" aria-label="Runtime status">
@@ -2447,9 +2692,11 @@ function renderRoute({ preserveFocus = false } = {}) {
     page.innerHTML = runtimePageHtml();
     refreshRuntimeSetupCard(true);
     refreshBackupsDom(true);
+    refreshDiskDom(true);
     refreshRuntimeLivePanel(true);
     loadSshKey();
     loadBackups({ silent: true });
+    loadDisk({ silent: true });
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -2482,6 +2729,7 @@ function syncLive() {
     refreshRuntimeSetupCard(false);
     refreshRuntimeLivePanel(false);
     refreshBackupsDom();
+    refreshDiskDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -2789,6 +3037,7 @@ async function saveRuntimeSettings({ silent = false, rerender = false } = {}) {
     }
     refreshRuntimeCard();
     refreshRuntimeLivePanel(true);
+    refreshDiskDom(true);
     syncStage(false);
     if (!silent) toast("Runtime settings saved.", "success");
     loadCommandPreview();
@@ -3903,6 +4152,21 @@ async function handleDocumentClick(event) {
       break;
     case "cancel-install":
       cancelInstallUpload();
+      break;
+    case "refresh-disk":
+      loadDisk();
+      break;
+    case "check-disk":
+      diskCheck();
+      break;
+    case "compact-disk":
+      openCompactDiskDialog();
+      break;
+    case "confirm-compact-disk":
+      compactDisk();
+      break;
+    case "resize-disk":
+      resizeDisk();
       break;
     case "refresh-log":
       loadVmLogs();

@@ -189,6 +189,16 @@ macrunner vm backup remove <id>
 - Backups copy the whole disk, so they can be large. Use retention and the storage limit to control disk use, or delete backups you no longer need.
 - **Sleep:** On Windows, a backup or restore keeps the PC awake until it finishes. The running VM also keeps the PC awake until the VM stops. MacRunner releases the power request when none of these is active, and Windows can sleep again. A small background helper watches the VM process and keeps its request even if you close the MacRunner window. The screen can still turn off.
 
+### Disk maintenance
+
+The **VM disk** card on the Runtime page shows the disk path, format, virtual size, real size on disk, and free space. Stop the VM first, then you can:
+
+- **Check** the qcow2 disk for errors (`macrunner vm disk-check`).
+- **Compact** a qcow2 disk to reclaim unused space (`macrunner vm disk-compact`). MacRunner keeps the original until the new file is complete.
+- **Resize** a qcow2 or raw disk to a larger virtual size in GB, from 32 to 1024 (`macrunner vm disk-resize 120`). Resizing only grows the disk. After you start macOS again, open Disk Utility and grow the APFS container to use the new space.
+
+These actions use the same VM operation lock as setup, start, stop, and backups, so they cannot run while the VM is running or another VM action is active.
+
 ## 7. Troubleshooting
 
 | Problem | Fix |

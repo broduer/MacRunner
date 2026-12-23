@@ -309,6 +309,58 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
         context.close()
 
 
+def _cmd_vm_disk(context: AppContext, args: argparse.Namespace) -> int:
+    action = args.vm_command
+    if action == "disk-info":
+        info = context.disk.info()
+        if args.json:
+            print(json.dumps({"ok": True, "disk": info}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Disk: {info.get('disk_path') or 'not configured'}")
+        print(f"Format: {info.get('disk_format') or 'unknown'}")
+        print(f"Virtual size: {format_bytes(info.get('virtual_size_bytes'))}")
+        print(f"File size on disk: {format_bytes(info.get('actual_size_bytes'))}")
+        print(f"VM running: {'yes' if info.get('vm_running') else 'no'}")
+        if info.get("reason"):
+            print(f"Note: {info['reason']}")
+        return 0
+    if action == "disk-check":
+        result = context.disk.check()
+        if args.json:
+            print(json.dumps({"ok": result.get("ok"), **result, "disk": context.disk.info()}, indent=2, ensure_ascii=False))
+        elif result.get("ok"):
+            print("Disk check passed. No errors were found.")
+            if result.get("output"):
+                print(result["output"])
+        else:
+            print("Disk check found errors:")
+            print(result.get("output") or "(no details)")
+        return 0 if result.get("ok") else 1
+    if action == "disk-compact":
+        result = context.disk.compact()
+        if args.json:
+            print(json.dumps({"ok": True, "compact": result, "disk": context.disk.info()}, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Disk compacted: {format_bytes(result.get('before_bytes'))} -> {format_bytes(result.get('after_bytes'))} "
+            f"({format_bytes(result.get('reclaimed_bytes'))} reclaimed)."
+        )
+        return 0
+    if action == "disk-resize":
+        result = context.disk.resize(args.size_gb)
+        if args.json:
+            print(json.dumps({"ok": True, "resize": result, "disk": context.disk.info()}, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Disk virtual size changed from {format_bytes(result.get('old_virtual_size_bytes'))} "
+            f"to {format_bytes(result.get('new_virtual_size_bytes'))}."
+        )
+        if result.get("note"):
+            print(result["note"])
+        return 0
+    return 2
+
+
 def cmd_runtime(args: argparse.Namespace) -> int:
     context = _context()
     try:
@@ -593,6 +645,8 @@ def cmd_vm(args: argparse.Namespace) -> int:
     action = args.vm_command
     if action == "backup":
         return _cmd_vm_backup(context, args)
+    if action in ("disk-info", "disk-check", "disk-compact", "disk-resize"):
+        return _cmd_vm_disk(context, args)
     if action == "setup":
         return _cmd_vm_setup(context, args)
     if action == "setup-status":
@@ -686,6 +740,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     vm = sub.add_parser("vm", help="Control the managed QEMU macOS VM")
     vm_sub = vm.add_subparsers(dest="vm_command", required=True)
+    for name, help_text in (("start", "Start the VM"), ("status", "Show VM status"), ("command", "Show the QEMU command (OSK hidden)")):
+        vm_sub.add_parser(name, help=help_text).set_defaults(func=cmd_vm)
+    vm_stop = vm_sub.add_parser("stop", help="Shut down the VM cleanly, then force stop after a timeout")
+    vm_stop.add_argument(
+        "--timeout",
+        type=_stop_timeout,
+        default=None,
+        metavar="SECONDS",
+        help=f"Seconds to wait for a clean macOS shutdown before a forced stop (default: {DEFAULT_SHUTDOWN_TIMEOUT:g}, max: {MAX_SHUTDOWN_TIMEOUT:g})",
+    )
+    vm_stop.set_defaults(func=cmd_vm)
+    vm_logs = vm_sub.add_parser("logs", help="Show recent VM log lines")
+    vm_logs.add_argument("--lines", type=int, default=80)
+    vm_logs.set_defaults(func=cmd_vm)
+    vm_setup = vm_sub.add_parser("setup", help="Download and prepare QEMU, OpenCore, the macOS recovery image, disk, and OSK")
+    vm_setup.add_argument("--macos", choices=("sonoma", "sequoia", "tahoe"), default=None, help="macOS version to download (default: macOS Sonoma, or the last version used)")
+    vm_setup.add_argument("--disk-gb", type=int, default=None, help=f"Size of a new macOS disk in GB (default: {DEFAULT_DISK_GB}; an existing disk is kept)")
+    vm_setup.add_argument("--force", action="store_true", help="Download tools and recovery image again; the existing macOS disk is kept")
+    vm_setup.add_argument("--json", action="store_true", help="Print the final setup state as JSON")
+    vm_setup.set_defaults(func=cmd_vm)
+    vm_setup_status = vm_sub.add_parser("setup-status", help="Show the VM setup steps and readiness")
+    vm_setup_status.add_argument("--json", action="store_true", help="Print JSON")
+    vm_setup_status.set_defaults(func=cmd_vm)
+    for name, help_text in (
+        ("disk-info", "Show the managed macOS disk size and maintenance options"),
+        ("disk-check", "Check the stopped macOS disk image for errors"),
+        ("disk-compact", "Reclaim unused space in the stopped macOS disk image"),
+    ):
+        disk_cmd = vm_sub.add_parser(name, help=help_text)
+        disk_cmd.add_argument("--json", action="store_true", help="Print JSON")
+        disk_cmd.set_defaults(func=cmd_vm)
+    disk_resize = vm_sub.add_parser("disk-resize", help="Grow the stopped macOS disk virtual size in GB")
+    disk_resize.add_argument("size_gb", type=int, help="New disk size in GB (32 to 1024; grow only)")
+    disk_resize.add_argument("--json", action="store_true", help="Print JSON")
+    disk_resize.set_defaults(func=cmd_vm)
     vm_backup = vm_sub.add_parser("backup", help="Create, list, restore, or remove VM disk backups")
     backup_sub = vm_backup.add_subparsers(dest="backup_command", required=True)
     backup_list = backup_sub.add_parser("list", help="List VM disk backups")
