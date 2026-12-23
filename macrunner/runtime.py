@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import socket
 import threading
 import time
@@ -25,6 +26,41 @@ from .util import AppError, is_windows, port_open, truncate
 class RuntimeOffline(AppError):
     code = "runtime_offline"
     status = 409
+
+
+MACOS_VERSION_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def parse_macos_version(value: Any) -> tuple[int, int, int] | None:
+    """Parse a macOS version such as 14.4.1 or 10.15 into a comparable tuple."""
+    if not isinstance(value, str):
+        return None
+    match = MACOS_VERSION_RE.match(value)
+    if match is None:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    patch = int(match.group(3) or 0)
+    return major, minor, patch
+
+
+def app_macos_compatibility(min_macos: Any, macos_version: Any) -> dict[str, Any]:
+    """Check whether the connected macOS version meets the app's minimum."""
+    minimum = str(min_macos or "").strip()
+    current = str(macos_version or "").strip()
+    required = parse_macos_version(minimum)
+    have = parse_macos_version(current)
+    if required is None or have is None:
+        return {"compatible": True, "level": "unknown", "message": "", "min_macos": minimum, "macos": current}
+    if have >= required:
+        return {"compatible": True, "level": "ok", "message": "", "min_macos": minimum, "macos": current}
+    return {
+        "compatible": False,
+        "level": "error",
+        "message": f"This app needs macOS {minimum} or newer. The connected Mac has macOS {current}.",
+        "min_macos": minimum,
+        "macos": current,
+    }
 
 
 class RuntimeManager:
@@ -409,6 +445,12 @@ class RuntimeManager:
         compatibility = app_arch_compatibility(record.get("architectures") or [], mac_arch)
         if not compatibility["compatible"]:
             raise AppError(compatibility["message"], code="arch_incompatible", status=409)
+        macos_compatibility = app_macos_compatibility(
+            record.get("min_macos") or "",
+            (status.get("macos") or {}).get("version") or "",
+        )
+        if not macos_compatibility["compatible"]:
+            raise AppError(macos_compatibility["message"], code="macos_incompatible", status=409)
         host = self.get_host(cfg)
         try:
             installed_now = host.ensure_installed(record, self.library)
@@ -418,7 +460,12 @@ class RuntimeManager:
             raise
         updated = self.library.mark_launched(app_id)
         self.invalidate()
-        return {"app": updated or record, "installed_now": installed_now, "compatibility": compatibility}
+        return {
+            "app": updated or record,
+            "installed_now": installed_now,
+            "compatibility": compatibility,
+            "macos_compatibility": macos_compatibility,
+        }
 
     def quit(self, app_id: str) -> dict[str, Any]:
         record = self._require_app(app_id)

@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest import mock
 
 from macrunner.config import ConfigStore
-from macrunner.runtime import RuntimeManager
+from macrunner.runtime import RuntimeManager, app_macos_compatibility, parse_macos_version
 from macrunner.tunnel import VncTunnel
+from macrunner.util import AppError
 
 
 class FakeProc:
@@ -203,6 +204,26 @@ class VncTunnelTests(unittest.TestCase):
         self.assertIn("VNC port", reason)
 
 
+class MacosCompatibilityTests(unittest.TestCase):
+    def test_parse_and_compare_versions(self):
+        self.assertEqual(parse_macos_version("14.4.1"), (14, 4, 1))
+        self.assertEqual(parse_macos_version("v10.15"), (10, 15, 0))
+        self.assertEqual(parse_macos_version("15"), (15, 0, 0))
+        self.assertIsNone(parse_macos_version("Sonoma"))
+        self.assertIsNone(parse_macos_version(None))
+
+        self.assertTrue(app_macos_compatibility("14.0", "14.4.1")["compatible"])
+        self.assertEqual(app_macos_compatibility("14.0", "14.0")["level"], "ok")
+        old = app_macos_compatibility("15.0", "14.6.1")
+        self.assertFalse(old["compatible"])
+        self.assertEqual(old["level"], "error")
+        self.assertIn("15.0", old["message"])
+        self.assertIn("14.6.1", old["message"])
+        unknown = app_macos_compatibility("", "14.6.1")
+        self.assertTrue(unknown["compatible"])
+        self.assertEqual(unknown["level"], "unknown")
+
+
 class RuntimeTunnelAndLaunchTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -279,6 +300,53 @@ class RuntimeTunnelAndLaunchTests(unittest.TestCase):
         self.assertFalse(display["ready"])
         self.assertTrue(display["tunneled"])
         self.assertEqual(display["reason"], "Remote Login is off.")
+
+    def test_launch_blocks_app_that_needs_newer_macos(self):
+        record = {
+            "id": "abcdef012345",
+            "name": "New App",
+            "bundle_name": "New App.app",
+            "architectures": ["arm64"],
+            "min_macos": "15.0",
+        }
+        self.library.get_app.return_value = record
+        runtime = self.make_runtime(FakeTunnel())
+        status = {"online": True, "macos": {"version": "14.6.1", "arch": "arm64"}}
+        with mock.patch.object(runtime, "require_online", return_value=status), mock.patch.object(
+            runtime, "get_host", side_effect=AssertionError("must not contact the host")
+        ):
+            with self.assertRaises(AppError) as ctx:
+                runtime.launch(record["id"])
+        self.assertEqual(ctx.exception.code, "macos_incompatible")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("macOS 15.0", ctx.exception.message)
+        self.library.mark_launched.assert_not_called()
+
+    def test_launch_allows_compatible_app_and_returns_compatibility(self):
+        record = {
+            "id": "abcdef012345",
+            "name": "Test App",
+            "bundle_name": "Test App.app",
+            "architectures": ["arm64"],
+            "min_macos": "13.0",
+        }
+        updated = {**record, "last_launched_at": "2026-12-23T00:00:00Z"}
+        self.library.get_app.return_value = record
+        self.library.mark_launched.return_value = updated
+        host = mock.Mock()
+        host.ensure_installed.return_value = True
+        runtime = self.make_runtime(FakeTunnel())
+        status = {"online": True, "macos": {"version": "14.6.1", "arch": "arm64"}}
+        with mock.patch.object(runtime, "require_online", return_value=status), mock.patch.object(
+            runtime, "get_host", return_value=host
+        ):
+            result = runtime.launch(record["id"])
+        self.assertTrue(result["installed_now"])
+        self.assertTrue(result["macos_compatibility"]["compatible"])
+        self.assertEqual(result["app"]["last_launched_at"], "2026-12-23T00:00:00Z")
+        host.ensure_installed.assert_called_once()
+        host.launch.assert_called_once_with(record)
+
 
 if __name__ == "__main__":
     unittest.main()

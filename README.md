@@ -64,6 +64,8 @@ Open **Runtime → Remote Mac** to use a real Mac or another macOS VM instead of
 
 In remote mode, the Mac screen always goes through an SSH local-port tunnel on `127.0.0.1`, so VNC traffic stays inside SSH. The tunnel starts when the display is needed and stops when MacRunner exits or the server closes. If Remote Login is off or the tunnel cannot open, the display panel shows the reason.
 
+Before launch, MacRunner also compares the app's minimum macOS version with the connected Mac's version. If the app needs a newer macOS, launch stops with a clear message instead of opening a broken app.
+
 ## SSH key and first-boot guide
 
 In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line.

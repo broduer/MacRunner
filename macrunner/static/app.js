@@ -344,7 +344,31 @@ function archBadges(app) {
   return badges.join("");
 }
 
+function parseMacVersion(value) {
+  const match = String(value || "").trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] || 0), Number(match[3] || 0)];
+}
+
+function compareMacVersions(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] < right[index] ? -1 : 1;
+  }
+  return 0;
+}
+
 function compatibility(app, runtime) {
+  const onlineVersion = runtime?.online ? runtime.macos?.version : "";
+  const minVersion = parseMacVersion(app.min_macos);
+  const currentVersion = parseMacVersion(onlineVersion);
+  if (minVersion && currentVersion && compareMacVersions(currentVersion, minVersion) < 0) {
+    return {
+      level: "error",
+      short: "Needs newer macOS",
+      message: `This app needs macOS ${app.min_macos} or newer. The connected Mac has macOS ${onlineVersion}.`,
+      blocked: true,
+    };
+  }
   const archs = Array.isArray(app.architectures) ? app.architectures : [];
   const macArch = runtime?.online ? runtime.macos?.arch : "";
   if (!archs.length || !["arm64", "x86_64"].includes(macArch)) return { level: "unknown", message: "", blocked: false };
@@ -352,6 +376,7 @@ function compatibility(app, runtime) {
     if (archs.some((a) => a === "x86_64" || a === "i386")) return { level: "ok", message: "", blocked: false };
     return {
       level: "error",
+      short: "Needs Apple Silicon",
       message: "This app is built for Apple Silicon only. The connected Mac has an Intel CPU.",
       blocked: true,
     };
@@ -1510,7 +1535,7 @@ function renderAppActions(app) {
     return `<button class="btn btn-soft btn-sm" type="button" data-action="quit" data-app-id="${esc(app.id)}" ${quitting ? "disabled" : ""}>${quitting ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Stop`}</button>${details}${trash}`;
   }
   const disabled = launching || compat.blocked;
-  const label = launching ? `<span class="spinner"></span>Opening…` : compat.blocked ? "Needs Apple Silicon" : `${icon("play")}Launch`;
+  const label = launching ? `<span class="spinner"></span>Opening…` : compat.blocked ? esc(compat.short || "Not compatible") : `${icon("play")}Launch`;
   const title = compat.blocked ? compat.message : app.running ? "Quit the app on the Mac" : "Copy to the Mac if needed, then open";
   return `<button class="btn btn-primary btn-sm" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${label}</button>${details}${trash}`;
 }
@@ -1519,7 +1544,7 @@ function appCardSignature(app) {
   const runtime = state.overview?.runtime;
   return JSON.stringify([
     app.running, app.version, app.category, app.architectures, app.size_bytes, app.min_macos, app.updated_at, app.icon_file,
-    runtime?.online, runtime?.macos?.arch, isBusy(`launch:${app.id}`), isBusy(`quit:${app.id}`), isBusy(`remove:${app.id}`),
+    runtime?.online, runtime?.macos?.arch, runtime?.macos?.version, isBusy(`launch:${app.id}`), isBusy(`quit:${app.id}`), isBusy(`remove:${app.id}`),
   ]);
 }
 

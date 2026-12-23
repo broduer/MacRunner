@@ -74,6 +74,11 @@ class StaticUiTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertIn("Display on demand", app_js.decode("utf-8"))
 
+    def test_macos_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("parseMacVersion", app_js.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
