@@ -23,6 +23,7 @@ from . import __version__
 from .backups import BACKUP_ID_RE, VMBackupManager
 from .config import ConfigStore, ConfigError
 from .dmg import dmg_tool_label, find_7zip
+from .firstboot import build_first_boot_state
 from .installer import Installer
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
@@ -251,6 +252,23 @@ class AppContext:
             info["saved"] = False
         return info
 
+    def first_boot_payload(self, setup_state: dict[str, Any] | None = None, status: dict[str, Any] | None = None) -> dict[str, Any]:
+        cfg = self.config_store.load()
+        setup_state = setup_state if setup_state is not None else self.provisioner.status(cfg=cfg)
+        status = status if status is not None else self.runtime.status(refresh=False, cfg=cfg, setup=setup_state)
+        try:
+            key_info = self.ssh_key_payload()
+        except AppError as exc:
+            key_info = {
+                "exists": False,
+                "key_path": str(managed_key_path(self.data_dir)),
+                "public_key": "",
+                "configured_key_path": str(cfg["runtime"]["ssh"].get("key_path") or ""),
+                "saved": False,
+                "error": exc.message,
+            }
+        return build_first_boot_state(setup=setup_state, runtime=status, ssh_key=key_info)
+
     def diagnostics(self) -> dict[str, Any]:
         cfg = self.config_store.load()
         setup_state = self.provisioner.status(cfg=cfg)
@@ -295,6 +313,7 @@ class AppContext:
         for app in apps:
             app["running"] = app["id"] in running
         extractor = dmg_tool_label(data_dir=self.data_dir)
+        first_boot = self.first_boot_payload(setup_state=setup_state, status=status)
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -307,6 +326,7 @@ class AppContext:
             },
             "runtime": status,
             "vm_setup": self.vm_setup_payload(full=False, state=setup_state),
+            "first_boot": first_boot,
             "extractor": extractor or "",
             "dmg_reader_ready": bool(extractor),
         }

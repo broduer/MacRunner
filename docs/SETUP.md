@@ -135,12 +135,12 @@ The macOS disk keeps its state between runs. Later starts boot straight into mac
 Installing and launching apps in the VM uses SSH into `127.0.0.1:2222`, which QEMU forwards to port 22 in macOS. MacRunner logs in with keys only (no password prompt).
 
 1. In macOS, open **System Settings → General → Sharing** and turn on **Remote Login**.
-2. In MacRunner, open **Runtime → Mac login** and click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line. Click **Copy**.
-3. Inside macOS, add that public key line to `~/.ssh/authorized_keys` for your macOS user (for example in Terminal inside the VM).
+2. In MacRunner, open **Runtime → Mac login** and click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line.
+3. Use the **First-boot guide** on the Runtime page. When **SSH key ready** is done, the **SSH online** step shows a copyable command with **Copy**. Run that command in Terminal inside macOS. It adds the public key to `~/.ssh/authorized_keys` and sets the file permissions. You can also add the public key line by hand.
 4. In **Runtime → Mac login**, check the user name (default `macrunner`). The private key path is already saved by **Create SSH key**; change it only if you use a different key.
 5. Click **Test connection** (or run `macrunner runtime test`). When it shows online, use **Install an app** and **Library** as usual.
 
-The **First-boot checklist** on the Runtime page tracks these steps: VM files ready, VM running, SSH key ready, and SSH online. You can also paste a public key that you made by hand.
+The **First-boot guide** on the Runtime page is a live five-step flow: VM files ready, VM running, Display ready, SSH key ready, and SSH online. MacRunner checks each step from the live VM, display, SSH key, and SSH state, marks finished steps, and expands the current step with its buttons and copyable commands. You can also paste a public key that you made by hand.
 
 Without SSH, the VM screen still works and you can use macOS by hand, but MacRunner cannot copy apps into it.
 

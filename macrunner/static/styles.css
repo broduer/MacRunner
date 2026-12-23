@@ -859,7 +859,9 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .ssh-key-copy-row .btn { min-height: 42px; }
 .ssh-key-panel .hint code { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11.5px; }
 .first-boot-panel { display: flex; flex-direction: column; gap: 13px; padding: 18px 20px; border: 1px solid #cfe3d9; border-radius: 20px; background: linear-gradient(165deg, #f6fcf9, #ffffff); box-shadow: var(--shadow-sm); }
+.first-boot-panel.is-complete { background: linear-gradient(165deg, #f1faf6, #ffffff); }
 .first-boot-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.first-boot-head-side { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .first-boot-title { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .first-boot-icon { flex: none; width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; background: var(--mint); color: #fff; }
 .first-boot-icon .icon { width: 18px; height: 18px; stroke-width: 2.4; }
@@ -868,16 +870,32 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .first-boot-title > div > span { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .first-boot-count { flex: none; padding: 3px 9px; border-radius: 999px; background: #fff; border: 1px solid #cfe3d9; color: var(--mint); font-size: 11.5px; font-weight: 700; }
 .first-boot-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
-.first-boot-step { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 1px solid #e1ebe6; border-radius: 13px; background: #fff; }
+.first-boot-step { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid #e1ebe6; border-radius: 13px; background: #fff; }
 .first-boot-step.is-done { border-color: #cfe6dc; background: #fbfefc; }
-.first-boot-mark { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; border: 1.5px solid var(--line-strong); color: var(--muted); font-size: 11.5px; font-weight: 700; }
+.first-boot-step.is-pending { border-color: #e8eef3; background: #fbfcfd; }
+.first-boot-step.is-current { border-color: #9dcbb8; background: #f8fdfb; box-shadow: 0 0 0 3px rgba(47, 158, 120, 0.08); }
+.first-boot-mark { flex: none; width: 26px; height: 26px; margin-top: 1px; border-radius: 50%; display: grid; place-items: center; border: 1.5px solid var(--line-strong); color: var(--muted); font-size: 11.5px; font-weight: 700; }
 .first-boot-mark .icon { width: 14px; height: 14px; stroke-width: 2.5; }
+.first-boot-mark .spinner { width: 13px; height: 13px; border-width: 2px; }
 .first-boot-step.is-done .first-boot-mark { border-color: var(--mint); background: var(--mint); color: #fff; }
-.first-boot-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.first-boot-step.is-current .first-boot-mark { border-color: var(--blue); background: var(--blue-50); color: var(--blue-700); }
+.first-boot-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.first-boot-step-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .first-boot-main strong { font-size: 13px; font-weight: 700; }
-.first-boot-main span { color: var(--muted); font-size: 12px; line-height: 1.45; }
-.first-boot-action { flex: none; }
-.first-boot-action .btn-sm { min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.first-boot-step.is-pending .first-boot-main strong { color: var(--ink-2); font-weight: 650; }
+.first-boot-badge { padding: 1px 7px; border-radius: 999px; background: var(--blue-50); color: var(--blue-700); font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.first-boot-detail { color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.first-boot-instructions { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); font-size: 12px; line-height: 1.5; }
+.first-boot-instructions li::marker { color: var(--blue-700); font-weight: 700; }
+.first-boot-commands { display: flex; flex-direction: column; gap: 8px; margin-top: 9px; }
+.first-boot-command { border: 1px solid #dbe6f0; border-radius: 11px; background: #f6f9fc; overflow: hidden; }
+.first-boot-command-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px 6px 11px; border-bottom: 1px solid #e4ecf4; }
+.first-boot-command-head > span { color: var(--ink-2); font-size: 11.5px; font-weight: 650; min-width: 0; }
+.first-boot-command-head .btn-sm { min-height: 28px; padding: 3px 8px; font-size: 11.5px; }
+.first-boot-command-text { margin: 0; padding: 10px 11px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; color: #17324d; background: transparent; }
+.first-boot-command-text code { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.first-boot-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.first-boot-actions .btn-sm, .first-boot-head-side .btn-sm { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 
 /* ---------- VM disk backup card ---------- */
 .backup-card { display: flex; flex-direction: column; gap: 12px; }

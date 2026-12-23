@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from macrunner import cli, provision, sshkey
 from macrunner.backups import BackupError, FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.cli import build_parser
 from macrunner.config import ConfigStore
+from macrunner.firstboot import authorize_key_command, build_first_boot_state
 from macrunner.library import Library
 from macrunner.provision import SetupCanceled, VmProvisioner, VmProvisionError
 from macrunner.qemu import QemuManager
@@ -929,6 +931,239 @@ class SshKeyTests(unittest.TestCase):
         self.assertTrue(Path(result["key_path"]).is_file())
         status = sshkey.inspect_ssh_key(self.root)
         self.assertEqual(status["public_key"], result["public_key"])
+
+
+class FirstBootGuideTests(unittest.TestCase):
+    def _setup(self, **overrides):
+        state = {"status": "done", "ready": True, "running": False, "message": ""}
+        state.update(overrides)
+        return state
+
+    def _key(self, **overrides):
+        info = {
+            "exists": False,
+            "key_path": "/data/ssh/macrunner_ed25519",
+            "public_key": "",
+            "configured_key_path": "",
+            "saved": False,
+        }
+        info.update(overrides)
+        return info
+
+    def _runtime(self, *, running=False, display_ready=False, online=False, setup_ready=True, display_reason=""):
+        return {
+            "mode": "qemu",
+            "online": online,
+            "macos": {"version": "14.5", "arch": "x86_64", "hostname": "mac"} if online else None,
+            "vm": {"running": running, "setup_ready": setup_ready},
+            "display": {"ready": display_ready, "reason": display_reason},
+            "ssh": {"user": "macrunner", "host": "127.0.0.1", "port": 2222},
+        }
+
+    @staticmethod
+    def _steps(guide):
+        return {step["id"]: step for step in guide["steps"]}
+
+    def test_fresh_state_shows_prepare_as_current_step(self):
+        guide = build_first_boot_state(
+            setup={"status": "idle", "ready": False, "running": False, "message": ""},
+            runtime=self._runtime(setup_ready=False),
+            ssh_key=self._key(),
+        )
+        self.assertTrue(guide["enabled"])
+        self.assertFalse(guide["complete"])
+        self.assertEqual((guide["completed"], guide["total"]), (0, 5))
+        self.assertEqual(guide["current_step"], "vm_ready")
+        self.assertEqual(
+            [step["id"] for step in guide["steps"]],
+            ["vm_ready", "vm_running", "display_ready", "ssh_key_ready", "ssh_online"],
+        )
+        steps = self._steps(guide)
+        self.assertEqual(steps["vm_ready"]["status"], "current")
+        self.assertEqual(steps["vm_running"]["status"], "pending")
+        self.assertEqual(steps["vm_ready"]["actions"], [{"action": "open-vm-setup", "label": "Prepare macOS VM"}])
+        self.assertEqual(steps["vm_ready"]["commands"][0]["text"], "macrunner vm setup")
+        self.assertFalse(guide["can_connect_display"])
+
+    def test_setup_running_and_error_change_detail_and_action(self):
+        runtime = self._runtime(setup_ready=False)
+        running = build_first_boot_state(
+            setup={"status": "running", "ready": False, "running": True, "message": "Downloading QEMU…"},
+            runtime=runtime,
+            ssh_key=self._key(),
+        )
+        step = self._steps(running)["vm_ready"]
+        self.assertTrue(step["done"] is False)
+        self.assertTrue(step["status"] == "current")
+        self.assertTrue(step["working"])
+        self.assertEqual(step["detail"], "Downloading QEMU…")
+        self.assertEqual(step["actions"], [{"action": "open-vm-setup", "label": "View setup progress"}])
+        self.assertEqual(step["commands"], [])
+
+        failed = build_first_boot_state(
+            setup={"status": "error", "ready": False, "running": False, "message": "Setup needs attention."},
+            runtime=runtime,
+            ssh_key=self._key(),
+        )
+        step = self._steps(failed)["vm_ready"]
+        self.assertEqual(step["detail"], "Setup needs attention.")
+        self.assertEqual(step["actions"], [{"action": "open-vm-setup", "label": "Try setup again"}])
+        self.assertEqual(step["commands"][0]["text"], "macrunner vm setup")
+
+    def test_vm_and_display_progress_drive_the_current_step(self):
+        stopped = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=False, display_ready=False),
+            ssh_key=self._key(),
+        )
+        self.assertEqual(stopped["completed"], 1)
+        self.assertEqual(stopped["current_step"], "vm_running")
+        step = self._steps(stopped)["vm_running"]
+        self.assertEqual(step["actions"], [{"action": "start-vm", "label": "Start VM"}])
+        self.assertEqual(step["commands"][0]["text"], "macrunner vm start")
+
+        starting_display = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=True, display_ready=False, display_reason="The display is starting."),
+            ssh_key=self._key(),
+        )
+        self.assertEqual(starting_display["completed"], 2)
+        self.assertEqual(starting_display["current_step"], "display_ready")
+        step = self._steps(starting_display)["display_ready"]
+        self.assertTrue(step["working"])
+        self.assertEqual(step["detail"], "The display is starting.")
+        self.assertFalse(starting_display["can_connect_display"])
+
+        display_ready = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=True, display_ready=True),
+            ssh_key=self._key(),
+        )
+        self.assertEqual(display_ready["completed"], 3)
+        self.assertEqual(display_ready["current_step"], "ssh_key_ready")
+        step = self._steps(display_ready)["ssh_key_ready"]
+        self.assertEqual(step["actions"], [{"action": "create-ssh-key", "label": "Create SSH key"}])
+        self.assertEqual(step["commands"][0]["text"], "macrunner runtime ssh-key")
+        self.assertTrue(display_ready["can_connect_display"])
+
+    def test_existing_unsaved_key_offers_use_this_key(self):
+        guide = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=True, display_ready=True),
+            ssh_key=self._key(exists=True, public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@pc"),
+        )
+        self.assertEqual(guide["completed"], 3)
+        self.assertEqual(guide["current_step"], "ssh_key_ready")
+        step = self._steps(guide)["ssh_key_ready"]
+        self.assertFalse(step["done"])
+        self.assertIn("Save it in Runtime settings", step["detail"])
+        self.assertEqual(step["actions"], [{"action": "create-ssh-key", "label": "Use this key"}])
+
+    def test_saved_key_builds_authorize_command_and_instructions(self):
+        key_path = "/data/ssh/macrunner_ed25519"
+        public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@pc"
+        guide = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=True, display_ready=True),
+            ssh_key=self._key(
+                exists=True,
+                public_key=public_key,
+                configured_key_path=key_path,
+                saved=True,
+            ),
+        )
+        self.assertEqual(guide["completed"], 4)
+        self.assertEqual(guide["current_step"], "ssh_online")
+        self.assertTrue(guide["can_connect_display"])
+        steps = self._steps(guide)
+        self.assertTrue(steps["ssh_key_ready"]["done"])
+        step = steps["ssh_online"]
+        self.assertEqual(step["actions"], [{"action": "test-runtime", "label": "Test connection"}])
+        self.assertEqual(len(step["instructions"]), 5)
+        self.assertTrue(any("Remote Login" in item for item in step["instructions"]))
+        self.assertTrue(any("macrunner" in item for item in step["instructions"]))
+        self.assertTrue(any("matches your macOS account" in item for item in step["instructions"]))
+        commands = {command["id"]: command["text"] for command in step["commands"]}
+        self.assertEqual(set(commands), {"authorize-ssh-key", "test-connection"})
+        self.assertIn(public_key, commands["authorize-ssh-key"])
+        self.assertIn("mkdir -p ~/.ssh", commands["authorize-ssh-key"])
+        self.assertIn("chmod 600 ~/.ssh/authorized_keys", commands["authorize-ssh-key"])
+        self.assertEqual(commands["test-connection"], "macrunner runtime test")
+
+    def test_authorize_command_quotes_public_key_safely(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey o'brien; touch /tmp/bad"
+        command = authorize_key_command(key)
+        self.assertIn(shlex.quote(key), command)
+        self.assertIn("grep -qxF", command)
+        self.assertNotIn(f"grep -qxF {key}", command)
+        self.assertEqual(authorize_key_command(""), "")
+        self.assertEqual(authorize_key_command("ssh-ed25519 AAAA\nrm -rf /"), "")
+
+    def test_online_marks_guide_complete(self):
+        guide = build_first_boot_state(
+            setup=self._setup(),
+            runtime=self._runtime(running=True, display_ready=True, online=True),
+            ssh_key=self._key(),
+        )
+        self.assertTrue(guide["complete"])
+        self.assertEqual((guide["completed"], guide["total"]), (5, 5))
+        self.assertEqual(guide["current_step"], "")
+        self.assertEqual(guide["steps"][4]["commands"], [])
+        self.assertEqual(guide["steps"][4]["actions"], [])
+        self.assertTrue(all(step["status"] == "done" for step in guide["steps"]))
+        steps = self._steps(guide)
+        self.assertIn("SSH login already works", steps["ssh_key_ready"]["detail"])
+        self.assertIn("macOS 14.5", steps["ssh_online"]["detail"])
+
+    def test_configured_custom_key_and_missing_key_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "id_ed25519"
+            private.write_text("PRIVATE\n", encoding="utf-8")
+            public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICustomKey custom@pc"
+            private.with_name("id_ed25519.pub").write_text(public_key + "\n", encoding="utf-8")
+
+            guide = build_first_boot_state(
+                setup=self._setup(),
+                runtime=self._runtime(running=True, display_ready=True),
+                ssh_key=self._key(configured_key_path=str(private)),
+            )
+            steps = self._steps(guide)
+            self.assertTrue(steps["ssh_key_ready"]["done"])
+            self.assertIn("id_ed25519", steps["ssh_key_ready"]["detail"])
+            commands = {command["id"]: command["text"] for command in steps["ssh_online"]["commands"]}
+            self.assertIn(public_key, commands["authorize-ssh-key"])
+
+            private.with_name("id_ed25519.pub").unlink()
+            manual = build_first_boot_state(
+                setup=self._setup(),
+                runtime=self._runtime(running=True, display_ready=True),
+                ssh_key=self._key(configured_key_path=str(private)),
+            )
+            steps = self._steps(manual)
+            self.assertTrue(steps["ssh_key_ready"]["done"])
+            self.assertIn("how to get its public key on this PC", steps["ssh_key_ready"]["detail"])
+            instruction = steps["ssh_online"]["instructions"][2]
+            self.assertIn("On this PC, get the public key for", instruction)
+            self.assertIn(str(private), instruction)
+            self.assertIn("ssh-keygen -y -f", instruction)
+            self.assertIn("Then add that line to ~/.ssh/authorized_keys inside macOS", instruction)
+            self.assertNotIn("authorize-ssh-key", {command["id"] for command in steps["ssh_online"]["commands"]})
+
+            missing = build_first_boot_state(
+                setup=self._setup(),
+                runtime=self._runtime(running=True, display_ready=True),
+                ssh_key=self._key(configured_key_path=str(Path(tmp) / "missing")),
+            )
+            step = self._steps(missing)["ssh_key_ready"]
+            self.assertFalse(step["done"])
+            self.assertIn("file is missing", step["detail"])
+            self.assertEqual(step["actions"], [{"action": "create-ssh-key", "label": "Create SSH key"}])
+
+    def test_remote_mode_marks_guide_disabled(self):
+        runtime = self._runtime(running=True, display_ready=True)
+        runtime["mode"] = "remote"
+        guide = build_first_boot_state(setup=self._setup(), runtime=runtime, ssh_key=self._key())
+        self.assertFalse(guide["enabled"])
 
 
 class PreflightTests(unittest.TestCase):

@@ -1085,6 +1085,10 @@ async function startVmFromSetupModal() {
 
 async function connectDisplayFromSetup() {
   closeModal({ force: true });
+  await connectDisplayFromGuide();
+}
+
+async function connectDisplayFromGuide() {
   if (state.route !== "overview") {
     window.location.hash = "#/overview";
     await sleep(140);
@@ -1821,71 +1825,115 @@ function syncSshKeyPanel(force = false) {
   host.innerHTML = sshKeyPanelHtml();
 }
 
-function firstBootSteps() {
-  const setup = state.vmSetup;
-  const runtime = state.overview?.runtime || {};
-  const vm = runtime.vm || {};
-  const ready = Boolean(setup?.ready || vm.setup_ready);
-  const running = Boolean(vm.running);
-  const keyExists = Boolean(state.sshKey?.exists);
-  const online = Boolean(runtime.online);
-  const backupBusy = backupOpBusy();
-  const setupBusy = setupIsActive(setup) || isBusy("start-setup") || backupBusy;
-  const keyBusy = isBusy("create-ssh-key");
-  return [
-    {
-      title: "VM files ready",
-      detail: ready ? "QEMU, OpenCore, the recovery image, and the macOS disk are in place." : "Run Prepare macOS VM to get the boot files and the macOS disk.",
-      done: ready,
-      action: ready ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="open-vm-setup" ${backupBusy ? "disabled" : ""}>${icon("bolt")}Prepare VM</button>`,
-    },
-    {
-      title: "VM running",
-      detail: running ? "The macOS VM is running. Connect the display to install macOS." : "Start the VM, then pick the macOS installer in the OpenCore boot menu.",
-      done: running,
-      action: !running && ready && !setupBusy ? `<button class="btn btn-soft btn-sm" type="button" data-action="start-vm" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>` : "",
-    },
-    {
-      title: "SSH key ready",
-      detail: keyExists ? "Add the public key line to ~/.ssh/authorized_keys inside macOS." : "Create a key, then add the public key line inside macOS.",
-      done: keyExists,
-      action: keyExists ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="create-ssh-key" ${keyBusy ? "disabled" : ""}>${keyBusy ? `<span class="spinner"></span>Working…` : `${icon("key")}Create SSH key`}</button>`,
-    },
-    {
-      title: "SSH online",
-      detail: online ? "MacRunner can log in to macOS." : "Enter the macOS user name and private key, save, then press Test connection.",
-      done: online,
-      action: online ? "" : `<a class="btn btn-ghost btn-sm" href="#/guide">SSH steps</a>`,
-    },
-  ];
+function firstBootGuide() {
+  return state.overview?.first_boot || null;
+}
+
+function firstBootCommand(commandId) {
+  const steps = firstBootGuide()?.steps || [];
+  for (const step of steps) {
+    const command = (step.commands || []).find((item) => item.id === commandId);
+    if (command) return command;
+  }
+  return null;
+}
+
+const FIRST_BOOT_ACTION_ICONS = {
+  "open-vm-setup": "bolt",
+  "start-vm": "play",
+  "create-ssh-key": "key",
+  "test-runtime": "plug",
+  "connect-display": "desktop",
+};
+
+function firstBootActionBusy(action) {
+  return Boolean({ "start-vm": isBusy("start-vm"), "create-ssh-key": isBusy("create-ssh-key"), "test-runtime": isBusy("test-runtime") }[action]);
+}
+
+function firstBootActionsHtml(step) {
+  const actions = step.actions || [];
+  if (!actions.length) return "";
+  return `<div class="first-boot-actions">${actions.map((item, index) => {
+    const busy = firstBootActionBusy(item.action);
+    const disabled = busy || ((item.action === "open-vm-setup" || item.action === "start-vm") && backupOpBusy());
+    let label = `${icon(FIRST_BOOT_ACTION_ICONS[item.action] || "bolt")}${esc(item.label || "")}`;
+    if (busy) {
+      if (item.action === "start-vm") label = `<span class="spinner"></span>Starting…`;
+      else if (item.action === "create-ssh-key") label = `<span class="spinner"></span>Working…`;
+      else if (item.action === "test-runtime") label = `<span class="spinner"></span>Testing…`;
+    }
+    return `<button class="btn ${index === 0 ? "btn-primary" : "btn-soft"} btn-sm" type="button" data-action="${esc(item.action)}"${disabled ? " disabled" : ""}>${label}</button>`;
+  }).join("")}</div>`;
+}
+
+function firstBootCommandsHtml(step) {
+  const commands = step.commands || [];
+  if (!commands.length) return "";
+  return `<div class="first-boot-commands">${commands.map((command) => `
+    <div class="first-boot-command">
+      <div class="first-boot-command-head"><span>${esc(command.label || "Copy command")}</span><button class="btn btn-ghost btn-sm" type="button" data-action="copy-first-boot" data-command-id="${esc(command.id || "")}">${icon("copy")}Copy</button></div>
+      <pre class="first-boot-command-text"><code>${esc(command.text || "")}</code></pre>
+    </div>`).join("")}</div>`;
 }
 
 function firstBootPanelHtml() {
-  const steps = firstBootSteps();
-  const done = steps.filter((step) => step.done).length;
+  const guide = firstBootGuide();
+  if (!guide) {
+    return `<div class="first-boot-panel"><div class="doctor-loading"><span class="spinner"></span>Loading first-boot guide…</div></div>`;
+  }
+  const steps = guide.steps || [];
+  const completed = Number(guide.completed) || 0;
+  const total = Number(guide.total) || steps.length;
+  const complete = Boolean(guide.complete);
+  const subtitle = complete ? "First boot is complete. MacRunner can install and launch apps." : "Follow the current step. MacRunner checks each step automatically.";
+  const connect = guide.can_connect_display
+    ? `<button class="btn btn-soft btn-sm" type="button" data-action="connect-display">${icon("desktop")}Connect display</button>`
+    : "";
   return `
-    <div class="first-boot-panel">
+    <div class="first-boot-panel${complete ? " is-complete" : ""}">
       <div class="first-boot-head">
-        <div class="first-boot-title"><span class="first-boot-icon">${icon("check")}</span><div><strong>First-boot checklist</strong><span>Get from a new VM to a MacRunner SSH login.</span></div></div>
-        <span class="first-boot-count">${done} of ${steps.length} done</span>
+        <div class="first-boot-title"><span class="first-boot-icon">${icon("check")}</span><div><strong>First-boot guide</strong><span>${esc(subtitle)}</span></div></div>
+        <div class="first-boot-head-side">${connect}<span class="first-boot-count">${completed} of ${total} done</span></div>
       </div>
       <ol class="first-boot-steps">
-        ${steps.map((step, index) => `
-          <li class="first-boot-step ${step.done ? "is-done" : ""}">
-            <span class="first-boot-mark" role="img" aria-label="${step.done ? "Done" : `Step ${index + 1} not done`}">${step.done ? icon("check") : index + 1}</span>
-            <div class="first-boot-main"><strong>${esc(step.title)}</strong><span>${esc(step.detail)}</span></div>
-            ${step.action ? `<div class="first-boot-action">${step.action}</div>` : ""}
-          </li>`).join("")}
+        ${steps.map((step, index) => {
+          const status = step.status || (step.done ? "done" : "pending");
+          const isCurrent = status === "current";
+          const working = Boolean(step.working);
+          let mark = String(index + 1);
+          let markLabel = `Step ${index + 1} not done`;
+          if (step.done) {
+            mark = icon("check");
+            markLabel = "Done";
+          } else if (isCurrent && working) {
+            mark = `<span class="spinner"></span>`;
+            markLabel = "In progress";
+          } else if (isCurrent) {
+            markLabel = `Current step, step ${index + 1}`;
+          }
+          const instructions = isCurrent && (step.instructions || []).length
+            ? `<ol class="first-boot-instructions">${step.instructions.map((item) => `<li>${esc(item)}</li>`).join("")}</ol>`
+            : "";
+          const commands = isCurrent ? firstBootCommandsHtml(step) : "";
+          const actions = isCurrent ? firstBootActionsHtml(step) : "";
+          return `
+            <li class="first-boot-step is-${esc(status)}${working ? " is-working" : ""}"${isCurrent ? ' aria-current="step"' : ""}>
+              <span class="first-boot-mark" role="img" aria-label="${esc(markLabel)}">${mark}</span>
+              <div class="first-boot-main">
+                <div class="first-boot-step-head"><strong>${esc(step.title || "")}</strong>${isCurrent ? `<span class="first-boot-badge">${working ? "Working" : "Current step"}</span>` : ""}</div>
+                <span class="first-boot-detail">${esc(step.detail || "")}</span>
+                ${instructions}${commands}${actions}
+              </div>
+            </li>`;
+        }).join("")}
       </ol>
     </div>`;
 }
 
 function firstBootSignature() {
-  const runtime = state.overview?.runtime || {};
-  const setup = state.vmSetup;
   return JSON.stringify([
-    setup?.ready, setup?.status, setupIsActive(setup), runtime.vm?.setup_ready, runtime.vm?.running, runtime.online,
-    state.sshKey?.exists, isBusy("create-ssh-key"), isBusy("start-vm"), isBusy("start-setup"), backupOpBusy(),
+    firstBootGuide(),
+    isBusy("create-ssh-key"), isBusy("start-vm"), isBusy("test-runtime"), isBusy("start-setup"), backupOpBusy(),
   ]);
 }
 
@@ -1903,14 +1951,14 @@ function syncRuntimeHelperUi(force = false) {
   syncFirstBootPanel(force);
 }
 
-async function loadSshKey() {
+async function loadSshKey({ force = true } = {}) {
   try {
     state.sshKey = await api("/api/runtime/ssh-key");
   } catch {
     if (!state.sshKey) state.sshKey = { exists: false, key_path: "", public_key: "", saved: false };
   }
-  syncSshKeyPanel(true);
-  syncFirstBootPanel(true);
+  syncSshKeyPanel(force);
+  syncFirstBootPanel(force);
 }
 
 async function createSshKey() {
@@ -1924,6 +1972,7 @@ async function createSshKey() {
     if (state.settings?.runtime?.ssh) state.settings.runtime.ssh.key_path = data.key_path || "";
     const field = document.getElementById("f-ssh-key");
     if (field) field.value = data.key_path || "";
+    await refreshOverview({ silent: true });
     syncSshKeyPanel(true);
     syncFirstBootPanel(true);
     refreshRuntimeLivePanel(true);
@@ -1946,6 +1995,19 @@ async function copySshKey() {
   }
   const ok = await copyText(text);
   toast(ok ? "Public key copied. Add it to ~/.ssh/authorized_keys on the Mac." : "Copy failed. Select the public key and copy it manually.", ok ? "success" : "warn", 5000);
+}
+
+async function copyFirstBootCommand(commandId) {
+  const command = firstBootCommand(commandId);
+  if (!command?.text) {
+    toast("There is no command to copy yet.", "warn");
+    return;
+  }
+  const ok = await copyText(command.text);
+  const copied = commandId === "authorize-ssh-key"
+    ? "SSH key command copied. Paste it into Terminal inside macOS."
+    : "Command copied.";
+  toast(ok ? copied : "Copy failed. Select the command text and copy it manually.", ok ? "success" : "warn", 5000);
 }
 
 function runtimeFormHtml() {
@@ -2183,7 +2245,7 @@ function guidePageHtml() {
           <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. If 7-Zip is missing, MacRunner downloads a checked copy automatically during VM setup. You can also install 7-Zip from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
           <li><strong>Click Prepare macOS VM.</strong> In <a class="text-link" href="#/runtime">Runtime</a>, choose macOS Sonoma (recommended), Sequoia, or Tahoe, and the disk size. MacRunner downloads QEMU for Windows, OpenCore 1.0.8 with Lilu, VirtualSMC, and WhateverGreen, and Apple's recovery image (about 1 GB in total), builds the OpenCore boot disk, converts the recovery image, creates a qcow2 disk, and configures a working Apple OSK. You can close the window while it runs. Or run <code>macrunner vm setup</code> in a terminal.</li>
           <li><strong>Start the VM and connect the display.</strong> Click Start VM, then Connect display. The OpenCore boot menu appears in the display; choose the macOS installer entry. When macOS Recovery opens, use <strong>Disk Utility</strong> to erase the empty QEMU HARDDISK (the largest internal disk, about 80 GB) as APFS with GUID Partition Map, close Disk Utility, and choose <strong>Reinstall macOS</strong>. Pick the disk and wait for the installation, then create your macOS user in the assistant.</li>
-          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. In MacRunner, open Runtime → Mac login, click Create SSH key, and copy the public key line to <code>~/.ssh/authorized_keys</code> for your macOS user. The First-boot checklist tracks the four steps.</li>
+          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. The <strong>First-boot guide</strong> on Runtime tracks five live steps and opens the current step: VM files ready, VM running, Display ready, SSH key ready, and SSH online. Click Create SSH key, then copy the command in the SSH online step and run it in Terminal inside macOS to add the public key to <code>~/.ssh/authorized_keys</code>.</li>
           <li><strong>Connect MacRunner to macOS.</strong> In Runtime → Mac login, enter the same macOS user name (default <code>macrunner</code>) and your private key path. Save changes and click Test connection. Then install an app and press Launch.</li>
         </ol>
         <pre>Server:     ${esc(window.location.origin || "http://127.0.0.1:3847")}
@@ -3568,6 +3630,12 @@ async function handleDocumentClick(event) {
     case "connect-from-setup":
       connectDisplayFromSetup();
       break;
+    case "connect-display":
+      connectDisplayFromGuide();
+      break;
+    case "copy-first-boot":
+      copyFirstBootCommand(actionEl.dataset.commandId);
+      break;
     case "test-runtime":
       testRuntime();
       break;
@@ -3806,7 +3874,10 @@ async function poll() {
   try {
     if (setupIsActive(state.vmSetup)) loadVmSetup({ silent: true });
     const data = await refreshOverview({ silent: true });
-    if (data) syncLive();
+    if (data) {
+      if (state.route === "runtime") await loadSshKey({ force: false });
+      syncLive();
+    }
   } finally {
     pollInFlight = false;
   }

@@ -62,9 +62,11 @@ Before setup starts, MacRunner runs readiness checks: free disk space, memory, C
 
 Open **Runtime → Remote Mac** to use a real Mac or another macOS VM instead of the local VM. MacRunner uses the OpenSSH client (`ssh`, `scp`) with key login (it never asks for a password) and connects to Screen Sharing/VNC on port 5900 by default. Set the host, SSH port, user, private key path, and VNC port in Runtime.
 
-## SSH key and first-boot checklist
+## SSH key and first-boot guide
 
-In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line. Copy that line into `~/.ssh/authorized_keys` inside macOS. The **First-boot checklist** on the Runtime page tracks four steps: VM files ready, VM running, SSH key ready, and SSH online.
+In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line.
+
+The **First-boot guide** on the Runtime page is a live five-step flow: VM files ready, VM running, Display ready, SSH key ready, and SSH online. MacRunner checks the VM, display, SSH key, and SSH connection after each status refresh, marks finished steps, and expands the current step. The current step shows its buttons and copyable commands: `macrunner vm setup`, `macrunner vm start`, `macrunner runtime ssh-key`, a command that adds the public key to `~/.ssh/authorized_keys` inside macOS, and `macrunner runtime test`. Click **Copy** to put a command on the clipboard, then paste it into a terminal on this PC or inside macOS. If a configured key already logs in over SSH, the guide counts SSH as online.
 
 ## VM disk backups
 

@@ -86,10 +86,13 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertEqual(headers["cache-control"], "no-cache")
         self.assertIn(b"vmSetup", body)
         self.assertIn(b"startVmSetupFromForm", body)
+        self.assertIn(b"copy-first-boot", body)
+        self.assertIn(b"First-boot guide", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(b".setup-steps", body)
+        self.assertIn(b".first-boot-step.is-current", body)
 
     def test_static_traversal_and_missing_routes(self):
         for path in (
@@ -877,6 +880,84 @@ class NewFeatureApiTests(ServerTestBase):
         self.assertTrue(data["exists"])
         self.assertTrue(data["saved"])
         self.assertEqual(data["configured_key_path"], key_path)
+
+    def test_overview_first_boot_guide_tracks_managed_key(self):
+        status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        guide = overview["first_boot"]
+        self.assertTrue(guide["enabled"])
+        self.assertEqual((guide["completed"], guide["total"]), (0, 5))
+        self.assertEqual(guide["current_step"], "vm_ready")
+        steps = {step["id"]: step for step in guide["steps"]}
+        self.assertEqual(steps["vm_ready"]["commands"][0]["text"], "macrunner vm setup")
+        self.assertEqual(steps["vm_ready"]["actions"], [{"action": "open-vm-setup", "label": "Prepare macOS VM"}])
+
+        key_path = self.data_dir / "ssh" / "macrunner_ed25519"
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        private_text = "PRIVATE KEY TEST DATA"
+        key_path.write_text(private_text + "\n", encoding="utf-8")
+        public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey MacRunner"
+        key_path.with_name(key_path.name + ".pub").write_text(public_key + "\n", encoding="utf-8")
+        self.app.config_store.update({"runtime": {"ssh": {"key_path": str(key_path)}}})
+
+        status, _headers, raw = self.request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        self.assertNotIn(private_text.encode(), raw)
+        overview = json.loads(raw.decode("utf-8"))
+        guide = overview["first_boot"]
+        self.assertEqual(guide["current_step"], "vm_ready")
+        self.assertEqual(guide["completed"], 1)
+        steps = {step["id"]: step for step in guide["steps"]}
+        self.assertTrue(steps["ssh_key_ready"]["done"])
+        self.assertEqual(steps["ssh_key_ready"]["status"], "done")
+
+        running_runtime = {
+            "mode": "qemu",
+            "online": False,
+            "macos": None,
+            "running_ids": [],
+            "vm": {"running": True, "setup_ready": True, "setup": {"status": "done", "running": False, "ready": True}},
+            "ssh": {
+                "host": "127.0.0.1",
+                "port": 2222,
+                "user": "macrunner",
+                "configured": True,
+                "key_configured": True,
+                "key_name": "macrunner_ed25519",
+                "missing": "",
+            },
+            "display": {"ready": True, "host": "127.0.0.1", "port": 5905, "reason": ""},
+        }
+        with mock.patch.object(self.app.runtime, "status", return_value=running_runtime):
+            status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        guide = overview["first_boot"]
+        self.assertEqual(guide["current_step"], "ssh_online")
+        self.assertEqual(guide["completed"], 4)
+        steps = {step["id"]: step for step in guide["steps"]}
+        commands = {command["id"]: command["text"] for command in steps["ssh_online"]["commands"]}
+        self.assertIn(public_key, commands["authorize-ssh-key"])
+        self.assertEqual(commands["test-connection"], "macrunner runtime test")
+
+        online_runtime = {**running_runtime, "online": True, "macos": {"version": "14.5", "arch": "x86_64", "hostname": "mac"}}
+        with mock.patch.object(self.app.runtime, "status", return_value=online_runtime):
+            status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        guide = overview["first_boot"]
+        self.assertTrue(guide["complete"])
+        self.assertEqual((guide["completed"], guide["total"]), (5, 5))
+        self.assertEqual(guide["current_step"], "")
+        steps = {step["id"]: step for step in guide["steps"]}
+        self.assertEqual(steps["ssh_online"]["commands"], [])
+        self.assertEqual(steps["ssh_online"]["actions"], [])
+        self.assertIn("macOS 14.5", steps["ssh_online"]["detail"])
+
+        key_path.with_name(key_path.name + ".pub").write_text("not a public key\n", encoding="utf-8")
+        status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        steps = {step["id"]: step for step in overview["first_boot"]["steps"]}
+        self.assertFalse(steps["ssh_key_ready"]["done"])
+        self.assertIn("could not be read", steps["ssh_key_ready"]["detail"])
 
     def test_diagnostics_redacts_osk_and_private_values(self):
         secret = "DIAGSECRET-" + "Z" * 53
