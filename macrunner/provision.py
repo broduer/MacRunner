@@ -1432,6 +1432,7 @@ class VmProvisioner:
             raise VmProvisionError(f"{label}: the action took too long and was stopped.", code="tool_timeout")
         output = output_chunks[0] if output_chunks else b""
         text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
+        text = text.replace("\r\n", "\n")
         if proc.returncode != 0:
             detail = truncate("\n".join(text.strip().splitlines()[-6:]), 500)
             raise VmProvisionError(f"{label}. {detail}" if detail else f"{label}.", code="tool_failed", detail=detail)

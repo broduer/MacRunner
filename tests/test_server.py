@@ -3,6 +3,8 @@
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -615,15 +617,62 @@ class UploadApiTests(ServerTestBase):
         self.assertEqual((files_dir / "Contents" / "Info.plist").read_bytes(), b"<plist/>")
 
 
+def _write_fake_qemu_exe(exe: Path) -> None:
+    """Write a fake QEMU that stays alive with the expected process name."""
+    if os.name != "nt":
+        exe.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+        exe.chmod(0o755)
+        return
+    windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    candidates = [
+        windows / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+        windows / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+        shutil.which("csc.exe"),
+        shutil.which("csc"),
+    ]
+    compiler = next((Path(item) for item in candidates if item and Path(item).is_file()), None)
+    if compiler is None:
+        raise AssertionError("The Windows fake QEMU test needs the .NET Framework C# compiler (csc.exe).")
+    source = exe.with_suffix(".cs")
+    source.write_text(
+        "using System.Threading;\n"
+        "class Program {\n"
+        "    static int Main(string[] args) {\n"
+        "        Thread.Sleep(300000);\n"
+        "        return 0;\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    try:
+        result = subprocess.run(
+            [str(compiler), "/nologo", "/target:exe", f"/out:{exe}", str(source)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    finally:
+        source.unlink(missing_ok=True)
+    if result.returncode != 0 or not exe.is_file():
+        detail = (result.stderr or result.stdout or "").strip()
+        raise AssertionError(f"Could not build the fake QEMU executable for Windows: {detail or result.returncode}")
+
+
 class FakeQemuLifecycleTests(ServerTestBase):
+    def tearDown(self):
+        try:
+            self.app.qemu.stop(self.app.config_store.load())
+        except Exception:
+            pass
+        finally:
+            super().tearDown()
+
     def test_start_overview_and_stop_fake_qemu(self):
         qdir = self.data_dir / "tools" / "qemu"
         (qdir / "share").mkdir(parents=True, exist_ok=True)
         exe = qdir / provision._qemu_image_name()
-        # The script keeps a QEMU-looking process name so MacRunner can
-        # verify process identity the same way it does with real QEMU.
-        exe.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
-        exe.chmod(0o755)
+        _write_fake_qemu_exe(exe)
         (qdir / "share" / "edk2-x86_64-code.fd").write_bytes(b"CODE" * 16)
         vm_dir = self.data_dir / "vm"
         vm_dir.mkdir(parents=True, exist_ok=True)

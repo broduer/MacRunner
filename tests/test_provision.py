@@ -753,8 +753,16 @@ class ToolRunnerTests(unittest.TestCase):
 
     def test_success_output_and_failure(self):
         self.assertEqual(self.prov._run_tool([sys.executable, "-c", "print('hello')"], label="Test tool"), "hello\n")
+        crlf = self.prov._run_tool(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'one' + bytes([13, 10]) + b'two' + bytes([13, 10]))"],
+            label="Test CRLF tool",
+        )
+        self.assertEqual(crlf, "one\ntwo\n")
         with self.assertRaises(VmProvisionError) as ctx:
-            self.prov._run_tool([sys.executable, "-c", "import sys; print('boom'); sys.exit(3)"], label="Test tool failed")
+            self.prov._run_tool(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'boom' + bytes([13, 10])); sys.exit(3)"],
+                label="Test tool failed",
+            )
         self.assertEqual(ctx.exception.code, "tool_failed")
         self.assertIn("Test tool failed", ctx.exception.message)
         self.assertIn("boom", ctx.exception.message)
