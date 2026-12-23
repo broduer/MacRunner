@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import threading
 import time
 import traceback
 import uuid
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -40,6 +42,94 @@ DEFAULT_PORT = 3847
 SESSION_RE = re.compile(r"^[a-f0-9]{24}$")
 MAX_JSON_BYTES = 1024 * 1024
 CHUNK = 1024 * 1024
+ACCESS_KEY_HEADER = "X-MacRunner-Key"
+ACCESS_COOKIE = "macrunner_access"
+ACCESS_KEY_PARAM = "key"
+
+
+def _strip_host_brackets(host: str) -> str:
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        return raw[1:-1]
+    return raw
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    raw = _strip_host_brackets(host)
+    if raw == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def ensure_bind_allowed(host: str, allow_remote: bool = False) -> None:
+    if allow_remote or is_loopback_bind_host(host):
+        return
+    target = str(host).strip() or "all addresses"
+    raise AppError(
+        f"MacRunner will not listen on {target} without --allow-remote. Use 127.0.0.1 for this PC only, "
+        "or add --allow-remote to allow other devices to connect.",
+        code="non_local_bind_blocked",
+    )
+
+
+def _parse_host_header(value: str) -> tuple[str, int] | None:
+    text = str(value or "").strip().lower()
+    if not text or any(char in text for char in "/\\@?#") or any(char.isspace() for char in text):
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            return None
+        hostname = text[1:end]
+        suffix = text[end + 1 :]
+        if suffix == "":
+            port_text = ""
+        elif suffix.startswith(":"):
+            port_text = suffix[1:]
+        else:
+            return None
+    else:
+        if text.count(":") > 1:
+            return None
+        if ":" in text:
+            hostname, port_text = text.rsplit(":", 1)
+        else:
+            hostname, port_text = text, ""
+    if not hostname:
+        return None
+    if port_text == "":
+        port = 80
+    elif port_text.isdigit():
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            return None
+    else:
+        return None
+    return hostname, port
+
+
+def host_is_allowed(value: str, port: int, *, allow_remote: bool = False, bind_host: str = "") -> bool:
+    parsed = _parse_host_header(value)
+    if parsed is None:
+        return False
+    hostname, host_port = parsed
+    if host_port != int(port):
+        return False
+    if is_loopback_bind_host(hostname):
+        return True
+    if not allow_remote:
+        return False
+    bind = _strip_host_brackets(bind_host)
+    if bind and bind not in ("0.0.0.0", "::"):
+        return hostname == bind
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
 
 
 def _max_upload_bytes() -> int:
@@ -361,9 +451,25 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], handler: type[BaseHTTPRequestHandler], app_context: AppContext):
-        super().__init__(server_address, handler)
+    def __init__(
+        self,
+        server_address: tuple[Any, ...],
+        handler: type[BaseHTTPRequestHandler],
+        app_context: AppContext,
+        *,
+        access_key: str | None = None,
+        allow_remote: bool = False,
+        bind_host: str = "",
+    ):
         self.app = app_context
+        self.access_key = access_key or secrets.token_urlsafe(32)
+        self.allow_remote = bool(allow_remote)
+        self.bind_host = str(bind_host or "").strip()
+        super().__init__(server_address, handler)
+
+
+class MacRunnerHTTPServerV6(MacRunnerHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class MacRunnerHandler(BaseHTTPRequestHandler):
@@ -375,7 +481,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     # ---- basic response helpers ---------------------------------------
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        LOG.debug("%s - %s", self.address_string(), fmt % args)
+        message = re.sub(r"(?i)([?&]key=)[^&\s\"]+", r"\1***", fmt % args)
+        LOG.debug("%s - %s", self.address_string(), message)
 
     def _send_bytes(
         self,
@@ -491,6 +598,79 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
+    def _require_allowed_host(self) -> None:
+        raw_host = self.headers.get("Host") or ""
+        if host_is_allowed(
+            raw_host,
+            int(self.server.server_address[1]),
+            allow_remote=self.server.allow_remote,
+            bind_host=self.server.bind_host,
+        ):
+            return
+        LOG.warning("Blocked request with invalid Host header: %r", raw_host)
+        raise AppError(
+            "MacRunner refused a request with a host name that is not allowed.",
+            code="host_not_allowed",
+            status=403,
+        )
+
+    def _key_matches(self, candidate: Any) -> bool:
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        try:
+            return secrets.compare_digest(candidate.encode("utf-8"), str(self.server.access_key).encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
+
+    def _cookie_key(self) -> str | None:
+        raw = "; ".join(self.headers.get_all("Cookie") or [])
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(ACCESS_COOKIE)
+        return morsel.value if morsel is not None else None
+
+    def _has_access_key(self) -> bool:
+        return self._key_matches(self.headers.get(ACCESS_KEY_HEADER)) or self._key_matches(self._cookie_key())
+
+    def _require_access_key(self) -> None:
+        if self._has_access_key():
+            return
+        LOG.warning("Blocked request without a valid MacRunner access key.")
+        raise AppError(
+            "MacRunner needs its access key. Open the full link printed in the MacRunner console.",
+            code="access_key_required",
+            status=401,
+        )
+
+    def _send_access_cookie(self) -> None:
+        cookie = f"{ACCESS_COOKIE}={self.server.access_key}; HttpOnly; SameSite=Lax; Path=/"
+        self._send_bytes(
+            303,
+            b"",
+            "text/plain; charset=utf-8",
+            cache="no-store",
+            extra_headers={"Location": "/", "Set-Cookie": cookie},
+        )
+
+    def _bootstrap_access(self, path: str, query: dict[str, list[str]]) -> bool:
+        if path not in ("/", "/index.html") or ACCESS_KEY_PARAM not in query:
+            return False
+        candidate = query[ACCESS_KEY_PARAM][0]
+        if not self._key_matches(candidate):
+            LOG.warning("Rejected a request with a wrong MacRunner access key.")
+            raise AppError(
+                "The MacRunner access key is not valid. Copy the full link from the MacRunner console.",
+                code="access_key_invalid",
+                status=403,
+            )
+        self._send_access_cookie()
+        return True
+
     def _require_same_origin(self) -> None:
         """Block cross-site browser requests to the local API and WebSocket.
 
@@ -502,11 +682,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site == "cross-site":
             raise AppError("MacRunner refused a request from another site.", code="cross_origin_blocked", status=403)
-        if fetch_site == "same-origin":
-            # Browsers set this header themselves and scripts cannot change
-            # it. It stays "same-origin" behind a reverse proxy that rewrites
-            # the Host header (for example a preview URL).
-            return
         if not origin:
             return
         parsed = urlsplit(origin)
@@ -514,10 +689,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         netloc = (parsed.netloc or "").lower()
         if scheme not in ("http", "https") or not netloc:
             raise AppError("MacRunner refused a request from another site.", code="cross_origin_blocked", status=403)
-        host_header = (self.headers.get("Host") or "").strip().lower()
-        forwarded_host = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
-        if netloc == host_header or (forwarded_host and netloc == forwarded_host):
-            return
         hostname = (parsed.hostname or "").lower()
         try:
             port = parsed.port
@@ -525,14 +696,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             port = None
         if port is None:
             port = 443 if scheme == "https" else 80
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        host_parts = _parse_host_header(host_header)
+        if host_parts is not None and (hostname, port) == host_parts:
+            return
         if hostname in ("127.0.0.1", "localhost", "::1") and port == int(self.server.server_address[1]):
             return
-        LOG.warning(
-            "Blocked cross-origin request: origin=%r host=%r forwarded_host=%r",
-            origin,
-            self.headers.get("Host"),
-            self.headers.get("X-Forwarded-Host"),
-        )
+        LOG.warning("Blocked cross-origin request: origin=%r host=%r", origin, self.headers.get("Host"))
         raise AppError("MacRunner refused a request that came from another site.", code="cross_origin_blocked", status=403)
 
     def _dispatch(self, method: str) -> None:
@@ -540,6 +710,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         try:
+            self._require_allowed_host()
+            if method in ("GET", "HEAD") and self._bootstrap_access(path, query):
+                return
+            self._require_access_key()
             if method not in ("GET", "HEAD"):
                 self._require_same_origin()
             if path.startswith("/api/"):
@@ -878,6 +1052,29 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         LOG.info("VNC WebSocket bridge closed")
 
 
-def make_server(host: str, port: int, app_context: AppContext | None = None, data_dir: Path | None = None) -> MacRunnerHTTPServer:
+def make_server(
+    host: str,
+    port: int,
+    app_context: AppContext | None = None,
+    data_dir: Path | None = None,
+    *,
+    access_key: str | None = None,
+    allow_remote: bool = False,
+) -> MacRunnerHTTPServer:
+    host_text = str(host).strip() if host is not None else ""
+    ensure_bind_allowed(host_text, allow_remote)
+    key = secrets.token_urlsafe(32) if access_key is None else str(access_key)
+    if not key:
+        raise ValueError("access_key must not be empty")
+    bind_host = host_text[1:-1] if host_text.startswith("[") and host_text.endswith("]") else host_text
     context = app_context or AppContext(data_dir)
-    return MacRunnerHTTPServer((host, int(port)), MacRunnerHandler, context)
+    server_class = MacRunnerHTTPServerV6 if ":" in bind_host else MacRunnerHTTPServer
+    address: tuple[Any, ...] = (bind_host, int(port), 0, 0) if ":" in bind_host else (bind_host, int(port))
+    return server_class(
+        address,
+        MacRunnerHandler,
+        context,
+        access_key=key,
+        allow_remote=allow_remote,
+        bind_host=bind_host,
+    )

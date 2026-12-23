@@ -1911,7 +1911,159 @@ class CliVmStopTests(unittest.TestCase):
         runtime.stop_vm.assert_called_once_with(timeout=None)
 
 
+class ServeCliTests(unittest.TestCase):
+    def test_non_local_bind_is_refused_without_allow_remote(self):
+        for argv in (
+            ["serve", "--host", "0.0.0.0", "--no-browser"],
+            ["serve", "--host", "::", "--no-browser"],
+            ["serve", "--host", "192.168.1.50", "--no-browser"],
+        ):
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(cli, "AppContext") as context, redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("--allow-remote", err.getvalue())
+                context.assert_not_called()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"MACRUNNER_HOST": "0.0.0.0"}), mock.patch.object(cli, "AppContext") as context, redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["serve", "--no-browser"])
+        self.assertEqual(code, 1)
+        self.assertIn("--allow-remote", err.getvalue())
+        context.assert_not_called()
+
+    def test_cmd_serve_prints_access_url_and_saves_running_state(self):
+        seen = {}
+
+        def serve_forever(*_args, **_kwargs):
+            seen["state"] = json.loads((Path(seen["home"]) / "server_state.json").read_text(encoding="utf-8"))
+            raise KeyboardInterrupt()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seen["home"] = tmp
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False)
+            httpd = mock.Mock()
+            httpd.access_key = "run-key"
+            httpd.serve_forever.side_effect = serve_forever
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ) as make, mock.patch("signal.signal"), redirect_stdout(out):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+            make.assert_called_once()
+            self.assertFalse(make.call_args.kwargs["allow_remote"])
+            httpd.server_close.assert_called_once()
+            self.assertEqual(seen["state"]["access_key"], "run-key")
+            self.assertEqual(seen["state"]["url"], "http://127.0.0.1:3847/")
+            self.assertFalse((Path(tmp) / "server_state.json").exists())
+
+    def test_cmd_serve_passes_remote_opt_in_and_prints_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(host="0.0.0.0", port=3847, no_browser=True, allow_remote=True)
+            httpd = mock.Mock()
+            httpd.access_key = "run-key"
+            httpd.serve_forever.side_effect = KeyboardInterrupt()
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ) as make, mock.patch("signal.signal"), redirect_stdout(out):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertTrue(make.call_args.kwargs["allow_remote"])
+            self.assertIn("Network access is enabled", out.getvalue())
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+
+    def test_cmd_serve_reuses_existing_server_with_access_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "server_state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "port": 3847,
+                        "host": "127.0.0.1",
+                        "url": "http://127.0.0.1:3847/",
+                        "access_key": "old-key",
+                        "started_at": "2026-01-01T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=False, allow_remote=False)
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "_is_pid_alive", return_value=True
+            ), mock.patch.object(cli, "_check_existing_server", return_value=True) as probe, mock.patch.object(
+                cli, "_open_browser"
+            ) as browser, mock.patch.object(cli, "make_server") as make, redirect_stdout(out):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertIn("http://127.0.0.1:3847/?key=old-key", out.getvalue())
+            probe.assert_called_once_with(3847, "old-key", "http://127.0.0.1:3847/")
+            browser.assert_called_once_with("http://127.0.0.1:3847/?key=old-key")
+            make.assert_not_called()
+
+    def test_cmd_serve_port_in_use_reuses_existing_server_with_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "server_state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "pid": 999999,
+                        "port": 3847,
+                        "host": "127.0.0.1",
+                        "url": "http://127.0.0.1:3847/",
+                        "access_key": "run-key",
+                        "started_at": "2026-01-01T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False)
+            out = io.StringIO()
+            error = OSError(98, "address already in use")
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "_is_pid_alive", return_value=False
+            ), mock.patch.object(cli, "make_server", side_effect=error), mock.patch.object(
+                cli, "_check_existing_server", return_value=True
+            ) as probe, mock.patch.object(cli, "_open_browser") as browser, redirect_stdout(out):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+            probe.assert_called_once_with(3847, "run-key", "http://127.0.0.1:3847/")
+            browser.assert_not_called()
+
+    def test_existing_server_link_uses_state_url(self):
+        with mock.patch.object(cli, "_check_existing_server", return_value=True) as probe:
+            url = cli._existing_server_link(
+                {"url": "http://127.0.0.2:3847/", "access_key": "abc"}, "127.0.0.1", 3847
+            )
+        self.assertEqual(url, "http://127.0.0.2:3847/?key=abc")
+        probe.assert_called_once_with(3847, "abc", "http://127.0.0.2:3847/")
+
+    def test_browser_url_formats_ipv6_and_encodes_access_key(self):
+        self.assertEqual(cli._base_browser_url("::1", 3000), "http://[::1]:3000/")
+        self.assertEqual(cli._base_browser_url("::", 3000), "http://[::1]:3000/")
+        self.assertEqual(cli._base_browser_url("0.0.0.0", 3000), "http://127.0.0.1:3000/")
+        self.assertEqual(
+            cli._url_with_access_key("http://127.0.0.1:3000/", "a b&c"),
+            "http://127.0.0.1:3000/?key=a%20b%26c",
+        )
+
+
 class CliParserTests(unittest.TestCase):
+    def test_serve_remote_binding_parses_flags(self):
+        parser = build_parser()
+        with mock.patch.dict(os.environ, {"MACRUNNER_HOST": "127.0.0.1"}):
+            args = parser.parse_args(["serve"])
+        self.assertEqual(args.host, "127.0.0.1")
+        self.assertFalse(args.allow_remote)
+        self.assertFalse(args.no_browser)
+        args = parser.parse_args(["serve", "--host", "0.0.0.0", "--allow-remote", "--port", "3001", "--no-browser"])
+        self.assertEqual((args.host, args.allow_remote, args.port, args.no_browser), ("0.0.0.0", True, 3001, True))
+
     def test_new_commands_parse(self):
         parser = build_parser()
         args = parser.parse_args(["vm", "backup", "list", "--json"])

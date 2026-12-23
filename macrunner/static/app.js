@@ -2301,7 +2301,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         <h3>On the Mac</h3>
         <p>A small POSIX shell script mounts the original DMG with <code>hdiutil</code>, copies the app with <code>ditto</code>, removes the quarantine flag, and opens the app. ZIP and .app installs are uploaded as tar archives. The Mac's user account owns the app and its data.</p>
         <h3>Privacy and safety</h3>
-        <p>MacRunner listens on <code>127.0.0.1</code> by default. SSH keys stay on this PC and are used only with <code>ssh</code> and <code>scp</code>. The VNC WebSocket bridge connects only to the Mac target configured in Runtime settings. Nothing is uploaded anywhere else.</p>
+        <p>MacRunner listens on <code>127.0.0.1</code> by default, accepts only local host names, and needs a random access key for each run. Non-local binding requires <code>--allow-remote</code>. SSH keys stay on this PC and are used only with <code>ssh</code> and <code>scp</code>. The VNC WebSocket bridge connects only to the Mac target configured in Runtime settings. Nothing is uploaded anywhere else.</p>
       </article>
 
       <article class="prose-card">

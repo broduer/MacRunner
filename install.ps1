@@ -594,7 +594,6 @@ if ($NoLaunch) {
 } else {
     Write-Step "Starting MacRunner"
     Start-Process -FilePath $pythonw -ArgumentList $launchArgs -WorkingDirectory $InstallDir
-    Write-Note "MacRunner is starting. Your browser opens http://127.0.0.1:3000/ in a moment."
     Write-Note "On first use, open Runtime and click Prepare macOS VM."
 }
 exit 0

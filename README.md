@@ -14,7 +14,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
    - creates Start Menu and desktop shortcuts;
    - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries winget when it is available; if 7-Zip is still missing, VM setup downloads a checked copy automatically;
    - installs `smoke-test.cmd`, which checks Python, 7-Zip, WHPX, and VM setup readiness;
-   - starts MacRunner and opens `http://127.0.0.1:3000/` in your browser.
+   - starts MacRunner and opens its private access link in your browser. The link has a random access key for this run.
 3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run.
 4. When setup finishes, click **Start VM**, then **Connect to display**. The first boot shows the OpenCore boot menu: choose the macOS installer entry to open **macOS Recovery**. In Disk Utility, erase the largest disk (the QEMU HARDDISK) as APFS with GUID Partition Map, then install macOS.
 5. After macOS starts, create your macOS user (for example `macrunner`). Turn on **Remote Login** in System Settings → General → Sharing and add your SSH public key to `~/.ssh/authorized_keys` inside the VM. Set the same user name and your private key path in Runtime → Mac login.
@@ -98,7 +98,7 @@ Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to
 ## Command line
 
 ```
-python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--no-browser]
+python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--allow-remote] [--no-browser]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
 python -m macrunner vm start | stop [--timeout SECONDS] | status | logs | command
@@ -122,12 +122,21 @@ python -m macrunner serve
 python -m macrunner vm setup
 ```
 
+## Local web access
+
+MacRunner listens on `127.0.0.1` by default. Each run creates a random access key. The address printed by `macrunner serve` and opened in your browser contains the key (`?key=...`). On the first load, MacRunner sets an HttpOnly session cookie and redirects to `/`, so the key is removed from the address bar. Other programs can call the API with the `X-MacRunner-Key` header. The key changes when MacRunner restarts. If the browser does not open, run `macrunner serve` again to print and open the current link, or read `%LOCALAPPDATA%\MacRunner\logs\server.log` for the installed app.
+
+MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1` on the chosen port. It ignores `X-Forwarded-Host`, rejects cross-site browser requests, and returns HTTP 401 for requests without the current access key.
+
+**Non-local binding is opt-in.** `--host` accepts a non-local address or wildcard only when you add `--allow-remote`, for example `macrunner serve --host 0.0.0.0 --allow-remote`. This lets other devices on your network reach MacRunner. The access key is still required, but the web UI can control the VM and apps, so use a trusted network or VPN. When remote access is enabled, use this PC's IP address (or a specific host name given to `--host`) with the same link and key. A specific `--host` address only accepts that address; a wildcard bind accepts IP-literal host names. `MACRUNNER_HOST` needs the same flag for a non-local value.
+
 ## Files and folders
 
 | What | Where |
 | --- | --- |
 | Program files (installed) | `%LOCALAPPDATA%\Programs\MacRunner` |
 | Data folder | `%LOCALAPPDATA%\MacRunner` (override with `MACRUNNER_HOME`) |
+| Running web server state | `%LOCALAPPDATA%\MacRunner\server_state.json` (PID, port, and current access key; removed on a normal stop) |
 | Installed apps | `%LOCALAPPDATA%\MacRunner\apps` |
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
@@ -152,7 +161,7 @@ Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated 
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

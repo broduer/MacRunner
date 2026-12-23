@@ -44,7 +44,7 @@ It checks Windows 10/11 64-bit, Python 3.10+, the MacRunner files, 7-Zip, Window
    - It creates **MacRunner** shortcuts in the Start Menu and on the desktop, plus **Uninstall MacRunner** in the Start Menu.
    - It adds **MacRunner** to **Settings → Apps** so you can uninstall it like other apps.
    - It installs `smoke-test.cmd` and `smoke-test.ps1` in the program folder for quick pass/fail checks.
-   - It starts MacRunner in the background and opens `http://127.0.0.1:3000/` in your browser.
+   - It starts MacRunner in the background and opens its private access link in your browser. The link has a random access key for this run.
 3. Useful installer switches: `-NoShortcuts`, `-NoDesktopShortcut`, `-No7Zip`, `-NoPath`, `-NoLaunch`, `-InstallDir <folder>`. Example:
    ```
    install.cmd -NoDesktopShortcut -NoLaunch
@@ -59,7 +59,9 @@ MacRunner stores data separately from the program files: `%LOCALAPPDATA%\MacRunn
 python -m macrunner serve
 ```
 
-Then open `http://127.0.0.1:3000/`. Use `--host` / `--port` for another address or port.
+Copy the `Local URL` printed in the terminal into your browser. It includes the random access key for this run, for example `http://127.0.0.1:3000/?key=...`. The first load stores an HttpOnly session cookie and redirects to `http://127.0.0.1:3000/`, so the key leaves the address bar. A bare `http://127.0.0.1:3000/` without the key is refused. If MacRunner is already running, run `macrunner serve` again to print and open the current link. The installed app also writes the link to `%LOCALAPPDATA%\MacRunner\logs\server.log`.
+
+Use `--port` for another port. MacRunner listens only on local addresses by default and accepts only local `Host` names (`localhost`, `127.0.0.1`, `::1`). To listen on a non-local address, you must opt in with `--allow-remote`, for example `macrunner serve --host 0.0.0.0 --allow-remote`. The access key is still required, but this exposes the web UI and VM controls to your network. Use it only on a trusted network or VPN. From another device, open the same access link with this PC's IP address in place of `127.0.0.1`. A specific `--host` address only accepts that address as the host name; a wildcard bind accepts IP addresses. `MACRUNNER_HOST` also needs `--allow-remote` for a non-local value.
 
 ## 3. Prepare the macOS VM automatically
 
@@ -201,7 +203,7 @@ macrunner vm backup remove <id>
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
-| Browser does not open the app | Open `http://127.0.0.1:3000/` yourself. If port 3000 is busy, run `macrunner serve --port 3001`. |
+| Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.
@@ -224,6 +226,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
 ```
 %LOCALAPPDATA%\MacRunner\
   config.json            settings (including the Apple OSK)
+  server_state.json      running web server PID, port, and current access key
   vm_state.json          PID of a running QEMU process, while it runs
   apps\                  installed app records and icons
   ssh\

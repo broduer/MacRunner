@@ -13,11 +13,20 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from . import APP_NAME, __version__
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
-from .server import AppContext, DEFAULT_PORT, make_server
+from .server import (
+    ACCESS_KEY_HEADER,
+    ACCESS_KEY_PARAM,
+    AppContext,
+    DEFAULT_PORT,
+    ensure_bind_allowed,
+    is_loopback_bind_host,
+    make_server,
+)
 from .sshkey import ensure_ssh_key
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
@@ -39,14 +48,52 @@ def _stop_timeout(value: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def _check_existing_server(port: int) -> bool:
-    url = f"http://127.0.0.1:{port}/api/health"
+def _check_existing_server(port: int, access_key: str | None = None, base_url: str | None = None) -> bool:
+    base = (base_url or f"http://127.0.0.1:{port}/").rstrip("/") + "/"
+    url = f"{base}api/health"
+    headers = {ACCESS_KEY_HEADER: access_key} if access_key else {}
+    request = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=1.2) as response:
+        with opener.open(request, timeout=1.2) as response:
             data = json.loads(response.read().decode("utf-8"))
         return bool(data.get("ok") and data.get("name") == "MacRunner")
     except (OSError, ValueError, urllib.error.URLError):
         return False
+
+
+def _state_access_key(state: Any) -> str | None:
+    if isinstance(state, dict):
+        key = state.get("access_key")
+        if isinstance(key, str) and key:
+            return key
+    return None
+
+
+def _base_browser_url(host: str, port: int) -> str:
+    if host in ("0.0.0.0", ""):
+        browser_host = "127.0.0.1"
+    elif host == "::":
+        browser_host = "::1"
+    else:
+        browser_host = host
+    if ":" in browser_host and not browser_host.startswith("["):
+        browser_host = f"[{browser_host}]"
+    return f"http://{browser_host}:{port}/"
+
+
+def _url_with_access_key(url: str, access_key: str) -> str:
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{ACCESS_KEY_PARAM}={quote(access_key, safe='')}"
+
+
+def _existing_server_link(state: Any, host: str, port: int) -> str | None:
+    state_dict = state if isinstance(state, dict) else {}
+    base_url = str(state_dict.get("url") or _base_browser_url(host, port))
+    access_key = _state_access_key(state_dict)
+    if not _check_existing_server(port, access_key, base_url):
+        return None
+    return _url_with_access_key(base_url, access_key) if access_key else base_url
 
 
 def _open_browser(url: str) -> None:
@@ -57,26 +104,29 @@ def _open_browser(url: str) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    host = args.host
+    host = str(getattr(args, "host", "127.0.0.1")).strip()
     port = int(args.port)
+    allow_remote = bool(getattr(args, "allow_remote", False))
+    ensure_bind_allowed(host, allow_remote)
     env_home = os.environ.get("MACRUNNER_HOME")
     data_dir = Path(env_home).expanduser() if env_home else None
     context = AppContext(data_dir)
     state_path = context.data_dir / "server_state.json"
     state = read_json(state_path, None)
     if isinstance(state, dict) and isinstance(state.get("pid"), int) and state.get("port") == port and _is_pid_alive(state["pid"]):
-        if _check_existing_server(port):
-            url = str(state.get("url") or f"http://127.0.0.1:{port}/")
+        url = _existing_server_link(state, host, port)
+        if url:
             print(f"{APP_NAME} is already running at {url}")
             if not args.no_browser:
                 _open_browser(url)
             return 0
     try:
-        httpd = make_server(host, port, app_context=context)
+        httpd = make_server(host, port, app_context=context, allow_remote=allow_remote)
     except OSError as exc:
         if getattr(exc, "errno", None) in (48, 98, 10048) or "in use" in str(exc).lower() or "address already" in str(exc).lower():
-            if _check_existing_server(port):
-                url = f"http://127.0.0.1:{port}/"
+            fallback_state = read_json(state_path, None)
+            url = _existing_server_link(fallback_state, host, port)
+            if url:
                 print(f"{APP_NAME} is already running at {url}")
                 if not args.no_browser:
                     _open_browser(url)
@@ -85,11 +135,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
             return 1
         _print_error(f"MacRunner could not listen on {host}:{port}: {exc}")
         return 1
-    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    url = f"http://{browser_host}:{port}/"
-    atomic_write_json(state_path, {"pid": os.getpid(), "port": port, "host": host, "url": url, "started_at": now_iso()})
+    base_url = _base_browser_url(host, port)
+    access_key = str(getattr(httpd, "access_key", "") or "")
+    url = _url_with_access_key(base_url, access_key) if access_key else base_url
+    state_payload: dict[str, Any] = {
+        "pid": os.getpid(),
+        "port": port,
+        "host": host,
+        "url": base_url,
+        "started_at": now_iso(),
+    }
+    if access_key:
+        state_payload["access_key"] = access_key
+    atomic_write_json(state_path, state_payload)
     print(f"{APP_NAME} {__version__}", flush=True)
     print(f"Local URL: {url}", flush=True)
+    if not is_loopback_bind_host(host):
+        print("Network access is enabled for this run. Use the same link with this PC's IP address from another device.", flush=True)
     print(f"Data folder: {context.data_dir}", flush=True)
     print("Press Ctrl+C to stop MacRunner.", flush=True)
     if not args.no_browser and not os.environ.get("MACRUNNER_NO_BROWSER"):
@@ -564,8 +626,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     serve = sub.add_parser("serve", help="Start the MacRunner web app (default command)")
-    serve.add_argument("--host", default=os.environ.get("MACRUNNER_HOST", "127.0.0.1"), help="Address to listen on (default: 127.0.0.1)")
+    serve.add_argument("--host", default=os.environ.get("MACRUNNER_HOST", "127.0.0.1"), help="Address to listen on (default: 127.0.0.1). A non-local address needs --allow-remote.")
     serve.add_argument("--port", type=int, default=int(os.environ.get("MACRUNNER_PORT", str(DEFAULT_PORT))), help=f"Port to listen on (default: {DEFAULT_PORT})")
+    serve.add_argument("--allow-remote", action="store_true", help="Allow listening on a non-local address such as 0.0.0.0. The access key is still required.")
     serve.add_argument("--no-browser", action="store_true", help="Do not open the web browser")
     serve.set_defaults(func=cmd_serve)
 

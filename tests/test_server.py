@@ -14,10 +14,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from macrunner import provision
+from macrunner import cli, provision
 from macrunner.backups import FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.provision import SetupCanceled, VmProvisioner
-from macrunner.server import AppContext, make_server
+from macrunner.server import ACCESS_COOKIE, ACCESS_KEY_HEADER, AppContext, host_is_allowed, make_server
+from macrunner.util import AppError
 
 
 class ServerTestBase(unittest.TestCase):
@@ -42,11 +43,14 @@ class ServerTestBase(unittest.TestCase):
             self.thread.join(5)
             self._tmp.cleanup()
 
-    def request(self, method, path, payload=None, raw=None, headers=None):
+    def request(self, method, path, payload=None, raw=None, headers=None, auth=True):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
             body = raw if raw is not None else (json.dumps(payload).encode("utf-8") if payload is not None else None)
             request_headers = dict(headers or {})
+            header_names = {key.lower() for key in request_headers}
+            if auth and ACCESS_KEY_HEADER.lower() not in header_names and "cookie" not in header_names:
+                request_headers[ACCESS_KEY_HEADER] = self.server.access_key
             if body is not None and "Content-Type" not in request_headers:
                 request_headers["Content-Type"] = "application/json"
             connection.request(method, path, body=body, headers=request_headers)
@@ -57,8 +61,8 @@ class ServerTestBase(unittest.TestCase):
         finally:
             connection.close()
 
-    def json_request(self, method, path, payload=None, raw=None, headers=None):
-        status, response_headers, data = self.request(method, path, payload, raw, headers)
+    def json_request(self, method, path, payload=None, raw=None, headers=None, auth=True):
+        status, response_headers, data = self.request(method, path, payload, raw, headers, auth=auth)
         try:
             parsed = json.loads(data.decode("utf-8")) if data else None
         except ValueError:
@@ -150,6 +154,230 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn("screen", data["error"]["message"].lower())
 
 
+class WebAccessTests(ServerTestBase):
+    def test_access_key_is_required_for_all_routes(self):
+        cases = (
+            ("GET", "/", None),
+            ("GET", "/api/health", None),
+            ("GET", "/api/overview", None),
+            ("GET", "/static/app.js", None),
+            ("GET", "/ws/vnc", None),
+            ("POST", "/api/runtime/vm/setup/cancel", {}),
+        )
+        for method, path, payload in cases:
+            with self.subTest(method=method, path=path):
+                status, headers, data = self.json_request(method, path, payload, auth=False)
+                self.assertEqual(status, 401)
+                self.assertEqual(data["error"]["code"], "access_key_required")
+                self.assertNotIn("set-cookie", headers)
+
+    def test_wrong_access_key_and_cookie_are_refused(self):
+        for headers in (
+            {ACCESS_KEY_HEADER: "wrong-key"},
+            {ACCESS_KEY_HEADER: self.server.access_key + "x"},
+            {"Cookie": f"{ACCESS_COOKIE}=wrong-key"},
+            {"Cookie": "other=value"},
+        ):
+            with self.subTest(headers=headers):
+                status, _headers, data = self.json_request("GET", "/api/health", headers=headers, auth=False)
+                self.assertEqual(status, 401)
+                self.assertEqual(data["error"]["code"], "access_key_required")
+
+    def test_header_and_cookie_keys_are_accepted(self):
+        status, _headers, data = self.json_request(
+            "GET", "/api/health", headers={ACCESS_KEY_HEADER: self.server.access_key}, auth=False
+        )
+        self.assertEqual(status, 200)
+        cookie = f"theme=dark; {ACCESS_COOKIE}={self.server.access_key}; other=1"
+        status, _headers, data = self.json_request("GET", "/api/health", headers={"Cookie": cookie}, auth=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["name"], "MacRunner")
+
+    def test_browser_link_sets_session_cookie_and_redirects(self):
+        status, headers, _data = self.json_request("GET", f"/?key={self.server.access_key}", auth=False)
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["location"], "/")
+        cookie = headers["set-cookie"]
+        self.assertIn(f"{ACCESS_COOKIE}={self.server.access_key}", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Path=/", cookie)
+        status, headers, body = self.request(
+            "GET", "/", headers={"Cookie": f"{ACCESS_COOKIE}={self.server.access_key}"}, auth=False
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"MacRunner", body)
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+
+    def test_bad_or_misplaced_query_key_is_refused(self):
+        status, headers, data = self.json_request("GET", "/?key=wrong-key", auth=False)
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"]["code"], "access_key_invalid")
+        self.assertNotIn("set-cookie", headers)
+        status, _headers, data = self.json_request("GET", f"/api/health?key={self.server.access_key}", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"]["code"], "access_key_required")
+
+    def test_access_key_is_random_per_run(self):
+        self.assertGreaterEqual(len(self.server.access_key), 32)
+        other = make_server("127.0.0.1", 0, app_context=self.app)
+        try:
+            self.assertNotEqual(other.access_key, self.server.access_key)
+        finally:
+            other.server_close()
+        fixed = make_server("127.0.0.1", 0, app_context=self.app, access_key="fixed-test-key")
+        try:
+            self.assertEqual(fixed.access_key, "fixed-test-key")
+        finally:
+            fixed.server_close()
+
+    def test_existing_server_probe_sends_access_key(self):
+        self.assertTrue(cli._check_existing_server(self.port, self.server.access_key))
+        self.assertFalse(cli._check_existing_server(self.port))
+        self.assertFalse(cli._check_existing_server(self.port, "wrong-key"))
+        self.assertTrue(
+            cli._check_existing_server(self.port, self.server.access_key, f"http://localhost:{self.port}/")
+        )
+
+    def test_existing_server_probe_follows_state_base_url(self):
+        try:
+            alternate = make_server("127.0.0.2", 0, app_context=self.app)
+        except OSError:
+            self.skipTest("127.0.0.2 loopback is not available on this system")
+        port = alternate.server_address[1]
+        thread = threading.Thread(target=alternate.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.2:{port}/"
+            self.assertTrue(cli._check_existing_server(port, alternate.access_key, base_url))
+            link = cli._existing_server_link({"url": base_url, "access_key": alternate.access_key}, "127.0.0.2", port)
+            self.assertEqual(link, f"{base_url}?key={alternate.access_key}")
+        finally:
+            alternate.shutdown()
+            alternate.server_close()
+            thread.join(5)
+
+
+class HostAndBindingTests(ServerTestBase):
+    def test_local_host_names_are_allowed(self):
+        for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"[::1]:{self.port}"):
+            with self.subTest(host=host):
+                status, _headers, data = self.json_request("GET", "/api/health", headers={"Host": host})
+                self.assertEqual(status, 200, data)
+                self.assertTrue(data["ok"])
+
+    def test_non_local_or_malformed_hosts_are_refused(self):
+        for host in (
+            f"evil.example:{self.port}",
+            "evil.example",
+            f"localhost.evil.example:{self.port}",
+            f"127.0.0.1.evil.example:{self.port}",
+            f"192.168.1.50:{self.port}",
+            f"127.0.0.1:{self.port + 1}",
+            f"[::1]:{self.port + 1}",
+            f"127.0.0.1@evil.example:{self.port}",
+            f"127.0.0.1:{self.port}:{self.port}",
+            "127.0.0.1:abc",
+        ):
+            with self.subTest(host=host):
+                status, _headers, data = self.json_request("GET", "/api/health", headers={"Host": host})
+                self.assertEqual(status, 403, data)
+                self.assertEqual(data["error"]["code"], "host_not_allowed")
+
+    def test_host_header_is_required_and_checked_before_access_key(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            connection.putrequest("GET", "/api/health", skip_host=True)
+            connection.putheader(ACCESS_KEY_HEADER, self.server.access_key)
+            connection.endheaders()
+            response = connection.getresponse()
+            data = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(response.status, 403)
+            self.assertEqual(data["error"]["code"], "host_not_allowed")
+        finally:
+            connection.close()
+        status, _headers, data = self.json_request(
+            "GET", "/api/health", headers={"Host": f"evil.example:{self.port}"}, auth=False
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"]["code"], "host_not_allowed")
+
+    def test_non_local_binding_needs_opt_in(self):
+        for host in ("0.0.0.0", "::", "192.168.1.50", "example.test"):
+            with self.subTest(host=host):
+                with self.assertRaises(AppError) as ctx:
+                    make_server(host, 0, app_context=self.app)
+                self.assertEqual(ctx.exception.code, "non_local_bind_blocked")
+        self.assertFalse(host_is_allowed(f"192.168.1.50:{self.port}", self.port))
+        self.assertTrue(host_is_allowed(f"192.168.1.50:{self.port}", self.port, allow_remote=True, bind_host="0.0.0.0"))
+        self.assertTrue(
+            host_is_allowed(f"192.168.1.50:{self.port}", self.port, allow_remote=True, bind_host="192.168.1.50")
+        )
+        self.assertFalse(
+            host_is_allowed(f"192.168.1.60:{self.port}", self.port, allow_remote=True, bind_host="192.168.1.50")
+        )
+        self.assertTrue(host_is_allowed(f"my-pc:{self.port}", self.port, allow_remote=True, bind_host="my-pc"))
+        self.assertFalse(host_is_allowed(f"other-pc:{self.port}", self.port, allow_remote=True, bind_host="my-pc"))
+        self.assertTrue(host_is_allowed(f"localhost:{self.port}", self.port, allow_remote=True, bind_host="0.0.0.0"))
+        self.assertFalse(host_is_allowed(f"evil.example:{self.port}", self.port, allow_remote=True, bind_host="0.0.0.0"))
+
+        remote = make_server("127.0.0.1", 0, app_context=self.app, allow_remote=True)
+        remote.bind_host = "192.168.1.50"
+        remote_port = remote.server_address[1]
+        remote_thread = threading.Thread(target=remote.serve_forever, daemon=True)
+        remote_thread.start()
+        try:
+            for host, expected in (
+                (f"192.168.1.50:{remote_port}", 200),
+                (f"192.168.1.60:{remote_port}", 403),
+            ):
+                with self.subTest(host=host):
+                    connection = http.client.HTTPConnection("127.0.0.1", remote_port, timeout=10)
+                    try:
+                        connection.request(
+                            "GET",
+                            "/api/health",
+                            headers={"Host": host, ACCESS_KEY_HEADER: remote.access_key},
+                        )
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, expected)
+                        response.read()
+                    finally:
+                        connection.close()
+        finally:
+            remote.shutdown()
+            remote.server_close()
+            remote_thread.join(5)
+
+    def test_ipv6_loopback_bind_serves_keyed_request(self):
+        try:
+            server = make_server("::1", 0, app_context=self.app)
+        except OSError:
+            self.skipTest("IPv6 loopback is not available on this system")
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection("::1", port, timeout=10)
+            try:
+                connection.request(
+                    "GET",
+                    "/api/health",
+                    headers={"Host": f"[::1]:{port}", ACCESS_KEY_HEADER: server.access_key},
+                )
+                response = connection.getresponse()
+                data = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(response.status, 200, data)
+                self.assertTrue(data["ok"])
+            finally:
+                connection.close()
+            self.assertTrue(cli._check_existing_server(port, server.access_key, f"http://[::1]:{port}/"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+
 class OriginProtectionTests(ServerTestBase):
     def test_cross_origin_writes_are_refused(self):
         evil = {"Origin": "https://evil.example"}
@@ -178,6 +406,14 @@ class OriginProtectionTests(ServerTestBase):
         self.assertEqual(data["error"]["code"], "cross_origin_blocked")
         status, _headers, data = self.json_request("POST", "/api/runtime/qemu/stop", headers={"Origin": "null"})
         self.assertEqual(status, 403)
+        for headers in (
+            {"Origin": "https://preview.example", "X-Forwarded-Host": "preview.example"},
+            {"Origin": "https://preview.example", "Sec-Fetch-Site": "same-origin"},
+        ):
+            with self.subTest(headers=headers):
+                status, _headers, data = self.json_request("POST", "/api/runtime/vm/setup/cancel", {}, headers=headers)
+                self.assertEqual(status, 403)
+                self.assertEqual(data["error"]["code"], "cross_origin_blocked")
         status, _headers, data = self.json_request("GET", "/api/runtime/vm/setup")
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "idle")
@@ -186,8 +422,7 @@ class OriginProtectionTests(ServerTestBase):
         for headers in (
             {"Origin": f"http://127.0.0.1:{self.port}"},
             {"Origin": f"http://localhost:{self.port}"},
-            {"Origin": "https://preview.example", "X-Forwarded-Host": "preview.example"},
-            {"Origin": "https://preview.example", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"},
             {},
         ):
             with self.subTest(headers=headers):
@@ -1103,6 +1338,7 @@ class NewFeatureApiTests(ServerTestBase):
         status, _headers, raw = self.request("GET", "/api/diagnostics")
         self.assertEqual(status, 200)
         self.assertNotIn(secret.encode(), raw)
+        self.assertNotIn(self.server.access_key.encode(), raw)
         data = json.loads(raw.decode("utf-8"))
         self.assertTrue(data["redacted"])
         self.assertIn("Apple OSK", data["note"])
