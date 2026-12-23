@@ -163,6 +163,8 @@ If you already have a real Mac (or another macOS VM), open **Runtime → Remote 
 
 The local QEMU VM is the default and does not need a second computer. Remote mode uses the OpenSSH client from Windows (`ssh.exe`, `scp.exe`); enable the **OpenSSH Client** optional feature if `macrunner doctor` says it is missing.
 
+Remote screen sharing uses a local SSH tunnel: MacRunner forwards a loopback port on this PC to the Mac's Screen Sharing port through SSH. VNC traffic does not go over the network in clear text. The tunnel closes when MacRunner stops.
+
 ## 6. VM disk backups
 
 Use **VM disk backups** on the Runtime page, or the command line, to save a copy of the macOS disk before you update macOS or make a major change:

@@ -62,6 +62,8 @@ Before setup starts, MacRunner runs readiness checks: free disk space, memory, C
 
 Open **Runtime → Remote Mac** to use a real Mac or another macOS VM instead of the local VM. MacRunner uses the OpenSSH client (`ssh`, `scp`) with key login (it never asks for a password) and connects to Screen Sharing/VNC on port 5900 by default. Set the host, SSH port, user, private key path, and VNC port in Runtime.
 
+In remote mode, the Mac screen always goes through an SSH local-port tunnel on `127.0.0.1`, so VNC traffic stays inside SSH. The tunnel starts when the display is needed and stops when MacRunner exits or the server closes. If Remote Login is off or the tunnel cannot open, the display panel shows the reason.
+
 ## SSH key and first-boot guide
 
 In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line.

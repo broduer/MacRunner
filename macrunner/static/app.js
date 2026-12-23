@@ -460,6 +460,7 @@ function stageChipHtml(runtime) {
   if (state.vnc.status === "connected") return `<span class="dot online"></span>Live screen`;
   if (!runtime) return `<span class="dot off"></span>Loading…`;
   if (runtime.online && runtime.display.ready) return `<span class="dot online"></span>Display ready`;
+  if (runtime.online && String(runtime.display?.reason || "").startsWith("Open the display")) return `<span class="dot online"></span>Display on demand`;
   if (runtime.online) return `<span class="dot warn"></span>Display not ready`;
   if (runtime.mode === "qemu" && runtime.vm?.running) return `<span class="dot busy"></span>Starting macOS…`;
   const setup = runtime.mode === "qemu" ? runtime.vm?.setup : null;
@@ -485,11 +486,12 @@ function stagePlaceholderInner() {
   }
   if (runtime.online) {
     const canRetry = runtime.display.ready === false;
+    const onDemand = String(runtime.display?.reason || "").startsWith("Open the display");
     return `${stageArtHtml()}
-      <h3>The Mac is online, but its screen is not.</h3>
+      <h3>${onDemand ? "Your Mac is ready." : "The Mac is online, but its screen is not."}</h3>
       <p>${esc(runtime.display.reason || "The VNC display is not ready yet.")}</p>
       <div class="stage-cta">
-        ${canRetry ? `<button class="btn btn-primary btn-lg" type="button" data-action="connect-vnc">${icon("refresh")}Try display again</button>` : ""}
+        ${canRetry ? `<button class="btn btn-primary btn-lg" type="button" data-action="connect-vnc">${icon(onDemand ? "play" : "refresh")}${onDemand ? "Connect display" : "Try display again"}</button>` : ""}
         <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
       </div>`;
   }
@@ -685,7 +687,7 @@ function runtimeCardInner() {
       <div class="meta-row"><dt>Connection</dt><dd>${esc(connection)}</dd></div>
       ${vmRow}
       ${mode === "qemu" ? `<div class="meta-row"><dt>Apple OSK</dt><dd>${vm.osk_configured ? "Configured" : "Not set"}</dd></div>` : ""}
-      <div class="meta-row"><dt>Display</dt><dd>${runtime.display.ready ? (state.vnc.status === "connected" ? "Connected" : "Ready") : "Not ready"}</dd></div>
+      <div class="meta-row"><dt>Display</dt><dd>${runtime.display.ready ? (state.vnc.status === "connected" ? "Connected" : "Ready") : String(runtime.display?.reason || "").startsWith("Open the display") ? "On demand" : "Not ready"}</dd></div>
     </dl>
     <div class="card-actions">
       ${modeAction}

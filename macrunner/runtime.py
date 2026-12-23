@@ -18,6 +18,7 @@ from .dmg import dmg_tool_label, find_7zip
 from .library import Library
 from .qemu import QemuManager
 from .remote import MacHost, RemoteError, find_ssh_tool
+from .tunnel import VncTunnel
 from .util import AppError, is_windows, port_open, truncate
 
 
@@ -29,7 +30,16 @@ class RuntimeOffline(AppError):
 class RuntimeManager:
     CACHE_TTL = 4.0
 
-    def __init__(self, config_store: ConfigStore, library: Library, qemu: QemuManager, data_dir: Path, provisioner: Any = None, gate: Any = None):
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        library: Library,
+        qemu: QemuManager,
+        data_dir: Path,
+        provisioner: Any = None,
+        gate: Any = None,
+        vnc_tunnel: Any = None,
+    ):
         self.config_store = config_store
         self.library = library
         self.qemu = qemu
@@ -38,6 +48,7 @@ class RuntimeManager:
         self.data_dir = Path(data_dir)
         self.tmp_dir = self.data_dir / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._vnc_tunnel = vnc_tunnel if vnc_tunnel is not None else VncTunnel(self.data_dir)
         self._lock = threading.RLock()
         self._cache_key: str | None = None
         self._cache_at = 0.0
@@ -106,6 +117,21 @@ class RuntimeManager:
             self._cache_probe = None
             self._cache_at = 0.0
 
+    def close(self) -> None:
+        """Stop background helpers such as the remote display tunnel."""
+        try:
+            self._vnc_tunnel.stop()
+        except Exception:
+            pass
+
+    def config_changed(self) -> None:
+        """Drop cached probes and stop a tunnel that used old settings."""
+        self.invalidate()
+        try:
+            self._vnc_tunnel.stop()
+        except Exception:
+            pass
+
     # ---- display target ------------------------------------------------
 
     def _display_state(
@@ -115,10 +141,26 @@ class RuntimeManager:
         setup: dict[str, Any] | None = None,
         *,
         port_wait_reason: str = "The VM's display is still starting. Wait a moment and try again.",
+        start_tunnel: bool = True,
+        online: bool | None = None,
     ) -> dict[str, Any]:
         rt = cfg["runtime"]
-        display: dict[str, Any] = {"ready": False, "host": "", "port": None, "reason": "", "ws_path": "/ws/vnc"}
+        display: dict[str, Any] = {
+            "ready": False,
+            "host": "",
+            "port": None,
+            "reason": "",
+            "ws_path": "/ws/vnc",
+            "tunneled": False,
+            "remote_host": "",
+            "remote_port": None,
+        }
         if rt["mode"] == "qemu":
+            try:
+                if self._vnc_tunnel.status().get("running"):
+                    self._vnc_tunnel.stop()
+            except Exception:
+                pass
             state = qstate or self.qemu.status(cfg)
             if not state.get("running"):
                 if setup is not None and not setup.get("ready"):
@@ -135,16 +177,55 @@ class RuntimeManager:
             else:
                 display["reason"] = port_wait_reason
             return display
-        host = (rt["remote_vnc"].get("host") or rt["ssh"].get("host") or "").strip()
-        port = int(rt["remote_vnc"].get("port") or 5900)
-        display["host"] = host
-        display["port"] = port
-        if not host:
-            display["reason"] = "Set the Mac host in Runtime settings first."
-        elif port_open(host, port, timeout=0.8):
+        ssh = rt["ssh"]
+        remote_vnc = rt["remote_vnc"]
+        configured_vnc_host = (remote_vnc.get("host") or "").strip()
+        vnc_port = int(remote_vnc.get("port") or 5900)
+        ssh_host = (ssh.get("host") or "").strip()
+        display["remote_host"] = configured_vnc_host or ssh_host
+        display["remote_port"] = vnc_port
+        display["tunneled"] = True
+        target = self._target(cfg)
+        if not target["configured"]:
+            display["reason"] = "Set the Mac host, SSH port, and SSH user in Runtime settings first."
+            return display
+        if not start_tunnel:
+            tunnel_state = self._vnc_tunnel.status()
+            local_port = tunnel_state.get("local_port") if tunnel_state.get("running") else None
+            if local_port is not None and port_open("127.0.0.1", int(local_port), timeout=0.2):
+                display["host"] = "127.0.0.1"
+                display["port"] = int(local_port)
+                display["ready"] = True
+            else:
+                display["host"] = "127.0.0.1"
+                display["port"] = None
+                display["reason"] = (
+                    "Open the display to start the SSH tunnel."
+                    if online is not False
+                    else "The Mac is offline. Check Runtime settings before opening the display."
+                )
+            return display
+        if online is False:
+            display["host"] = "127.0.0.1"
+            display["port"] = None
+            display["reason"] = "The Mac is offline. Check Runtime settings before opening the display."
+            return display
+        local_port, reason = self._vnc_tunnel.ensure(
+            ssh_host=target["host"],
+            ssh_port=target["port"],
+            user=target["user"],
+            key_path=target["key_path"],
+            vnc_host=configured_vnc_host or "127.0.0.1",
+            vnc_port=vnc_port,
+        )
+        if local_port is not None:
+            display["host"] = "127.0.0.1"
+            display["port"] = int(local_port)
             display["ready"] = True
         else:
-            display["reason"] = f"No VNC display answered at {host}:{port}. Turn on Screen Sharing on the Mac and check the VNC port."
+            display["host"] = "127.0.0.1"
+            display["port"] = None
+            display["reason"] = reason or f"Could not open the SSH tunnel to the Mac display at {display['remote_host']}:{vnc_port}."
         return display
 
     def _display_target(self, cfg: dict[str, Any], qstate: dict[str, Any] | None = None) -> tuple[tuple[str, int] | None, str]:
@@ -170,7 +251,14 @@ class RuntimeManager:
             "error": reason,
         }
 
-    def status(self, refresh: bool = False, cfg: dict[str, Any] | None = None, setup: dict[str, Any] | None = None) -> dict[str, Any]:
+    def status(
+        self,
+        refresh: bool = False,
+        cfg: dict[str, Any] | None = None,
+        setup: dict[str, Any] | None = None,
+        *,
+        ensure_display: bool = False,
+    ) -> dict[str, Any]:
         cfg = cfg or self.config_store.load()
         rt = cfg["runtime"]
         mode = rt["mode"]
@@ -218,7 +306,13 @@ class RuntimeManager:
         else:
             reason = str(probe.get("error") or "The Mac is offline.")
 
-        display = self._display_state(cfg, qstate, setup)
+        display = self._display_state(
+            cfg,
+            qstate,
+            setup,
+            start_tunnel=ensure_display,
+            online=online,
+        )
 
         if mode == "qemu":
             if setup is not None and setup.get("running"):
@@ -291,7 +385,7 @@ class RuntimeManager:
         }
 
     def test_connection(self) -> dict[str, Any]:
-        return self.status(refresh=True)
+        return self.status(refresh=True, ensure_display=True)
 
     # ---- app lifecycle --------------------------------------------------
 
@@ -474,7 +568,7 @@ class RuntimeManager:
             )
 
         setup_state = self.provisioner.status(cfg=cfg) if self.provisioner is not None else None
-        status = self.status(refresh=refresh, cfg=cfg, setup=setup_state)
+        status = self.status(refresh=refresh, cfg=cfg, setup=setup_state, ensure_display=True)
         vm_state = status["vm"]
         setup = vm_state["setup"]
 
@@ -661,14 +755,19 @@ class RuntimeManager:
 
         display = status["display"]
         if display["ready"]:
-            checks.append(
-                self._check("display", "Screen sharing (VNC)", "ok", f"VNC display is ready at {display['host']}:{display['port']}.")
-            )
+            if display.get("tunneled"):
+                detail = (
+                    f"Remote display is ready through an SSH tunnel (Mac screen at "
+                    f"{display.get('remote_host') or 'the Mac'}:{display.get('remote_port')})."
+                )
+            else:
+                detail = f"VNC display is ready at {display['host']}:{display['port']}."
+            checks.append(self._check("display", "Screen sharing (VNC)", "ok", detail))
         else:
             fix = (
                 "Start the VM in Runtime settings."
                 if mode == "qemu"
-                else "Turn on Screen Sharing on the Mac (System Settings → General → Sharing) and check the VNC host and port."
+                else "Turn on Screen Sharing on the Mac (System Settings → General → Sharing), check the SSH login, and check the VNC host and port."
             )
             checks.append(self._check("display", "Screen sharing (VNC)", "warn", display["reason"] or "VNC is not ready.", fix))
 

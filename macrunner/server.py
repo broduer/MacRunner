@@ -467,6 +467,13 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         self.bind_host = str(bind_host or "").strip()
         super().__init__(server_address, handler)
 
+    def server_close(self) -> None:
+        try:
+            self.app.runtime.close()
+        except Exception:
+            pass
+        super().server_close()
+
 
 class MacRunnerHTTPServerV6(MacRunnerHTTPServer):
     address_family = socket.AF_INET6
@@ -862,7 +869,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/ssh-key":
                 result = ensure_ssh_key(app.data_dir)
                 app.config_store.update({"runtime": {"ssh": {"key_path": result["key_path"]}}})
-                app.runtime.invalidate()
+                app.runtime.config_changed()
                 self._send_json(200, {"ok": True, **result, "saved": True})
                 return
             if path == "/api/runtime/vm/backups":
@@ -912,7 +919,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if "runtime" not in body:
                     raise ConfigError("runtime is required.")
                 app.config_store.update(body)
-                app.runtime.invalidate()
+                app.runtime.config_changed()
                 self._send_json(200, app.settings_payload())
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
