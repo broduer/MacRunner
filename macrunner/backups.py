@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import power
 from .config import ConfigStore, backup_limits
 from .qemu import QemuManager, resolve_vm_files
 from .util import AppError, atomic_write_json, disk_free_bytes, format_bytes, now_iso, read_json, truncate
@@ -886,64 +887,66 @@ class VMBackupManager:
         result_fields: dict[str, Any] = {}
         error: AppError | None = None
         canceled = False
-        try:
+        reason = power.BACKUP_REASON if action == "backup" else power.RESTORE_REASON
+        with power.keep_awake(reason):
             try:
-                self._check_cancel(prepared["cancel"])
-                if action == "backup":
-                    backup = self._run_create(prepared)
-                    cleanup = self._cleanup_after_success(prepared["cfg"], {backup["id"]})
-                    result_fields = {"backup": backup, "cleanup": cleanup}
+                try:
+                    self._check_cancel(prepared["cancel"])
+                    if action == "backup":
+                        backup = self._run_create(prepared)
+                        cleanup = self._cleanup_after_success(prepared["cfg"], {backup["id"]})
+                        result_fields = {"backup": backup, "cleanup": cleanup}
+                    else:
+                        result = self._run_restore(prepared)
+                        protected = {result["restored"]["id"]}
+                        if result.get("safety_backup"):
+                            protected.add(result["safety_backup"]["id"])
+                        cleanup = self._cleanup_after_success(prepared["cfg"], protected)
+                        result_fields = {
+                            "restored": result["restored"],
+                            "safety_backup": result["safety_backup"],
+                            "checksum": result.get("checksum"),
+                            "cleanup": cleanup,
+                        }
+                except _BackupCanceled:
+                    canceled = True
+                except AppError as exc:
+                    error = exc
+                except OSError as exc:
+                    code = "backup_failed" if action == "backup" else "restore_failed"
+                    verb = "create the backup" if action == "backup" else "restore the backup"
+                    error = BackupError(f"MacRunner could not {verb}: {exc}", code=code, status=500)
+                except Exception as exc:
+                    LOG.exception("Unexpected VM disk %s error", action)
+                    code = "backup_failed" if action == "backup" else "restore_failed"
+                    error = BackupError(
+                        f"MacRunner hit an unexpected problem during the VM disk {action}: {truncate(str(exc), 240)}",
+                        code=code,
+                        status=500,
+                    )
+                if canceled:
+                    message = self._finish_canceled()
+                    outcome.update({"status": "canceled", "message": message, "error": None, "fields": {}})
+                elif error is not None:
+                    self._finish_error(error)
+                    outcome.update(
+                        {
+                            "status": "error",
+                            "error": {
+                                "code": error.code,
+                                "message": error.message,
+                                "detail": error.detail,
+                                "http_status": error.status,
+                            },
+                            "fields": {},
+                        }
+                    )
                 else:
-                    result = self._run_restore(prepared)
-                    protected = {result["restored"]["id"]}
-                    if result.get("safety_backup"):
-                        protected.add(result["safety_backup"]["id"])
-                    cleanup = self._cleanup_after_success(prepared["cfg"], protected)
-                    result_fields = {
-                        "restored": result["restored"],
-                        "safety_backup": result["safety_backup"],
-                        "checksum": result.get("checksum"),
-                        "cleanup": cleanup,
-                    }
-            except _BackupCanceled:
-                canceled = True
-            except AppError as exc:
-                error = exc
-            except OSError as exc:
-                code = "backup_failed" if action == "backup" else "restore_failed"
-                verb = "create the backup" if action == "backup" else "restore the backup"
-                error = BackupError(f"MacRunner could not {verb}: {exc}", code=code, status=500)
-            except Exception as exc:
-                LOG.exception("Unexpected VM disk %s error", action)
-                code = "backup_failed" if action == "backup" else "restore_failed"
-                error = BackupError(
-                    f"MacRunner hit an unexpected problem during the VM disk {action}: {truncate(str(exc), 240)}",
-                    code=code,
-                    status=500,
-                )
-            if canceled:
-                message = self._finish_canceled()
-                outcome.update({"status": "canceled", "message": message, "error": None, "fields": {}})
-            elif error is not None:
-                self._finish_error(error)
-                outcome.update(
-                    {
-                        "status": "error",
-                        "error": {
-                            "code": error.code,
-                            "message": error.message,
-                            "detail": error.detail,
-                            "http_status": error.status,
-                        },
-                        "fields": {},
-                    }
-                )
-            else:
-                self._finish_done(**result_fields)
-                outcome.update({"status": "done", "error": None, "fields": result_fields})
-        finally:
-            self._release_gate(owner)
-            self._end_operation()
+                    self._finish_done(**result_fields)
+                    outcome.update({"status": "done", "error": None, "fields": result_fields})
+            finally:
+                self._release_gate(owner)
+                self._end_operation()
 
     def _launch(self, prepared: dict[str, Any]) -> threading.Thread:
         action = prepared["action"]

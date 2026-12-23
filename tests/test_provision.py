@@ -15,11 +15,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from macrunner import dmg, provision
+from macrunner import dmg, power, provision
 from macrunner.config import DEFAULT_CPU_MODEL, ConfigStore
 from macrunner.dmg import find_7zip, managed_7zip_dir
 from macrunner.macrecovery import RecoveryError
 from macrunner.opencore import OPENCORE_MEMBERS, OPENCORE_SAMPLE_MEMBER, OVMF_VARS_SIZE
+from macrunner.power import PowerRequest
 from macrunner.qemu import QemuManager
 from macrunner.provision import (
     DEFAULT_DISK_GB,
@@ -1045,6 +1046,27 @@ class FullSetupTests(ProvisionTestBase):
         self.assertEqual(recovery_meta["macos_version"], "sequoia")
         self.assertEqual(recovery_meta["label"], "macOS Sequoia (15)")
         self.assertEqual(disk_path.stat().st_ino, disk_stat_before.st_ino)
+
+    def test_setup_holds_windows_power_request_until_finished(self):
+        install_fake_qemu(self.prov)
+        backend = mock.Mock()
+        handle = object()
+        backend.acquire.return_value = handle
+        request = PowerRequest(backend)
+        base_fetch = make_fake_fetch(self.fetch_calls)
+        checks = []
+
+        def checking_fetch(*args, **kwargs):
+            checks.append((backend.acquire.call_count, backend.release.call_count))
+            return base_fetch(*args, **kwargs)
+
+        with mock.patch.object(power, "_DEFAULT_REQUEST", request):
+            status = self._run(checking_fetch, "sonoma", 80, False)
+        self.assertEqual(status["status"], "done", status.get("error"))
+        self.assertEqual(checks, [(1, 0)])
+        backend.acquire.assert_called_once_with(power.SETUP_REASON)
+        backend.release.assert_called_once_with(handle)
+        self.assertFalse(request.active)
 
     def test_error_then_retry_succeeds(self):
         install_fake_qemu(self.prov)

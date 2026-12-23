@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, power
 from .config import ConfigError, ConfigStore, DEFAULT_CPU_MODEL
 from .dmg import find_7zip, managed_7zip_dir
 from .macrecovery import RecoveryError, fetch_recovery_image, request_image_info
@@ -584,13 +584,14 @@ class VmProvisioner:
     # ---- worker --------------------------------------------------------
 
     def _run_thread(self, options: dict[str, Any]) -> None:
-        try:
-            self._run(options)
-        finally:
-            with self._lock:
-                if self._thread is threading.current_thread():
-                    self._thread = None
-            self._release_setup_gate()
+        with power.keep_awake(power.SETUP_REASON):
+            try:
+                self._run(options)
+            finally:
+                with self._lock:
+                    if self._thread is threading.current_thread():
+                        self._thread = None
+                self._release_setup_gate()
 
     def _run(self, options: dict[str, Any]) -> None:
         macos_version = options["macos_version"]

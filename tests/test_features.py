@@ -18,12 +18,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import backups as backups_module
-from macrunner import cli, provision, sshkey
+from macrunner import cli, power, provision, sshkey
 from macrunner.backups import BackupError, FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.cli import build_parser
 from macrunner.config import GB_BYTES, ConfigStore, backup_limits
 from macrunner.firstboot import authorize_key_command, build_first_boot_state
 from macrunner.library import Library
+from macrunner.power import PowerRequest
 from macrunner.provision import SetupCanceled, VmProvisioner, VmProvisionError
 from macrunner.qemu import QemuManager
 from macrunner.runtime import RuntimeManager
@@ -179,6 +180,43 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(self.manager.remove(backup["id"])["id"], backup["id"])
         self.assertFalse(folder.exists())
         self.assertEqual(self.manager.list(), [])
+
+    def test_backup_and_restore_hold_power_request(self):
+        backend = mock.Mock()
+        handle = object()
+        backend.acquire.return_value = handle
+        request = PowerRequest(backend)
+        checks = []
+        original_copy = VMBackupManager._copy_disk
+
+        def checking_copy(source, destination, **kwargs):
+            checks.append((Path(destination).name, backend.acquire.call_count, backend.release.call_count))
+            return original_copy(source, destination, **kwargs)
+
+        with mock.patch.object(VMBackupManager, "_copy_disk", staticmethod(checking_copy)), mock.patch.object(
+            power, "_DEFAULT_REQUEST", request
+        ):
+            backup = self.manager.create("Power backup")
+            self.assertFalse(request.active)
+            self.assertEqual(backend.acquire.call_count, 1)
+            self.assertEqual(backend.release.call_count, 1)
+            backend.acquire.assert_called_once_with(power.BACKUP_REASON)
+            backend.release.assert_called_once_with(handle)
+            self.assertTrue(checks)
+            self.assertTrue(all(acquired == 1 and released == 0 for _name, acquired, released in checks))
+
+            checks.clear()
+            backend.acquire.reset_mock()
+            backend.release.reset_mock()
+            backend.acquire.return_value = handle
+            self.manager.restore(backup["id"])
+        self.assertFalse(request.active)
+        self.assertEqual(backend.acquire.call_count, 1)
+        self.assertEqual(backend.release.call_count, 1)
+        backend.acquire.assert_called_once_with(power.RESTORE_REASON)
+        backend.release.assert_called_once_with(handle)
+        self.assertTrue(checks)
+        self.assertTrue(all(acquired == 1 and released == 0 for _name, acquired, released in checks))
 
     def test_label_validation_and_default(self):
         for label in ("x" * 81, 123, "line\nbreak", ["bad"]):

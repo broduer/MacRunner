@@ -228,6 +228,10 @@ class AppContext:
             self.uploads.cleanup_stale()
         except (OSError, AppError):
             pass
+        try:
+            self.qemu.ensure_power_watcher()
+        except Exception:
+            LOG.warning("MacRunner could not check the VM power watcher.", exc_info=True)
 
     def vm_setup_payload(self, full: bool = True, state: dict[str, Any] | None = None) -> dict[str, Any]:
         state = state if state is not None else self.provisioner.status()

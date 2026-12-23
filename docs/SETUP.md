@@ -74,6 +74,8 @@ Then open `http://127.0.0.1:3000/`. Use `--host` / `--port` for another address 
 
 Before setup starts, MacRunner checks free disk space, memory, CPU cores, the accelerator, and 7-Zip. Less than 512 MB free stops setup with a fix. Less than 6 GB free, a large VM memory or core count, or a mismatched accelerator shows a warning in the Local macOS VM card and the setup dialog; warnings do not stop setup. Missing 7-Zip is not a warning on Windows because setup downloads a checked copy automatically during the QEMU step. If that download or check fails, setup stops and shows the error. A verified MSI is reused if unpacking or startup fails, and an interrupted transfer resumes from its partial file when the server supports it. Run `macrunner vm setup-status` to see the same checks as JSON.
 
+On Windows, MacRunner asks Windows to stay awake while setup runs, and releases the request when setup ends. The screen can still turn off. The same sleep block is used while a backup or restore runs and while the VM is running.
+
 The same flow is available on the command line:
 
 ```
@@ -179,6 +181,7 @@ macrunner vm backup remove <id>
 - **Restore** replaces the current macOS disk with the backup. Before it replaces the disk, MacRunner saves the current disk as an automatic safety backup labeled `Before restore <id>`. You can delete that safety backup later. If you cancel a restore, the current disk is not changed and a completed safety backup is kept.
 - The current disk format must match the backup format. MacRunner refuses a restore when they differ.
 - Backups copy the whole disk, so they can be large. Use retention and the storage limit to control disk use, or delete backups you no longer need.
+- **Sleep:** On Windows, a backup or restore keeps the PC awake until it finishes. The running VM also keeps the PC awake until the VM stops. MacRunner releases the power request when none of these is active, and Windows can sleep again. A small background helper watches the VM process and keeps its request even if you close the MacRunner window. The screen can still turn off.
 
 ## 7. Troubleshooting
 
@@ -236,6 +239,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
     macOS.qcow2          the macOS disk (your data)
     setup_state.json     setup progress and recent log lines
     operation.lock       shared VM operation lock for the app and terminal commands
+    power_watch.lock     lock held by the helper that keeps Windows awake while the VM runs
     backups\
       <backup-id>\
         disk.qcow2       copy of the macOS disk

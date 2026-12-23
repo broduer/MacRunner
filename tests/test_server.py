@@ -673,7 +673,8 @@ class FakeQemuLifecycleTests(ServerTestBase):
         finally:
             super().tearDown()
 
-    def test_start_overview_and_stop_fake_qemu(self):
+    @mock.patch("macrunner.power.ensure_process_watcher")
+    def test_start_overview_and_stop_fake_qemu(self, ensure_watcher):
         qdir = self.data_dir / "tools" / "qemu"
         (qdir / "share").mkdir(parents=True, exist_ok=True)
         exe = qdir / provision._qemu_image_name()
@@ -723,12 +724,18 @@ class FakeQemuLifecycleTests(ServerTestBase):
         self.assertEqual(overview["counts"]["apps"], 0)
         state = json.loads((self.data_dir / "vm_state.json").read_text())
         self.assertEqual(state["pid"], pid)
+        self.assertTrue(ensure_watcher.called)
+        self.assertEqual(ensure_watcher.call_args_list[0].args, (pid, "MacRunner macOS VM is running"))
+        self.assertEqual(
+            ensure_watcher.call_args_list[0].kwargs.get("lock_path"), self.data_dir / "vm" / "power_watch.lock"
+        )
         self.assertNotIn("LIFECYCLE-OSK-", state["command"])
         self.assertIn("osk=***", state["command"])
 
         status, _headers, data = self.json_request("POST", "/api/runtime/qemu/start")
         self.assertEqual(status, 200)
         self.assertTrue(data["already_running"])
+        self.assertTrue(ensure_watcher.call_count >= 2)
 
         status, _headers, data = self.json_request("GET", "/api/runtime/qemu/logs")
         self.assertEqual(status, 200)

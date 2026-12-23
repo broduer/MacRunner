@@ -468,6 +468,34 @@ class QemuCommandTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "installer_missing")
         self.assertIn("Prepare macOS VM", ctx.exception.message)
 
+    def test_start_already_running_ensures_power_watcher(self):
+        self.qemu.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.qemu.state_path.write_text(
+            json.dumps({"pid": 4242, "command": "old qemu command", "started_at": "2026-01-01T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch(
+            "macrunner.qemu.is_windows", return_value=False
+        ), mock.patch("macrunner.power.ensure_process_watcher") as ensure:
+            result = self.qemu.start(self.cfg)
+        self.assertTrue(result["already_running"])
+        self.assertEqual(result["pid"], 4242)
+        ensure.assert_called_once_with(
+            4242, "MacRunner macOS VM is running", lock_path=self.root / "vm" / "power_watch.lock"
+        )
+
+    def test_power_supervisor_repairs_watcher_until_vm_exits(self):
+        stop = mock.Mock()
+        stop.wait.side_effect = [False, False, False]
+        lock_path = self.root / "vm" / "power_watch.lock"
+        with mock.patch("macrunner.qemu._pid_is_qemu", side_effect=[True, True, False]), mock.patch(
+            "macrunner.power.ensure_process_watcher"
+        ) as ensure:
+            self.qemu._power_supervise(4242, lock_path, stop)
+        self.assertEqual(ensure.call_count, 2)
+        ensure.assert_called_with(4242, "MacRunner macOS VM is running", lock_path=lock_path)
+        self.assertEqual(stop.wait.call_count, 3)
+
     def test_start_refuses_when_not_set_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

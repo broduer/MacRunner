@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import re
 import shlex
@@ -12,13 +13,16 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from . import power
 from .config import ConfigStore, parse_extra_args
 from .util import AppError, atomic_write_json, is_windows, now_iso, port_free, read_json, truncate
 
+LOG = logging.getLogger("macrunner.qemu")
 QEMU_EXE_NAMES = ("qemu-system-x86_64.exe", "qemu-system-x86_64", "qemu-system-x86_64w.exe")
 OSK_RE = re.compile(r"(osk=)[^,\s]+")
 DEFAULT_SHUTDOWN_TIMEOUT = 30.0
@@ -231,6 +235,10 @@ class QemuManager:
         self.state_path = self.data_dir / "vm_state.json"
         self.logs_dir = self.data_dir / "logs"
         self.log_path = self.logs_dir / "qemu.log"
+        self._power_lock = threading.Lock()
+        self._power_thread: threading.Thread | None = None
+        self._power_stop: threading.Event | None = None
+        self._power_pid: int | None = None
 
     # ---- configuration helpers ----------------------------------------
 
@@ -427,9 +435,78 @@ class QemuManager:
                 code="installer_missing",
             )
 
+    def _power_watch_lock_path(self) -> Path:
+        return self.data_dir / "vm" / "power_watch.lock"
+
+    def ensure_power_watcher(self, pid: int | None = None) -> None:
+        if pid is None:
+            state = self.status()
+            if not state.get("running") or not state.get("pid"):
+                return
+            pid = int(state["pid"])
+        self._ensure_power_watcher(int(pid))
+
+    def _ensure_power_watcher(self, pid: int) -> None:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return
+        lock_path = self._power_watch_lock_path()
+        try:
+            power.ensure_process_watcher(pid, power.VM_REASON, lock_path=lock_path)
+        except Exception:
+            LOG.warning("MacRunner could not start the VM power watcher.", exc_info=True)
+        if not is_windows():
+            return
+        with self._power_lock:
+            thread = self._power_thread
+            if thread is not None and thread.is_alive() and self._power_pid == pid:
+                return
+            if self._power_stop is not None:
+                self._power_stop.set()
+            stop = threading.Event()
+            self._power_stop = stop
+            self._power_pid = pid
+            thread = threading.Thread(
+                target=self._power_supervise,
+                args=(pid, lock_path, stop),
+                name="macrunner-vm-power",
+                daemon=True,
+            )
+            self._power_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                LOG.warning("MacRunner could not start the VM power supervisor.", exc_info=True)
+                self._power_thread = None
+                self._power_pid = None
+                self._power_stop = None
+
+    def _power_supervise(self, pid: int, lock_path: Path, stop: threading.Event) -> None:
+        while not stop.wait(2.0):
+            if not _pid_is_qemu(pid):
+                break
+            try:
+                power.ensure_process_watcher(pid, power.VM_REASON, lock_path=lock_path)
+            except Exception:
+                LOG.warning("MacRunner could not repair the VM power watcher.", exc_info=True)
+        with self._power_lock:
+            if self._power_thread is threading.current_thread():
+                self._power_thread = None
+                self._power_pid = None
+                self._power_stop = None
+
+    def _stop_power_supervisor(self) -> None:
+        with self._power_lock:
+            if self._power_stop is not None:
+                self._power_stop.set()
+            self._power_stop = None
+            self._power_thread = None
+            self._power_pid = None
+
     def start(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         current = self.status(config)
         if current["running"]:
+            if current.get("pid"):
+                self._ensure_power_watcher(int(current["pid"]))
             return {"already_running": True, **current}
         q = self._cfg(config)
         self._validate_for_start(q)
@@ -463,6 +540,7 @@ class QemuManager:
                 log_handle.close()
             except Exception:
                 pass
+        self._ensure_power_watcher(proc.pid)
         state = {
             "pid": proc.pid,
             "started_at": now_iso(),
@@ -538,6 +616,7 @@ class QemuManager:
         shutdown: str,
         timeout_seconds: float,
     ) -> dict[str, Any]:
+        self._stop_power_supervisor()
         return {
             "stopped": True,
             "was_running": was_running,
