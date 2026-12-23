@@ -206,6 +206,10 @@ The **VM disk** card on the Runtime page shows the disk path, format, virtual si
 
 These actions use the same VM operation lock as setup, start, stop, and backups, so they cannot run while the VM is running or another VM action is active.
 
+### Free disk space
+
+Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. MacRunner lists only safe disposable files: the setup download cache, old setup staging, abandoned upload sessions (older than 24 hours), old install staging, old removal trash, and old temporary files. Select the items to remove, or run `macrunner cleanup --clean` (optionally with `--ids tools-cache stale-tmp`). Installed apps, macOS disks, backups, SSH keys, and settings are never listed or removed.
+
 ## 7. Troubleshooting
 
 | Problem | Fix |

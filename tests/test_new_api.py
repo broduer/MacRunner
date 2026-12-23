@@ -290,6 +290,56 @@ class DiskApiTests(ApiTestBase):
         self.assertEqual(status, 409)
         self.assertEqual(data["error"]["code"], "invalid_size")
 
+class StorageApiTests(ApiTestBase):
+    def test_storage_snapshot_and_clean_selected_item(self):
+        cache = self.data_dir / "tools" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "qemu-setup.exe").write_bytes(b"q" * 256)
+        settings = self.data_dir / "config.json"
+        before_settings = settings.read_bytes() if settings.exists() else b""
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        items = {item["id"]: item for item in data["items"]}
+        self.assertIn("tools-cache", items)
+        self.assertEqual(items["tools-cache"]["bytes"], 256)
+        self.assertTrue(items["tools-cache"]["safe_to_remove"])
+        self.assertGreaterEqual(data["total_reclaimable_bytes"], 256)
+
+        status, _headers, result = self.json_request(
+            "POST", "/api/runtime/storage/clean", {"ids": ["tools-cache"]}
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["removed_ids"], ["tools-cache"])
+        self.assertEqual(result["removed_bytes"], 256)
+        self.assertFalse((cache / "qemu-setup.exe").exists())
+        self.assertEqual(settings.read_bytes() if settings.exists() else b"", before_settings)
+        remaining = {item["id"]: item for item in result["snapshot"]["items"]}
+        self.assertNotIn("tools-cache", remaining)
+
+    def test_storage_clean_ignores_unknown_and_path_like_ids(self):
+        protected = self.data_dir / "vm" / "macOS.qcow2"
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_bytes(b"protected disk")
+        cache = self.data_dir / "tools" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "keep.exe").write_bytes(b"cache")
+
+        status, _headers, data = self.json_request("POST", "/api/runtime/storage/clean", {"ids": "tools-cache"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+        status, _headers, data = self.json_request(
+            "POST", "/api/runtime/storage/clean", {"ids": ["../vm/macOS.qcow2", "does-not-exist"]}
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["removed_ids"], [])
+        self.assertEqual(data["removed_bytes"], 0)
+        self.assertEqual(protected.read_bytes(), b"protected disk")
+        self.assertTrue((cache / "keep.exe").is_file())
+        items = {item["id"]: item for item in data["snapshot"]["items"]}
+        self.assertIn("tools-cache", items)
+        self.assertNotIn("vm", items)
+
 
 class TransferApiTests(ApiTestBase):
     def _upload_file(self, data=b"hello"):
@@ -427,6 +477,18 @@ class StaticUiTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertIn(".transfer-progress", css.decode("utf-8"))
 
+    def test_storage_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        text = app_js.decode("utf-8")
+        for marker in ("runtime-storage-host", "clean-storage"):
+            self.assertIn(marker, text)
+        status, _headers, css = self.request("GET", "/static/styles.css")
+        self.assertEqual(status, 200)
+        css_text = css.decode("utf-8")
+        for marker in (".storage-row", ".confirm-list"):
+            self.assertIn(marker, css_text)
+
 
 class CliTests(ApiTestBase):
     def test_cli_disk_commands(self):
@@ -478,6 +540,13 @@ class CliTests(ApiTestBase):
         self.assertIn("send", cli.COMMANDS)
         self.assertIn("receive", cli.COMMANDS)
 
+    def test_cli_cleanup_command(self):
+        parser = cli.build_parser()
+        cleanup = parser.parse_args(["cleanup", "--clean", "--ids", "tools-cache", "stale-tmp", "--json"])
+        self.assertEqual(cleanup.command, "cleanup")
+        self.assertTrue(cleanup.clean)
+        self.assertEqual(cleanup.ids, ["tools-cache", "stale-tmp"])
+        self.assertIn("cleanup", cli.COMMANDS)
 
 if __name__ == "__main__":
     unittest.main()

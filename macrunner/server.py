@@ -33,6 +33,7 @@ from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
+from .storage import StorageManager
 from .transfer import TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
@@ -162,6 +163,7 @@ class AppContext:
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
+        self.storage = StorageManager(self.data_dir, gate=self.vm_gate)
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         try:
@@ -186,6 +188,12 @@ class AppContext:
 
     def backups_payload(self) -> dict[str, Any]:
         return self.backups.snapshot()
+
+    def storage_payload(self) -> dict[str, Any]:
+        return self.storage.snapshot(setup_active=self.provisioner.is_running())
+
+    def clean_storage(self, ids: list[str] | None = None) -> dict[str, Any]:
+        return self.storage.clean(ids, setup_active=self.provisioner.is_running())
 
     def ssh_key_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -651,6 +659,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/vm/disk":
                 self._send_json(200, {"ok": True, "disk": app.disk.info()})
                 return
+            if path == "/api/runtime/storage":
+                self._send_json(200, app.storage_payload())
+                return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
@@ -797,6 +808,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 result = app.disk.resize(body.get("size_gb"))
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, "resize": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/storage/clean":
+                body = self._read_optional_json()
+                ids = body.get("ids")
+                if ids is not None and (not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)):
+                    raise AppError("ids must be a list of cleanup item names.", code="bad_request")
+                result = app.clean_storage(ids)
+                self._send_json(200, result)
                 return
             if path == "/api/transfer/send":
                 body = self._read_json()

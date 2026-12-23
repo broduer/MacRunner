@@ -119,6 +119,11 @@ const state = {
   diskResult: null,
   diskResizeGb: null,
   transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "" },
+  storage: null,
+  storageLoading: false,
+  storageBusy: false,
+  storageError: "",
+  storageSelected: null,
 };
 
 /* ---------- Small helpers ---------- */
@@ -1904,6 +1909,148 @@ async function receiveFile() {
   }
 }
 
+/* ---------- Data folder cleanup ---------- */
+
+function storageSafeIds(snapshot = state.storage) {
+  return (snapshot?.items || []).filter((item) => item.safe_to_remove).map((item) => item.id);
+}
+
+function storageSelectedIds() {
+  const safe = storageSafeIds();
+  if (state.storageSelected === null) return safe;
+  return safe.filter((id) => state.storageSelected.has(id));
+}
+
+function syncStorageSelectionUi() {
+  const selected = storageSelectedIds();
+  const items = state.storage?.items || [];
+  const bytes = items.filter((item) => selected.includes(item.id)).reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  const button = document.getElementById("storage-clean-btn");
+  if (button) {
+    button.disabled = !selected.length || state.storageBusy || state.storageLoading;
+    button.innerHTML = state.storageBusy
+      ? `<span class="spinner"></span>Removing…`
+      : `${icon("trash")}Remove selected${selected.length ? ` (${fmtBytes(bytes)})` : ""}`;
+  }
+}
+
+function storageCardHtml() {
+  const snapshot = state.storage;
+  const items = snapshot?.items || [];
+  const selected = new Set(storageSelectedIds());
+  const loading = state.storageLoading;
+  const busy = state.storageBusy;
+  let body = "";
+  if (state.storageError && !snapshot) {
+    body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.storageError)}</span></div>`;
+  } else if (snapshot === null && loading) {
+    body = `<div class="doctor-loading"><span class="spinner"></span>Scanning the data folder…</div>`;
+  } else if (!items.length) {
+    body = `<div class="backup-empty">${icon("check")}<div><strong>Nothing to clean up.</strong><span>MacRunner did not find old download archives, abandoned uploads, or stale temporary folders.</span></div></div>`;
+  } else {
+    body = `<ul class="backup-list">${items.map((item) => {
+      const disabled = !item.safe_to_remove || busy;
+      const checked = selected.has(item.id) ? "checked" : "";
+      return `
+        <li class="backup-row storage-row">
+          <label class="storage-check"><input type="checkbox" data-storage-id="${esc(item.id)}" ${checked} ${disabled ? "disabled" : ""}><span class="sr-only">Select ${esc(item.label || item.id)}</span></label>
+          <div class="backup-main">
+            <strong>${esc(item.label || item.id)} <span class="tag">${esc(fmtBytes(item.bytes))}</span></strong>
+            <span>${esc(item.description || "")}</span>
+            <span class="storage-reason">${esc(item.reason || "")}</span>
+          </div>
+        </li>`;
+    }).join("")}</ul>`;
+  }
+  const total = Number(snapshot?.total_reclaimable_bytes) || 0;
+  return `
+    <section class="form-card backup-card" id="storage-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Data folder cleanup</h2>
+          <p>Remove old setup downloads, abandoned app uploads, and stale temporary folders. This never touches installed apps, the macOS disk, backups, settings, or SSH keys.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-storage" aria-label="Scan the data folder again" title="Scan again" ${loading || busy ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+          <button class="btn btn-soft btn-sm" type="button" id="storage-clean-btn" data-action="clean-storage" ${!selected.size || busy || loading ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Removing…` : `${icon("trash")}Remove selected${selected.size ? ` (${fmtBytes(Array.from(items).filter((item) => selected.has(item.id)).reduce((sum, item) => sum + (Number(item.bytes) || 0), 0))})` : ""}`}</button>
+        </div>
+      </div>
+      ${snapshot && total > 0 ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Safe to remove: ${esc(fmtBytes(total))}. Items used by a running setup stay disabled.</span></p>` : ""}
+      ${state.storageError && snapshot ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.storageError)}</span></div>` : ""}
+      ${body}
+    </section>`;
+}
+
+function refreshStorageDom(force = false) {
+  const host = document.getElementById("runtime-storage-host");
+  if (!host) return;
+  const snapshot = state.storage;
+  const selected = storageSelectedIds();
+  const sig = JSON.stringify([snapshot, state.storageLoading, state.storageError, state.storageBusy, selected]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = storageCardHtml();
+}
+
+async function loadStorage({ silent = false } = {}) {
+  if (state.storageLoading || state.storageBusy) return;
+  state.storageLoading = true;
+  state.storageError = "";
+  refreshStorageDom(true);
+  try {
+    const data = await api("/api/runtime/storage");
+    state.storage = data;
+    const safe = new Set(storageSafeIds(data));
+    if (state.storageSelected === null) state.storageSelected = safe;
+    else state.storageSelected = new Set(Array.from(state.storageSelected).filter((id) => safe.has(id)));
+  } catch (error) {
+    state.storageError = error.message || "MacRunner could not scan the data folder.";
+    if (!silent) showError(error, "MacRunner could not scan the data folder.");
+  } finally {
+    state.storageLoading = false;
+    refreshStorageDom(true);
+  }
+}
+
+function openCleanStorageDialog() {
+  const ids = storageSelectedIds();
+  if (!ids.length || state.storageBusy) return;
+  const items = (state.storage?.items || []).filter((item) => ids.includes(item.id));
+  const bytes = items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  openModal(
+    modalShell({
+      title: "Remove old MacRunner files?",
+      subtitle: "Installed apps, the macOS disk, backups, settings, and SSH keys are not touched.",
+      size: "modal-sm",
+      body: `<p class="confirm-copy">MacRunner will remove ${items.length} item group${items.length === 1 ? "" : "s"} and free about ${esc(fmtBytes(bytes))}. Old downloads will be fetched again if setup needs them.</p><ul class="confirm-list">${items.map((item) => `<li><strong>${esc(item.label || item.id)}</strong> · ${esc(fmtBytes(item.bytes))}</li>`).join("")}</ul>`,
+      footer: `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button><button class="btn btn-primary" type="button" data-action="confirm-clean-storage">${icon("trash")}Remove files</button>`,
+    }),
+    { type: "confirm", dismissible: true }
+  );
+}
+
+async function cleanStorage() {
+  const ids = storageSelectedIds();
+  if (!ids.length || state.storageBusy) return;
+  closeModal({ force: true });
+  state.storageBusy = true;
+  state.storageError = "";
+  refreshStorageDom(true);
+  try {
+    const data = await api("/api/runtime/storage/clean", { method: "POST", json: { ids } });
+    state.storage = data.snapshot || state.storage;
+    state.storageSelected = new Set(storageSafeIds(state.storage));
+    toast(`Freed ${fmtBytes(data.removed_bytes)} in ${data.removed_files || 0} files.`, "success", 6000);
+  } catch (error) {
+    state.storageError = error.message || "MacRunner could not remove the selected files.";
+    showError(error, "MacRunner could not remove the selected files.");
+  } finally {
+    state.storageBusy = false;
+    refreshStorageDom(true);
+    syncStorageSelectionUi();
+  }
+}
+
 /* ---------- App cards ---------- */
 
 function renderAppActions(app) {
@@ -2608,6 +2755,7 @@ function runtimePageHtml() {
         <div id="runtime-backups-host"></div>
         <div id="runtime-disk-host"></div>
         <div id="runtime-transfer-host"></div>
+        <div id="runtime-storage-host"></div>
         <div id="runtime-form-host">${runtimeFormHtml()}</div>
       </div>
       <aside class="runtime-side" aria-label="Runtime status">
@@ -2833,10 +2981,12 @@ function renderRoute({ preserveFocus = false } = {}) {
     refreshBackupsDom(true);
     refreshDiskDom(true);
     refreshTransferDom(true);
+    refreshStorageDom(true);
     refreshRuntimeLivePanel(true);
     loadSshKey();
     loadBackups({ silent: true });
     loadDisk({ silent: true });
+    loadStorage({ silent: true });
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -2871,6 +3021,7 @@ function syncLive() {
     refreshBackupsDom();
     refreshDiskDom();
     refreshTransferDom();
+    refreshStorageDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -3180,6 +3331,7 @@ async function saveRuntimeSettings({ silent = false, rerender = false } = {}) {
     refreshRuntimeLivePanel(true);
     refreshDiskDom(true);
     refreshTransferDom(true);
+    refreshStorageDom(true);
     syncStage(false);
     if (!silent) toast("Runtime settings saved.", "success");
     loadCommandPreview();
@@ -4316,6 +4468,15 @@ async function handleDocumentClick(event) {
     case "receive-file":
       receiveFile();
       break;
+    case "refresh-storage":
+      loadStorage();
+      break;
+    case "clean-storage":
+      openCleanStorageDialog();
+      break;
+    case "confirm-clean-storage":
+      cleanStorage();
+      break;
     case "refresh-log":
       loadVmLogs();
       break;
@@ -4412,6 +4573,14 @@ function handleDocumentChange(event) {
   }
   if (target.id === "transfer-file-input") {
     handleTransferFileInput(event);
+    return;
+  }
+  if (target.matches?.("input[data-storage-id]")) {
+    if (state.storageSelected === null) state.storageSelected = new Set(storageSafeIds());
+    const id = target.dataset.storageId;
+    if (target.checked) state.storageSelected.add(id);
+    else state.storageSelected.delete(id);
+    syncStorageSelectionUi();
     return;
   }
   if (target.closest?.("#runtime-form")) {

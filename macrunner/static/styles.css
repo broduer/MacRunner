@@ -1048,8 +1048,15 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .disk-resize-row .field { flex: 1 1 190px; max-width: 260px; }
 .disk-resize-row .btn { margin-bottom: 1px; }
 .transfer-progress { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+.storage-row { align-items: flex-start; }
+.storage-check { flex: none; padding-top: 2px; }
+.storage-check input { width: 16px; height: 16px; accent-color: #0a6fe8; cursor: pointer; }
+.storage-check input:disabled { cursor: not-allowed; }
+.storage-reason { color: var(--muted); font-size: 12px; }
 .job-row.is-canceled .job-status-icon { background: #fff4d6; color: #8a5a00; }
 .job-row.is-canceled .job-status { color: #7c5a10; }
+.confirm-list { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.confirm-list li { padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: #f7fafc; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .disk-grid { grid-template-columns: 1fr; }
   .disk-resize-row .field { max-width: none; }

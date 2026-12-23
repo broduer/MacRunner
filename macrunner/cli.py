@@ -31,7 +31,7 @@ from .sshkey import ensure_ssh_key
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
-COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "version")
+COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "cleanup", "version")
 
 
 def _print_error(message: str) -> None:
@@ -331,6 +331,39 @@ def cmd_receive(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     print(f"Saved {result['filename']} ({format_bytes(result.get('size_bytes'))}) to {result['path']}.")
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    context = _context()
+    if args.clean:
+        result = context.clean_storage(args.ids if args.ids else None)
+    else:
+        result = context.storage_payload()
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if not result.get("failed") else 1
+    if args.clean:
+        print(
+            f"Removed {format_bytes(result.get('removed_bytes'))} in {result.get('removed_files', 0)} files "
+            f"({len(result.get('removed_ids') or [])} item groups)."
+        )
+        for failure in result.get("failed") or []:
+            print(f"  Warning: {failure.get('path')}: {failure.get('error')}")
+        snapshot = result.get("snapshot") or {}
+        remaining = int(snapshot.get("total_reclaimable_bytes") or 0)
+        if remaining:
+            print(f"Still reclaimable: {format_bytes(remaining)}.")
+        return 0 if not result.get("failed") else 1
+    items = result.get("items") or []
+    if not items:
+        print("Nothing to clean up. MacRunner data looks tidy.")
+        return 0
+    print(f"Reclaimable: {format_bytes(result.get('total_reclaimable_bytes'))}")
+    for item in items:
+        status = "ready" if item.get("safe_to_remove") else "active"
+        print(f"  {item.get('id'):<18} {format_bytes(item.get('bytes')):>10}  {status:<7}  {item.get('label')}")
+    print("Run `macrunner cleanup --clean` to remove the safe items.")
     return 0
 
 
@@ -764,6 +797,12 @@ def build_parser() -> argparse.ArgumentParser:
     receive.add_argument("--output", "-o", default=None, help="Local file or folder path (default: current folder)")
     receive.add_argument("--json", action="store_true", help="Print JSON")
     receive.set_defaults(func=cmd_receive)
+
+    cleanup = sub.add_parser("cleanup", help="Show or remove old MacRunner caches and temporary files")
+    cleanup.add_argument("--clean", action="store_true", help="Remove safe reclaimable items")
+    cleanup.add_argument("--ids", nargs="*", default=None, help="Limit cleanup to these item ids")
+    cleanup.add_argument("--json", action="store_true", help="Print JSON")
+    cleanup.set_defaults(func=cmd_cleanup)
 
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime")
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)
