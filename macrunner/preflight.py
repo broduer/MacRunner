@@ -29,6 +29,62 @@ CHECK_LABELS = (
 )
 
 
+def format_preflight_report(result: dict[str, Any]) -> str:
+    """Build plain Markdown text that can be pasted into docs/VERIFICATION.md."""
+    target = result.get("target") if isinstance(result.get("target"), dict) else {}
+    mode = str(target.get("mode") or "").strip()
+    host = str(target.get("host") or "").strip()
+    user = str(target.get("user") or "").strip()
+    port = target.get("port")
+    endpoint = f"{user}@{host}" if user and host else host
+    if endpoint and port:
+        endpoint = f"{endpoint}:{port}"
+    target_text = " ".join(part for part in (mode, endpoint) if part) or "Not set"
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    passed = int(summary.get("passed") or 0)
+    failed = int(summary.get("failed") or 0)
+    ok = bool(result.get("ok"))
+    lines = [
+        "## MacRunner readiness report",
+        "",
+        f"- Date: {result.get('generated_at') or 'unknown'}",
+        f"- Target: {target_text}",
+        f"- Result: {'PASS' if ok else 'FAIL'} ({passed} passed, {failed} failed)",
+    ]
+    record = result.get("app") if isinstance(result.get("app"), dict) else None
+    if record and (record.get("name") or record.get("id")):
+        app_name = str(record.get("name") or "").strip()
+        app_id = str(record.get("id") or "").strip()
+        if app_name and app_id:
+            lines.append(f"- App: {app_name} ({app_id})")
+        else:
+            lines.append(f"- App: {app_name or app_id}")
+    lines.append("")
+    checks = result.get("checks") if isinstance(result.get("checks"), list) else []
+    rendered = False
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        rendered = True
+        check_ok = bool(check.get("ok"))
+        label = str(check.get("label") or check.get("id") or "Check").strip()
+        message = str(check.get("message") or "").strip()
+        text = f"{label}: {message}" if message else label
+        lines.append(f"- [{'x' if check_ok else ' '}] {'PASS' if check_ok else 'FAIL'} {text}")
+    if not rendered:
+        for raw_line in result.get("lines") or []:
+            text = str(raw_line or "").strip()
+            if not text:
+                continue
+            status = "PASS" if text.startswith("PASS") else "FAIL" if text.startswith("FAIL") else ""
+            if status:
+                rest = text[len(status) :].lstrip(" :")
+                lines.append(f"- [{'x' if status == 'PASS' else ' '}] {status} {rest}")
+            else:
+                lines.append(f"- {text}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 class PreflightManager:
     """Run connection and install readiness checks, then keep the latest result."""
 
@@ -43,6 +99,8 @@ class PreflightManager:
         data = read_json(self.path, None)
         if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
             return None
+        if not isinstance(data.get("report"), str) or not data["report"].strip():
+            data["report"] = format_preflight_report(data)
         return data
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
@@ -329,6 +387,7 @@ echo "{PREFLIGHT_END}"
         }
         if record:
             result["app"] = {"id": record.get("id") or "", "name": record.get("name") or ""}
+        result["report"] = format_preflight_report(result)
         try:
             atomic_write_json(self.path, result)
         except OSError:

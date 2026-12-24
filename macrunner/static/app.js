@@ -2152,11 +2152,28 @@ function preflightResultHtml() {
   if (!result) {
     return `<p class="backup-note">${icon("info", "icon-sm")}<span>Run a check before an install starts. MacRunner tests the host, SSH login, macOS, disk space, CPU type, and the Applications folder.</span></p>`;
   }
-  const lines = Array.isArray(result.lines) ? result.lines : (result.checks || []).map((check) => check.line || "");
+  const checks = Array.isArray(result.checks) ? result.checks : [];
+  let items = "";
+  if (checks.length) {
+    items = checks.map((check, index) => {
+      const ok = check.status ? check.status === "pass" : Boolean(check.ok);
+      const label = check.label || check.id || `Check ${index + 1}`;
+      const message = check.message || "";
+      return `<li class="preflight-line ${ok ? "is-pass" : "is-fail"}" data-status="${ok ? "pass" : "fail"}"><span class="preflight-badge">${ok ? "PASS" : "FAIL"}</span> <span>${esc(label)}${message ? `: ${esc(message)}` : ""}</span></li>`;
+    }).join("");
+  } else {
+    const lines = Array.isArray(result.lines) ? result.lines : [];
+    items = lines.map((line) => {
+      const text = String(line || "");
+      const ok = text.startsWith("PASS");
+      const rest = text.replace(/^(PASS|FAIL)\s*:?\s*/, "");
+      return `<li class="preflight-line ${ok ? "is-pass" : "is-fail"}" data-status="${ok ? "pass" : "fail"}"><span class="preflight-badge">${ok ? "PASS" : "FAIL"}</span> <span>${esc(rest)}</span></li>`;
+    }).join("");
+  }
   return `
     <div class="preflight-result ${result.ok ? "is-ok" : "is-error"}">
-      <div class="preflight-summary"><strong>${result.ok ? "Mac connection is ready." : "The Mac connection needs attention."}</strong><span>${esc(fmtDateTime(result.generated_at))}</span></div>
-      <ul class="preflight-lines">${lines.map((line) => `<li class="preflight-line ${String(line).startsWith("PASS") ? "is-pass" : "is-fail"}">${esc(line)}</li>`).join("")}</ul>
+      <div class="preflight-summary"><strong>${result.ok ? "Ready: all checks passed." : "Not ready: one or more checks failed."}</strong><span>${esc(fmtDateTime(result.generated_at))}</span></div>
+      <ul class="preflight-lines">${items}</ul>
     </div>`;
 }
 
@@ -2164,20 +2181,36 @@ function preflightCardHtml() {
   const preflight = state.preflight;
   const busy = preflight.running || preflight.loading;
   return `
-    <section class="form-card backup-card" id="preflight-card">
+    <section class="form-card backup-card" id="preflight-card" aria-labelledby="readiness-title">
       <div class="backup-card-head">
         <div>
-          <h2>Mac connection preflight</h2>
-          <p>Check the Mac before an install starts. One result line shows each check and the reason when a check fails.</p>
+          <h2 id="readiness-title">Readiness</h2>
+          <p>Run the same Mac connection checks as <code>macrunner preflight</code>. Each check shows PASS or FAIL with one short line.</p>
         </div>
         <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-sm" type="button" data-action="copy-preflight-report" ${!preflight.result ? "disabled" : ""}>${icon("copy")}Copy report</button>
           <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}Check Mac connection`}</button>
         </div>
       </div>
       ${preflight.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(preflight.error)}</span></div>` : ""}
       ${preflightResultHtml()}
-      <p class="hint">The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
+      <p class="hint">Use <strong>Copy report</strong> to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
     </section>`;
+}
+
+async function copyPreflightReport() {
+  const result = state.preflight?.result;
+  if (!result) {
+    toast("Run a readiness check first.", "warn");
+    return;
+  }
+  const report = typeof result.report === "string" ? result.report : "";
+  if (!report.trim()) {
+    toast("Run a readiness check again to create the report.", "warn");
+    return;
+  }
+  const ok = await copyText(report.endsWith("\n") ? report : `${report}\n`);
+  toast(ok ? "Readiness report copied. Paste it into docs/VERIFICATION.md." : "Copy failed. Run the check again and use Copy report, or open preflight.json.", ok ? "success" : "warn", 5000);
 }
 
 function refreshPreflightDom(force = false) {
@@ -3211,7 +3244,7 @@ function runtimePageHtml() {
     </div>
     <section class="section doctor-section">
       <div class="section-head">
-        <div><h2>Readiness checks</h2><p class="section-sub">Tools, boot files, SSH login, and screen sharing in one place.</p></div>
+        <div><h2>System checks</h2><p class="section-sub">Tools, boot files, SSH login, and screen sharing in one place.</p></div>
         <div class="head-actions"><span class="doctor-summary" id="runtime-doctor-summary">${doctorSummaryHtml(state.doctor)}</span><button class="btn btn-ghost btn-sm" type="button" data-action="refresh-doctor" data-doctor-button ${state.doctorLoading ? "disabled" : ""}>${state.doctorLoading ? `<span class="spinner"></span>Checking…` : `${icon("refresh")}Check again`}</button></div>
       </div>
       <div id="doctor-full">${doctorFullHtml()}</div>
@@ -5392,6 +5425,9 @@ async function handleDocumentClick(event) {
       break;
     case "run-preflight":
       runPreflight();
+      break;
+    case "copy-preflight-report":
+      copyPreflightReport();
       break;
     case "refresh-bundle-preview":
       loadBundlePreview();

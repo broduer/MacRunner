@@ -2,6 +2,7 @@
 
 const MAX_CLIPBOARD_CHARS = 64000;
 const CLIPBOARD_REFRESH_MS = 3000;
+const CLIPBOARD_STALE_MS = 9000;
 const HISTORY_LIMIT = 10;
 const HISTORY_STORAGE_KEY = "macrunner.clipboardHistoryEnabled";
 const OPEN_SHORTCUT_KEY = "x";
@@ -30,10 +31,13 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     tone: "",
     displayText: null,
     refreshedText: null,
+    refresh: { lastSuccessAt: 0, lastError: "" },
     historyEnabled: loadHistoryPreference(),
     history: [],
+    historySelected: -1,
   };
   let refreshTimer = 0;
+  let refreshStatusTimer = 0;
   let refreshGeneration = 0;
   let readSequence = 0;
 
@@ -70,6 +74,66 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     if (panel) panel.dataset.displayClipboardLength = String(cachedClipboard().text.length);
   }
 
+  function formatRefreshAge(ms) {
+    if (!Number.isFinite(ms) || ms < 1000) return "just now";
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 60) return `${seconds}s ago`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ${seconds % 60}s ago`;
+    const hours = Math.floor(minutes / 60);
+    return `${hours}h ${minutes % 60}m ago`;
+  }
+
+  function refreshStatus(now = Date.now()) {
+    const refresh = clipboard.refresh;
+    if (refresh.lastError) {
+      const reason = refresh.lastError.trim().replace(/[.]+$/, "");
+      const lastGood = refresh.lastSuccessAt
+        ? ` Last good refresh ${formatRefreshAge(now - refresh.lastSuccessAt)}.`
+        : "";
+      return { state: "failed", text: `Refresh failed: ${reason}.${lastGood}` };
+    }
+    if (!refresh.lastSuccessAt) {
+      return { state: "idle", text: "Mac clipboard has not refreshed yet." };
+    }
+    const ageMs = Math.max(0, now - refresh.lastSuccessAt);
+    if (ageMs >= CLIPBOARD_STALE_MS) {
+      return { state: "stale", text: `Mac clipboard refresh is stale. Last refreshed ${formatRefreshAge(ageMs)}.` };
+    }
+    return { state: "fresh", text: `Mac clipboard refreshed ${formatRefreshAge(ageMs)}.` };
+  }
+
+  function updateRefreshStatus() {
+    const line = document.getElementById("vnc-clipboard-refresh");
+    if (!line) return;
+    const status = refreshStatus(Date.now());
+    line.textContent = status.text;
+    line.dataset.refreshState = status.state;
+    line.className = `vnc-clipboard-refresh is-${status.state}`;
+  }
+
+  function markRefreshSuccess() {
+    clipboard.refresh.lastSuccessAt = Date.now();
+    clipboard.refresh.lastError = "";
+    updateRefreshStatus();
+  }
+
+  function markRefreshFailure(message) {
+    clipboard.refresh.lastError = String(message || "MacRunner could not refresh the Mac clipboard.").trim() || "MacRunner could not refresh the Mac clipboard.";
+    updateRefreshStatus();
+  }
+
+  function startRefreshStatusTimer() {
+    if (refreshStatusTimer) return;
+    refreshStatusTimer = setInterval(updateRefreshStatus, 1000);
+  }
+
+  function stopRefreshStatusTimer() {
+    if (!refreshStatusTimer) return;
+    clearInterval(refreshStatusTimer);
+    refreshStatusTimer = 0;
+  }
+
   function previewText(text) {
     const chars = [...text.replace(/\s+/g, " ").trim()];
     return chars.length > 90 ? `${chars.slice(0, 90).join("")}…` : chars.join("");
@@ -83,6 +147,9 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     const list = document.getElementById("vnc-clipboard-history-list");
     if (!list) return;
     list.replaceChildren();
+    if (clipboard.historySelected >= clipboard.history.length) {
+      clipboard.historySelected = clipboard.history.length ? clipboard.history.length - 1 : -1;
+    }
     if (!clipboard.history.length) {
       const empty = document.createElement("li");
       empty.className = "vnc-clipboard-history-empty";
@@ -90,23 +157,82 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       list.appendChild(empty);
       return;
     }
+    const activeIndex = clipboard.historySelected >= 0 ? clipboard.historySelected : 0;
     clipboard.history.forEach((text, index) => {
       const item = document.createElement("li");
+      item.className = "vnc-clipboard-history-row";
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "vnc-clipboard-history-item";
+      button.className = `vnc-clipboard-history-item${index === clipboard.historySelected ? " is-selected" : ""}`;
       button.dataset.action = "use-clipboard-history";
       button.dataset.index = String(index);
+      button.tabIndex = index === activeIndex ? 0 : -1;
       button.title = "Put this text in the box";
+      button.setAttribute("aria-label", `Use recent entry ${index + 1}: ${previewText(text)}`);
       button.textContent = previewText(text);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "vnc-clipboard-history-delete";
+      remove.dataset.action = "delete-clipboard-history";
+      remove.dataset.index = String(index);
+      remove.tabIndex = index === activeIndex ? 0 : -1;
+      remove.title = "Delete this entry";
+      remove.setAttribute("aria-label", `Delete recent entry ${index + 1}`);
+      remove.innerHTML = icon("x");
       item.appendChild(button);
+      item.appendChild(remove);
       list.appendChild(item);
     });
+  }
+
+  function focusHistoryItem(index) {
+    const button = document.querySelector(`.vnc-clipboard-history-item[data-index="${index}"]`);
+    if (!button) return;
+    button.focus();
+    button.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function selectHistoryIndex(index) {
+    if (!clipboard.history.length) {
+      clipboard.historySelected = -1;
+      return;
+    }
+    const next = Math.max(0, Math.min(clipboard.history.length - 1, index));
+    clipboard.historySelected = next;
+    renderHistory();
+    focusHistoryItem(next);
+  }
+
+  function useHistoryEntry(index) {
+    const text = Number.isInteger(index) ? clipboard.history[index] : undefined;
+    if (typeof text !== "string") return false;
+    const area = document.getElementById("vnc-clipboard-text");
+    if (area) {
+      area.value = text;
+      area.focus();
+      area.setSelectionRange(text.length, text.length);
+    }
+    setStatus("Put a recent entry in the box.", "info");
+    return true;
+  }
+
+  function deleteHistoryEntry(index, { focusNext = true } = {}) {
+    if (!Number.isInteger(index) || index < 0 || index >= clipboard.history.length) return false;
+    clipboard.history.splice(index, 1);
+    clipboard.historySelected = clipboard.history.length ? Math.min(index, clipboard.history.length - 1) : -1;
+    renderHistory();
+    setStatus("Deleted a recent entry.", "info");
+    if (focusNext) {
+      if (clipboard.history.length) focusHistoryItem(clipboard.historySelected);
+      else document.getElementById("vnc-clipboard-text")?.focus();
+    }
+    return true;
   }
 
   function remember(text) {
     if (!clipboard.historyEnabled || typeof text !== "string" || !text.trim()) return;
     clipboard.history = [text, ...clipboard.history.filter((item) => item !== text)].slice(0, HISTORY_LIMIT);
+    clipboard.historySelected = -1;
     renderHistory();
   }
 
@@ -124,6 +250,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
             </div>
             <button class="btn btn-on-dark btn-icon btn-sm" type="button" data-action="close-vnc-clipboard" aria-label="Close clipboard panel" title="Close clipboard">${icon("x")}</button>
           </div>
+          <p class="vnc-clipboard-refresh" id="vnc-clipboard-refresh" role="status" aria-live="polite" data-refresh-state="idle">Mac clipboard has not refreshed yet.</p>
           <textarea class="vnc-clipboard-text" id="vnc-clipboard-text" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Paste or type text here." aria-label="Clipboard text"></textarea>
           <div class="vnc-clipboard-actions">
             <span class="vnc-clipboard-status" id="vnc-clipboard-status" role="status" aria-live="polite"></span>
@@ -143,7 +270,8 @@ export function createClipboardController({ api, icon, toast, showError, getConn
                 <span>Recent entries on this connection</span>
                 <button class="btn btn-on-dark btn-sm" type="button" data-action="clear-clipboard-history">Clear history</button>
               </div>
-              <ul class="vnc-clipboard-history-list" id="vnc-clipboard-history-list"></ul>
+              <span class="vnc-clipboard-history-hint">Focus a history entry, then use Up and Down to select, Enter to load, and Delete to remove.</span>
+              <ul class="vnc-clipboard-history-list" id="vnc-clipboard-history-list" aria-label="Recent clipboard entries"></ul>
             </div>
           </div>
         </div>`;
@@ -176,6 +304,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       send.innerHTML = clipboard.busy === "send" ? `<span class="spinner"></span>Sending…` : `${icon("arrow")}Send to Mac`;
     }
     renderHistory();
+    updateRefreshStatus();
   }
 
   function stopRefresh() {
@@ -204,35 +333,49 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     const connection = getConnection().rfb;
     if (!connection || getConnection().status !== "connected") return;
     const token = ++readSequence;
+    const isCurrent = () => generation === refreshGeneration && getConnection().rfb === connection;
     try {
       const data = await api("/api/display/clipboard");
-      if (generation !== refreshGeneration || getConnection().rfb !== connection || token !== readSequence) return;
+      if (!isCurrent()) return;
       const text = typeof data?.text === "string" ? data.text : "";
-      if (!incomingProblem(text)) {
-        clipboard.refreshedText = text;
-        syncClipboardCacheDataset();
+      const problem = incomingProblem(text);
+      if (!problem) {
+        if (token === readSequence) {
+          clipboard.refreshedText = text;
+          syncClipboardCacheDataset();
+          markRefreshSuccess();
+        }
+      } else if (token === readSequence) {
+        markRefreshFailure(problem);
       }
-    } catch {
+    } catch (error) {
+      if (isCurrent() && token === readSequence) {
+        markRefreshFailure(error?.message || "MacRunner could not refresh the Mac clipboard.");
+      }
       // Keep the last good clipboard text. The next refresh tries again.
     } finally {
-      if (generation === refreshGeneration && getConnection().rfb === connection) {
-        scheduleRefresh(generation);
-      }
+      if (isCurrent()) scheduleRefresh(generation);
     }
   }
 
   function startRefresh() {
     stopRefresh();
+    clipboard.refresh.lastSuccessAt = 0;
+    clipboard.refresh.lastError = "";
+    updateRefreshStatus();
     scheduleRefresh(refreshGeneration);
   }
 
   function toggle(open = null) {
     clipboard.open = open === null ? !clipboard.open : Boolean(open);
     if (!clipboard.open) {
+      stopRefreshStatusTimer();
       const area = document.getElementById("vnc-clipboard-text");
       if (area) area.value = "";
       clipboard.status = "";
       clipboard.tone = "";
+    } else {
+      startRefreshStatusTimer();
     }
     updateUi();
     if (clipboard.open) document.getElementById("vnc-clipboard-text")?.focus();
@@ -327,17 +470,24 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       if (!isActive()) return;
       const text = typeof data?.text === "string" ? data.text : "";
       if (!text) {
-        if (token === readSequence) clipboard.refreshedText = "";
+        if (token === readSequence) {
+          clipboard.refreshedText = "";
+          markRefreshSuccess();
+        }
         setStatus("The Mac clipboard is empty.", "warn");
         return;
       }
       const problem = incomingProblem(text);
       if (problem) {
+        markRefreshFailure(problem);
         setStatus(problem, "error");
         showError(new Error(problem), problem);
         return;
       }
-      if (token === readSequence) clipboard.refreshedText = text;
+      if (token === readSequence) {
+        clipboard.refreshedText = text;
+        markRefreshSuccess();
+      }
       const area = document.getElementById("vnc-clipboard-text");
       if (area) {
         area.value = text;
@@ -352,6 +502,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         showError(error, "MacRunner could not read the clipboard from the Mac.");
         return;
       }
+      markRefreshFailure(error?.message || "MacRunner could not read the clipboard from the Mac.");
       const fallback = (!error?.status || error.status >= 500) ? cachedClipboard() : { text: "", source: "" };
       if (fallback.text.length > 0) {
         const problem = incomingProblem(fallback.text);
@@ -416,21 +567,17 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     }
     if (action === "clear-clipboard-history") {
       clipboard.history = [];
+      clipboard.historySelected = -1;
+      renderHistory();
       setStatus("Cleared the clipboard history.", "info");
       return true;
     }
+    if (action === "delete-clipboard-history") {
+      deleteHistoryEntry(Number(actionEl?.dataset.index));
+      return true;
+    }
     if (action === "use-clipboard-history") {
-      const index = Number(actionEl?.dataset.index);
-      const text = Number.isInteger(index) ? clipboard.history[index] : undefined;
-      if (typeof text === "string") {
-        const area = document.getElementById("vnc-clipboard-text");
-        if (area) {
-          area.value = text;
-          area.focus();
-          area.setSelectionRange(text.length, text.length);
-        }
-        setStatus("Put a recent entry in the box.", "info");
-      }
+      useHistoryEntry(Number(actionEl?.dataset.index));
       return true;
     }
     return false;
@@ -440,7 +587,10 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     if (target?.id !== "vnc-clipboard-history-enabled") return false;
     clipboard.historyEnabled = Boolean(target.checked);
     saveHistoryPreference(clipboard.historyEnabled);
-    if (!clipboard.historyEnabled) clipboard.history = [];
+    if (!clipboard.historyEnabled) {
+      clipboard.history = [];
+      clipboard.historySelected = -1;
+    }
     renderHistory();
     return true;
   }
@@ -457,6 +607,29 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       event.preventDefault();
       sendToMac();
       return true;
+    }
+    if (clipboard.open && clipboard.historyEnabled && clipboard.history.length && target?.closest?.("#vnc-clipboard-history-list")) {
+      const row = target.closest(".vnc-clipboard-history-row");
+      const itemButton = row?.querySelector(".vnc-clipboard-history-item");
+      const index = Number(itemButton?.dataset.index);
+      const hasIndex = Number.isInteger(index) && index >= 0;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        const base = hasIndex ? index : clipboard.historySelected >= 0 ? clipboard.historySelected : step > 0 ? -1 : clipboard.history.length;
+        selectHistoryIndex(base + step);
+        return true;
+      }
+      if (event.key === "Enter" && target.classList?.contains("vnc-clipboard-history-item")) {
+        event.preventDefault();
+        if (hasIndex) useHistoryEntry(index);
+        return true;
+      }
+      if (event.key === "Delete" && hasIndex) {
+        event.preventDefault();
+        deleteHistoryEntry(index);
+        return true;
+      }
     }
     if (
       !hasModal() &&
@@ -482,13 +655,17 @@ export function createClipboardController({ api, icon, toast, showError, getConn
 
   function reset() {
     stopRefresh();
+    stopRefreshStatusTimer();
     clipboard.open = false;
     clipboard.busy = "";
     clipboard.status = "";
     clipboard.tone = "";
     clipboard.displayText = null;
     clipboard.refreshedText = null;
+    clipboard.refresh.lastSuccessAt = 0;
+    clipboard.refresh.lastError = "";
     clipboard.history = [];
+    clipboard.historySelected = -1;
   }
 
   return {

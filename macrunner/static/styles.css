@@ -385,6 +385,11 @@ img, svg { display: block; }
 .vnc-clipboard-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .vnc-clipboard-head strong { display: block; color: #eaf2fb; font-size: 13px; font-weight: 650; }
 .vnc-clipboard-head span { display: block; margin-top: 2px; color: #9fb8d1; font-size: 12px; line-height: 1.45; }
+.vnc-clipboard-refresh { padding: 6px 9px; border-radius: 9px; border: 1px solid rgba(154, 198, 240, 0.16); background: rgba(4, 14, 26, 0.32); color: #9fb8d1; font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.vnc-clipboard-refresh.is-fresh { border-color: rgba(142, 230, 194, 0.28); color: #8ee6c2; }
+.vnc-clipboard-refresh.is-stale { border-color: rgba(255, 209, 138, 0.32); color: #ffd18a; }
+.vnc-clipboard-refresh.is-failed { border-color: rgba(255, 160, 142, 0.34); color: #ffa08e; }
+.vnc-clipboard-refresh.is-idle { color: #9fb8d1; }
 .vnc-clipboard-text { width: 100%; min-height: 84px; padding: 10px 12px; resize: vertical; border-radius: 11px; border: 1px solid rgba(154, 198, 240, 0.26); background: rgba(4, 14, 26, 0.55); color: #f2f8ff; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; }
 .vnc-clipboard-text::placeholder { color: #7f9ab5; }
 .vnc-clipboard-text:focus { outline: 2px solid rgba(111, 193, 255, 0.55); outline-offset: 1px; border-color: rgba(111, 193, 255, 0.7); }
@@ -400,10 +405,16 @@ img, svg { display: block; }
 .vnc-clipboard-optin input { width: 14px; height: 14px; margin: 0; accent-color: #3b9dff; }
 .vnc-clipboard-history-box[hidden] { display: none; }
 .vnc-clipboard-history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #9fb8d1; font-size: 12px; }
-.vnc-clipboard-history-list { display: flex; flex-direction: column; gap: 5px; max-height: 190px; margin: 0; padding: 0 2px 0 0; list-style: none; overflow-y: auto; }
-.vnc-clipboard-history-item { display: block; width: 100%; padding: 7px 9px; border-radius: 9px; border: 1px solid rgba(154, 198, 240, 0.18); background: rgba(4, 14, 26, 0.4); color: #dcebf9; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.4; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.vnc-clipboard-history-item:hover { border-color: rgba(111, 193, 255, 0.5); background: rgba(111, 193, 255, 0.12); }
-.vnc-clipboard-history-item:focus-visible { outline: 2px solid rgba(111, 193, 255, 0.55); outline-offset: 1px; }
+.vnc-clipboard-history-hint { color: #8ea9c4; font-size: 11.5px; line-height: 1.4; }
+.vnc-clipboard-history-list { display: flex; flex-direction: column; gap: 6px; max-height: 196px; margin: 0; padding: 4px 6px 4px 4px; list-style: none; overflow-y: auto; }
+.vnc-clipboard-history-row { display: flex; align-items: stretch; gap: 5px; min-width: 0; }
+.vnc-clipboard-history-item { display: block; flex: 1 1 auto; min-width: 0; padding: 7px 9px; border-radius: 9px; border: 1px solid rgba(154, 198, 240, 0.18); background: rgba(4, 14, 26, 0.4); color: #dcebf9; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.4; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vnc-clipboard-history-item:hover, .vnc-clipboard-history-item.is-selected { border-color: rgba(111, 193, 255, 0.5); background: rgba(111, 193, 255, 0.12); }
+.vnc-clipboard-history-item:focus, .vnc-clipboard-history-item:focus-visible { outline: 2px solid #b9e1ff; outline-offset: 2px; border-color: rgba(111, 193, 255, 0.8); }
+.vnc-clipboard-history-delete { flex: none; width: 32px; padding: 0; display: grid; place-items: center; border-radius: 9px; border: 1px solid rgba(154, 198, 240, 0.18); background: rgba(4, 14, 26, 0.4); color: #b9d0e6; cursor: pointer; }
+.vnc-clipboard-history-delete .icon { width: 13px; height: 13px; }
+.vnc-clipboard-history-delete:hover { border-color: rgba(255, 160, 142, 0.62); background: rgba(255, 160, 142, 0.13); color: #ffd7cf; }
+.vnc-clipboard-history-delete:focus, .vnc-clipboard-history-delete:focus-visible { outline: 2px solid #b9e1ff; outline-offset: 2px; border-color: rgba(111, 193, 255, 0.8); }
 .vnc-clipboard-history-empty { color: #7f9ab5; font-size: 12px; padding: 2px 0; }
 .stage-card:fullscreen { border-radius: 0; width: 100vw; height: 100vh; padding: 14px; }
 .stage-card:fullscreen .vnc-screen { min-height: 0; }
@@ -1024,6 +1035,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .preflight-line { padding: 7px 9px; border-radius: 9px; background: #fff; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .preflight-line.is-pass { border-color: #c7ecdf; color: #0a6c51; }
 .preflight-line.is-fail { border-color: #f0d4c0; color: #8a3b18; }
+.preflight-badge { display: inline-block; margin-right: 5px; padding: 1px 5px; border-radius: 5px; background: #def6eb; color: #08644b; font-family: var(--font-sans); font-size: 10px; font-weight: 700; letter-spacing: 0.04em; vertical-align: 1px; }
+.preflight-line.is-fail .preflight-badge { background: #fbe3d5; color: #8a3b18; }
 .bundle-file-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff; }
 .bundle-file-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12px; }
 .bundle-file-row:last-child { border-bottom: 0; }
