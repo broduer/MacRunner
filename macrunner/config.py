@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 import re
@@ -343,6 +344,26 @@ class ConfigStore:
                 except ConfigError:
                     self._config = normalize_config({})
             return copy.deepcopy(self._config)
+
+    def load_strict(self) -> dict[str, Any]:
+        """Load saved settings, but report a damaged config file instead of using defaults."""
+        with self._lock:
+            if not self.path.exists():
+                self._config = normalize_config({})
+                return copy.deepcopy(self._config)
+            try:
+                with self.path.open("r", encoding="utf-8") as handle:
+                    stored = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"MacRunner could not read its saved settings: {exc}") from exc
+            if not isinstance(stored, dict):
+                raise ConfigError("MacRunner could not read its saved settings: config.json must be a JSON object.")
+            try:
+                saved = normalize_config(stored)
+            except ConfigError as exc:
+                raise ConfigError(f"MacRunner could not read its saved settings: {exc}") from exc
+            self._config = saved
+            return copy.deepcopy(saved)
 
     def update(
         self,

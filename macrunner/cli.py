@@ -575,18 +575,65 @@ def cmd_verify_windows(args: argparse.Namespace) -> int:
         config: dict[str, Any] | None = None
         config_error = ""
         try:
-            config = context.config_store.load()
+            config = context.config_store.load_strict()
         except Exception as exc:
             config_error = str(exc) or "MacRunner could not read its settings."
-        checks = startup.verify_windows_install(
-            registry=startup.default_registry(),
-            install_dir=getattr(args, "install_dir", None),
-            config=config,
-            config_error=config_error,
-        )
+
+        def set_sign_in(enabled: bool) -> None:
+            current = context.config_store.load_strict()
+            runtime = dict(current.get("runtime") or {}) if isinstance(current, dict) else {}
+            runtime["start_at_sign_in"] = bool(enabled)
+            context.config_store.update({"runtime": runtime})
+
+        registry = startup.default_registry()
+        install_dir = getattr(args, "install_dir", None)
+        if getattr(args, "fix", False):
+            outcome = startup.fix_windows_install(
+                registry=registry,
+                install_dir=install_dir,
+                config=config,
+                config_error=config_error,
+                set_sign_in=set_sign_in,
+            )
+            checks = outcome["checks"]
+            changes = outcome["changes"]
+            error = outcome["error"]
+            root_text = outcome["install_dir"]
+        else:
+            checks = startup.verify_windows_install(
+                registry=registry,
+                install_dir=install_dir,
+                config=config,
+                config_error=config_error,
+            )
+            changes = []
+            error = ""
+            root_text = str(startup.resolve_install_dir(install_dir))
+        ok = all(check.get("ok") for check in checks)
+        payload = {
+            "ok": ok,
+            "install_dir": root_text,
+            "checks": checks,
+            "changes": changes,
+            "changed": bool(changes),
+            "error": error,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0 if ok else 1
+        if getattr(args, "fix", False):
+            if changes:
+                for change in changes:
+                    print(f"FIXED {change.get('label', 'Check')}: {change.get('message', '')}")
+            elif error:
+                print(f"ERROR {error}")
+            elif not ok:
+                print("No changes made because another check still fails.")
+            else:
+                print("No changes needed.")
         for check in checks:
             print(check["line"])
-        return 0 if all(check.get("ok") for check in checks) else 1
+        return 0 if ok else 1
     finally:
         context.close()
 
@@ -1205,6 +1252,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify_windows.add_argument(
         "--install-dir", default=None, help="MacRunner install folder (default: this install folder)"
     )
+    verify_windows.add_argument(
+        "--fix", action="store_true", help="Repair a stale Run key or tray start flag when no other check fails"
+    )
+    verify_windows.add_argument("--json", action="store_true", help="Print the checks as JSON")
     verify_windows.set_defaults(func=cmd_verify_windows)
 
     support_bundle = sub.add_parser(

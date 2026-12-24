@@ -360,12 +360,14 @@ class VerifyWindowsInstallTests(unittest.TestCase):
         (root / ".macrunner-install").write_text(json.dumps(marker), encoding="utf-8")
         return executable
 
-    def _run_cli(self, home: Path, root: Path, registry: FakeStartupRegistry) -> tuple[int, str]:
+    def _run_cli(
+        self, home: Path, root: Path, registry: FakeStartupRegistry, *extra_args: str
+    ) -> tuple[int, str]:
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"MACRUNNER_HOME": str(home)}), mock.patch(
             "macrunner.startup.default_registry", return_value=registry
         ), redirect_stdout(out):
-            code = cli.main(["verify-windows", "--install-dir", str(root)])
+            code = cli.main(["verify-windows", "--install-dir", str(root), *extra_args])
         return code, out.getvalue()
 
     def test_verify_windows_install_passes_all_checks_and_only_reads_the_registry(self):
@@ -527,7 +529,7 @@ class VerifyWindowsInstallTests(unittest.TestCase):
             self.assertIn("sign-in setting is off", lines[2])
 
             fake_context = mock.Mock()
-            fake_context.config_store.load.side_effect = RuntimeError("settings file could not be read")
+            fake_context.config_store.load_strict.side_effect = RuntimeError("settings file could not be read")
             out = io.StringIO()
             with mock.patch("macrunner.cli._context", return_value=fake_context), mock.patch(
                 "macrunner.startup.default_registry", return_value=registry
@@ -541,6 +543,258 @@ class VerifyWindowsInstallTests(unittest.TestCase):
             self.assertIn("FAIL Tray start flag:", lines[2])
             self.assertIn("could not read its settings: settings file could not be read", lines[2])
             fake_context.close.assert_called_once()
+
+    def test_verify_windows_fix_repairs_stale_run_key_and_tray_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            expected = startup.build_tray_command(install_dir=root, executable=executable)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": False}})
+            registry = FakeStartupRegistry(value='"C:\\Old\\MacRunner.pyw" --old')
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 0)
+            lines = output.splitlines()
+            self.assertEqual(
+                lines[:2],
+                [
+                    "FIXED Tray start flag: Turned on Start MacRunner at Windows sign-in.",
+                    f"FIXED Run key: Set the MacRunner Run key command to start from {root}.",
+                ],
+            )
+            self.assertEqual(len(lines), 5)
+            self.assertTrue(all(line.startswith("PASS ") for line in lines[2:]))
+            self.assertEqual(registry.value, expected)
+            writes = [call for call in registry.calls if isinstance(call, tuple)]
+            self.assertEqual(writes, [("write", expected)])
+            self.assertTrue(ConfigStore(home).load()["runtime"]["start_at_sign_in"])
+
+    def test_verify_windows_fix_turns_on_tray_flag_without_rewriting_the_run_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            expected = startup.build_tray_command(install_dir=root, executable=executable)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": False}})
+            registry = FakeStartupRegistry(value=expected)
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 0)
+            lines = output.splitlines()
+            self.assertEqual(lines[0], "FIXED Tray start flag: Turned on Start MacRunner at Windows sign-in.")
+            self.assertNotIn("FIXED Run key:", output)
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(all(line.startswith("PASS ") for line in lines[1:]))
+            self.assertEqual(registry.value, expected)
+            self.assertEqual([call for call in registry.calls if isinstance(call, tuple)], [])
+            self.assertTrue(ConfigStore(home).load()["runtime"]["start_at_sign_in"])
+
+    def test_verify_windows_fix_is_a_no_op_when_all_checks_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            command = startup.build_tray_command(install_dir=root, executable=executable)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry(value=command)
+            config_path = home / "config.json"
+            before = config_path.read_bytes()
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 0)
+            lines = output.splitlines()
+            self.assertEqual(lines[0], "No changes needed.")
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(all(line.startswith("PASS ") for line in lines[1:]))
+            self.assertNotIn("FIXED", output)
+            self.assertEqual(registry.calls, ["read"])
+            self.assertEqual(config_path.read_bytes(), before)
+
+    def test_verify_windows_fix_makes_no_changes_when_the_install_folder_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            self._make_install(root)
+            (root / "MacRunner.pyw").unlink()
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": False}})
+            stale = '"C:\\Old\\MacRunner.pyw" --old'
+            registry = FakeStartupRegistry(value=stale)
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 1)
+            self.assertIn("No changes made because another check still fails.", output)
+            self.assertNotIn("FIXED", output)
+            self.assertIn("FAIL Install folder:", output)
+            self.assertEqual(registry.value, stale)
+            self.assertEqual(registry.calls, ["read"])
+            self.assertEqual([call for call in registry.calls if isinstance(call, tuple)], [])
+            self.assertFalse(ConfigStore(home).load()["runtime"]["start_at_sign_in"])
+
+    def test_verify_windows_fix_makes_no_changes_when_the_settings_file_is_corrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            self._make_install(root)
+            config_path = home / "config.json"
+            corrupt = b'{"runtime": {"start_at_sign_in": true, "ssh": '
+            config_path.write_bytes(corrupt)
+            stale = '"C:\\Old\\MacRunner.pyw" --old'
+            registry = FakeStartupRegistry(value=stale)
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 1)
+            self.assertIn("No changes made because another check still fails.", output)
+            self.assertNotIn("FIXED", output)
+            self.assertIn("FAIL Tray start flag:", output)
+            self.assertIn("could not read its saved settings", output)
+            self.assertEqual(output.count("PASS "), 1)
+            self.assertEqual(registry.calls, ["read"])
+            self.assertEqual(registry.value, stale)
+            self.assertEqual(config_path.read_bytes(), corrupt)
+
+    def test_verify_windows_fix_rolls_back_the_tray_flag_when_the_run_key_write_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            self._make_install(root)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": False}})
+            registry = FakeStartupRegistry(value=None, write_error=OSError("access denied"))
+
+            code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 1)
+            self.assertIn("ERROR access denied", output)
+            self.assertNotIn("FIXED", output)
+            self.assertIn("FAIL Run key:", output)
+            self.assertIn("FAIL Tray start flag:", output)
+            self.assertFalse(ConfigStore(home).load_strict()["runtime"]["start_at_sign_in"])
+            self.assertIsNone(registry.value)
+            self.assertEqual(
+                registry.calls,
+                [
+                    "read",
+                    "read",
+                    ("write", startup.build_tray_command(install_dir=root, executable=str(root / "python.exe"))),
+                ],
+            )
+
+    def test_verify_windows_fix_makes_no_changes_when_saving_the_tray_flag_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            self._make_install(root)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": False}})
+            config_path = home / "config.json"
+            before = config_path.read_bytes()
+            stale = '"C:\\Old\\MacRunner.pyw" --old'
+            registry = FakeStartupRegistry(value=stale)
+
+            with mock.patch.object(ConfigStore, "update", side_effect=OSError("settings are locked")):
+                code, output = self._run_cli(home, root, registry, "--fix")
+
+            self.assertEqual(code, 1)
+            self.assertIn("ERROR settings are locked", output)
+            self.assertNotIn("FIXED", output)
+            self.assertIn("FAIL Run key:", output)
+            self.assertIn("FAIL Tray start flag:", output)
+            self.assertEqual(registry.calls, ["read", "read"])
+            self.assertEqual(registry.value, stale)
+            self.assertEqual(config_path.read_bytes(), before)
+
+    def test_verify_windows_json_shape_for_pass_fail_and_fix(self):
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["verify-windows", "--fix", "--json"])
+        self.assertEqual(parsed.func.__name__, "cmd_verify_windows")
+        self.assertTrue(parsed.fix)
+        self.assertTrue(parsed.json)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            command = startup.build_tray_command(install_dir=root, executable=executable)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry(value=command)
+
+            code, output = self._run_cli(home, root, registry, "--json")
+            self.assertEqual(code, 0)
+            payload = json.loads(output)
+            self.assertEqual(set(payload), {"ok", "install_dir", "checks", "changes", "changed", "error"})
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["install_dir"], str(root))
+            self.assertFalse(payload["changed"])
+            self.assertEqual(payload["changes"], [])
+            self.assertEqual(payload["error"], "")
+            self.assertEqual([check["id"] for check in payload["checks"]], [
+                "run_key",
+                "install_folder",
+                "tray_start_flag",
+            ])
+            for check in payload["checks"]:
+                self.assertEqual(set(check), {"id", "label", "ok", "status", "code", "message", "line"})
+                self.assertTrue(check["ok"])
+                self.assertEqual(check["status"], "pass")
+                self.assertEqual(check["code"], "ok")
+                self.assertTrue(check["line"].startswith("PASS "))
+
+            store.update({"runtime": {"start_at_sign_in": False}})
+            code, output = self._run_cli(home, root, registry, "--json")
+            self.assertEqual(code, 1)
+            failed = json.loads(output)
+            self.assertFalse(failed["ok"])
+            self.assertFalse(failed["changed"])
+            self.assertEqual(failed["changes"], [])
+            tray = failed["checks"][2]
+            self.assertEqual(tray["id"], "tray_start_flag")
+            self.assertFalse(tray["ok"])
+            self.assertEqual(tray["status"], "fail")
+            self.assertEqual(tray["code"], "sign_in_off")
+            self.assertTrue(tray["line"].startswith("FAIL Tray start flag:"))
+
+            code, output = self._run_cli(home, root, registry, "--fix", "--json")
+            self.assertEqual(code, 0)
+            fixed = json.loads(output)
+            self.assertTrue(fixed["ok"])
+            self.assertTrue(fixed["changed"])
+            self.assertEqual(
+                [change["id"] for change in fixed["changes"]],
+                ["tray_start_flag"],
+            )
+            self.assertEqual(fixed["changes"][0]["label"], "Tray start flag")
+            self.assertEqual(len(fixed["changes"]), 1)
+            self.assertTrue(all(check["ok"] for check in fixed["checks"]))
+            self.assertTrue(output.lstrip().startswith("{"))
+            self.assertEqual(output.strip(), json.dumps(fixed, indent=2, ensure_ascii=False))
+            self.assertTrue(ConfigStore(home).load()["runtime"]["start_at_sign_in"])
 
 
 if __name__ == "__main__":
