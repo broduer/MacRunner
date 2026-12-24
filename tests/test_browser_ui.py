@@ -2509,6 +2509,12 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertEqual(link.count(), 1)
         self.assertIn("Open full report", link.inner_text())
         self.assertEqual(link.get_attribute("href"), "#/runtime")
+        button.focus()
+        self.page.wait_for_timeout(6500)
+        self.assertEqual(
+            self.page.evaluate("() => document.activeElement?.dataset?.action || ''"),
+            "recheck-overview-failed",
+        )
 
         self.install_host.preflight_output = self.PREFLIGHT_OUTPUT.replace("VERSION=14.5", "VERSION=15.0")
         button.click()

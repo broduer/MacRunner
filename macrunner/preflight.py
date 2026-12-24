@@ -424,9 +424,10 @@ echo "{PREFLIGHT_END}"
             if not selected_ids:
                 raise AppError("Choose at least one app to recheck.", code="bad_request", status=400)
         if recheck_failed:
-            latest = self.last_result()
+            all_apps_runs = self.all_apps_history()
+            latest = all_apps_runs[0] if all_apps_runs else None
             latest_summary = latest.get("app_summary") if isinstance(latest, dict) else None
-            if not isinstance(latest, dict) or not latest.get("all_apps") or not isinstance(latest_summary, dict):
+            if not isinstance(latest, dict) or not isinstance(latest_summary, dict):
                 raise AppError(
                     "Run Check all apps first, then recheck failed apps.",
                     code="no_all_apps_report",

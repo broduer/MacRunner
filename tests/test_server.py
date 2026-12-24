@@ -2011,6 +2011,55 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         self.assertEqual(status, 400)
         self.assertEqual(data["error"]["code"], "bad_request")
 
+    def test_recheck_failed_api_uses_last_all_apps_run_after_a_single_app_check(self):
+        self._seed_app("abcdef012345", "Good App")
+        self._seed_app("abcdef012346", "Old App", min_macos="15.0")
+        calls: list[str] = []
+
+        def run(script: str, timeout: int = 30) -> CommandResult:
+            calls.append(script)
+            return CommandResult(0, self._probe(), "")
+
+        host = SimpleNamespace(run=run)
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"app_id": "abcdef012345"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["result"]["ok"])
+            self.assertFalse(data["result"].get("all_apps", False))
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"recheck_failed": True}
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(data["error"]["code"], "no_all_apps_report")
+
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"all_apps": True})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(
+                [item["name"] for item in data["result"]["app_summary"]["failures"]], ["Old App"]
+            )
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"app_id": "abcdef012345"}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["result"].get("all_apps", False))
+
+            self.app.library.update_app("abcdef012346", min_macos="13.0")
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"recheck_failed": True}
+            )
+            self.assertEqual(status, 200, data)
+            recheck = data["result"]
+            self.assertTrue(recheck["recheck_failed"])
+            self.assertTrue(recheck["all_apps"])
+            self.assertTrue(recheck["ok"])
+            self.assertEqual(recheck["app_summary"], {"total": 1, "passed": 1, "failed": 0, "failures": []})
+            self.assertEqual(recheck["lines"][8:], ["PASS Old App: fits this Mac."])
+            self.assertEqual(len(calls), 4)
+
     def test_all_apps_recheck_api_runs_only_failed_apps_and_reports_now_passing(self):
         self._seed_app("abcdef012345", "Good App")
         self._seed_app("abcdef012346", "Old App", min_macos="15.0")

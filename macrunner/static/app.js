@@ -2449,7 +2449,7 @@ async function loadPreflight({ silent = false } = {}) {
 }
 
 async function submitPreflight(payload, { label = "", recheck = false } = {}) {
-  if (state.preflight.running) return;
+  if (state.preflight.running) return false;
   state.preflight.running = true;
   state.preflight.error = "";
   refreshPreflightDom(true);
@@ -2461,6 +2461,7 @@ async function submitPreflight(payload, { label = "", recheck = false } = {}) {
     state.preflight.result = data.result || null;
     applyPreflightMeta(data);
     state.preflight.allAppsSelected = state.preflight.result?.all_apps ? 0 : -1;
+    if (state.preflight.result?.all_apps) state.preflight.appId = "";
     const ok = Boolean(state.preflight.result?.ok);
     if (recheck) {
       toast(ok ? "Rechecked failed apps. All passed." : "Rechecked failed apps. Some still fail.", ok ? "success" : "warn", 4500);
@@ -2469,9 +2470,11 @@ async function submitPreflight(payload, { label = "", recheck = false } = {}) {
     }
     await refreshOverview({ silent: true });
     loadBundlePreview({ silent: true });
+    return true;
   } catch (error) {
     state.preflight.error = error.message || failureMessage;
     showError(error, failureMessage);
+    return false;
   } finally {
     state.preflight.running = false;
     refreshPreflightDom(true);
@@ -2485,12 +2488,16 @@ async function runPreflight() {
   await submitPreflight(payload, { label: app ? ` for ${app.name}` : " for all apps" });
 }
 
-async function recheckFailedApps() {
-  if (state.preflight.running || state.preflight.loading) return;
-  const failures = state.preflight?.result?.app_summary?.failures;
-  const ids = (Array.isArray(failures) ? failures : [])
+function preflightFailedIds(result) {
+  const failures = result?.app_summary?.failures;
+  return (Array.isArray(failures) ? failures : [])
     .map((item) => String(item?.id || "").trim())
     .filter(Boolean);
+}
+
+async function recheckFailedApps() {
+  if (state.preflight.running || state.preflight.loading) return;
+  const ids = preflightFailedIds(state.preflight?.result);
   if (!ids.length) {
     toast("There are no failed apps to recheck.", "warn");
     return;
@@ -2868,7 +2875,7 @@ function overviewApps() {
 
 function overviewPreflightSummaryHtml() {
   const latest = state.overview?.preflight?.latest_all_apps;
-  const busy = Boolean(state.overviewRecheckBusy);
+  const busy = Boolean(state.overviewRecheckBusy || state.preflight.running || state.preflight.loading);
   if (!latest || typeof latest !== "object") {
     return `
       <div class="overview-allapps-card is-empty" id="overview-preflight-summary-card">
@@ -2900,41 +2907,33 @@ function overviewPreflightSummaryHtml() {
     </div>`;
 }
 
-function refreshOverviewPreflightSummary() {
+function refreshOverviewPreflightSummary(force = false) {
   const host = document.getElementById("overview-preflight-summary");
-  if (host) host.innerHTML = overviewPreflightSummaryHtml();
+  if (!host) return;
+  const html = overviewPreflightSummaryHtml();
+  if (!force && host.dataset.sig === html) return;
+  host.dataset.sig = html;
+  host.innerHTML = html;
 }
 
 async function recheckFailedFromOverview() {
-  if (state.overviewRecheckBusy) return;
-  const latest = state.overview?.preflight?.latest_all_apps;
-  const failures = latest?.app_summary?.failures;
-  const ids = (Array.isArray(failures) ? failures : [])
-    .map((item) => String(item?.id || "").trim())
-    .filter(Boolean);
+  if (state.overviewRecheckBusy || state.preflight.running || state.preflight.loading) return;
+  const ids = preflightFailedIds(state.overview?.preflight?.latest_all_apps);
   if (!ids.length) {
     toast("There are no failed apps to recheck.", "warn");
     return;
   }
   state.overviewRecheckBusy = true;
+  const startedOnOverview = state.route === "overview";
   refreshOverviewPreflightSummary();
   try {
-    const data = await api("/api/runtime/preflight", { method: "POST", json: { all_apps: true, app_ids: ids } });
-    state.preflight.result = data.result || null;
-    applyPreflightMeta(data);
-    state.preflight.allAppsSelected = state.preflight.result?.all_apps ? 0 : -1;
-    state.preflight.error = "";
-    state.preflight.pendingAllAppsReport = false;
-    const ok = Boolean(state.preflight.result?.ok);
-    toast(ok ? "Rechecked failed apps. All passed." : "Rechecked failed apps. Some still fail.", ok ? "success" : "warn", 4500);
-    await refreshOverview({ silent: true });
+    const done = await submitPreflight({ all_apps: true, app_ids: ids }, { recheck: true });
+    if (done && startedOnOverview && state.route === "overview") {
+      window.location.hash = "#/runtime";
+    }
+  } finally {
     state.overviewRecheckBusy = false;
     refreshOverviewPreflightSummary();
-    window.location.hash = "#/runtime";
-  } catch (error) {
-    state.overviewRecheckBusy = false;
-    refreshOverviewPreflightSummary();
-    showError(error, "MacRunner could not recheck the failed apps.");
   }
 }
 

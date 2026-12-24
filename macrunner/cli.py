@@ -542,7 +542,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         app_name = getattr(args, "app", None)
         if check_recheck and (check_all or app_name):
             raise AppError(
-                "Choose one app, --all, or --recheck-failed, not both.",
+                "Choose one app, --all, or --recheck-failed.",
                 code="bad_request",
                 status=400,
             )
