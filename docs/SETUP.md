@@ -166,6 +166,18 @@ The macOS disk keeps its state between runs. Later starts boot straight into mac
 
 Click **Stop VM** (or run `macrunner vm stop`). MacRunner first asks macOS to shut down cleanly with a power-button event and waits up to 30 seconds for macOS and QEMU to exit. If the VM does not exit in time, MacRunner sends QEMU a quit command, waits up to 3 seconds, and then force-kills QEMU if needed. The forced fallback can add a few more seconds for QEMU control connection timeouts and process exit, so a full stop can take about 40 seconds. macOS can show a shutdown confirmation dialog, or it can ignore the request while the installer or an app is busy; the timeout then ends the wait. Use `macrunner vm stop --timeout SECONDS` (0 to 300) to change the clean-shutdown wait. `--timeout 0` sends the shutdown request and forces the VM to stop at once if it does not exit immediately. A forced stop can lose unsaved work inside macOS, so save your work first. The Stop button on the Runtime page uses the 30-second default.
 
+### Daily-use VM settings (auto-start, auto-connect, stop on exit)
+
+Open **Runtime → On this PC → Daily use** to change three options for the local macOS VM. All three are off by default:
+
+| Setting | Config key | What it does |
+| --- | --- | --- |
+| Start the VM when MacRunner opens | `runtime.auto_start_vm` | Starts the local macOS VM when the MacRunner server starts, if the VM files are ready. If starting fails, MacRunner stays open and prints a warning. |
+| Connect the display automatically | `runtime.auto_connect_display` | When the local VM is running, the browser page opens the display and switches to Overview once. A manual disconnect stays disconnected. Starting the VM again connects the display again. |
+| Stop the VM when MacRunner exits | `runtime.stop_vm_on_exit` | Asks macOS to shut down cleanly when the MacRunner server stops with Ctrl+C or a normal stop signal, then waits up to the usual timeout before forcing the VM to stop. |
+
+Click **Save changes** after you change these options. They apply only to the local macOS VM mode. Auto-start runs when `macrunner serve` or the installed app starts; other CLI commands do not start the VM. Stop-on-exit runs only when the server exits cleanly. A forced kill or a PC power loss cannot run the cleanup, and the uninstaller stops the VM separately or asks you to stop it first. A clean VM stop can take up to about 40 seconds if macOS does not answer the shutdown request.
+
 ### Let MacRunner manage apps inside macOS
 
 Installing and launching apps in the VM uses SSH into `127.0.0.1:2222`, which QEMU forwards to port 22 in macOS. MacRunner logs in with keys only (no password prompt).
@@ -287,10 +299,12 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
 | Setup cannot connect on a restricted network | Set an HTTP proxy in **Runtime → Downloads and proxy** and check the proxy URL, user name, and password. HTTPS downloads use CONNECT through the proxy. Check the bypass list if a download should go direct. If the PC has no Internet access, use **Import VM files** with existing VM files. |
 | Import VM files says files are missing or the disk is not qcow2 | Select a folder that contains `macOS.qcow2` (a qcow2 disk), `OpenCore.img`, `BaseSystem.img`, QEMU, and OVMF firmware, or a MacRunner data folder with `vm\` and `tools\qemu\`. MacRunner does not delete or replace files during import. |
+| Auto-start does not start the VM | Check that **Start the VM when MacRunner opens** is on, the mode is **On this PC**, and VM setup is ready. Read the warning in the MacRunner window or `%LOCALAPPDATA%\MacRunner\logs\server.log`. |
 | A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then click **Get app from Mac** and choose the installed app (or run `macrunner return-app <App>`). A ZIP or `.app` build from the vendor is faster when available. |
 | Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
 | Launch says SSH did not answer within 180 seconds | Wait for macOS to finish booting, then check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct. Click **Test connection** on the Runtime page. |
 | Launch says the VM stopped before SSH became ready | Start the VM again from Runtime or the display, then click **Launch** again. Check the QEMU log if the VM keeps stopping. |
+| The VM did not stop when MacRunner exited | Stop-on-exit runs on a normal server stop, such as Ctrl+C or a stop signal. A forced kill cannot run cleanup. Stop the VM with **Stop VM** or `macrunner vm stop` instead. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files.
 
@@ -311,7 +325,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
 
 ```
 %LOCALAPPDATA%\MacRunner\
-  config.json            settings (including the Apple OSK)
+  config.json            settings (Apple OSK, proxy password, and daily-use options)
   server_state.json      running web server PID, port, and current access key
   vm_state.json          PID of a running QEMU process, while it runs
   apps\                  installed app records and icons

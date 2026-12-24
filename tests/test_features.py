@@ -1975,6 +1975,138 @@ class ServeCliTests(unittest.TestCase):
             self.assertIn("Network access is enabled", out.getvalue())
             self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
 
+    def _serve_args(self):
+        return SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False)
+
+    def _serve_httpd(self):
+        httpd = mock.Mock()
+        httpd.access_key = "run-key"
+        httpd.serve_forever.side_effect = KeyboardInterrupt()
+        return httpd
+
+    def test_cmd_serve_auto_starts_vm_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"auto_start_vm": True}})
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch("signal.signal"), mock.patch.object(
+                RuntimeManager, "start_vm", return_value={"already_running": False}
+            ) as start_vm, mock.patch.object(QemuManager, "status", return_value={"running": False}), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            start_vm.assert_called_once_with()
+            self.assertIn("Started the macOS VM automatically.", out.getvalue())
+            self.assertEqual(err.getvalue(), "")
+
+    def test_cmd_serve_auto_start_handles_running_failure_and_remote_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"auto_start_vm": True}})
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(
+                RuntimeManager, "start_vm", return_value={"already_running": True}
+            ) as start_vm, mock.patch.object(QemuManager, "status", return_value={"running": False}), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            start_vm.assert_called_once_with()
+            self.assertNotIn("Started the macOS VM automatically.", out.getvalue())
+            self.assertEqual(err.getvalue(), "")
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(
+                RuntimeManager, "start_vm", side_effect=AppError("The macOS disk was not found.", code="disk_missing")
+            ) as start_vm, mock.patch.object(QemuManager, "status", return_value={"running": False}), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            start_vm.assert_called_once_with()
+            self.assertIn("could not start the macOS VM automatically", err.getvalue())
+            self.assertIn("The macOS disk was not found.", err.getvalue())
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"mode": "remote", "auto_start_vm": True}})
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(RuntimeManager, "start_vm") as start_vm, redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            start_vm.assert_not_called()
+
+    def test_cmd_serve_stops_vm_on_exit_when_enabled(self):
+        stop_result = {"was_running": True, "shutdown": "clean", "forced": False}
+        for runtime_config, running, stop_result_value, expected in (
+            ({"stop_vm_on_exit": True}, True, stop_result, ("Stopping the macOS VM before MacRunner exits", "shut down cleanly")),
+            ({"stop_vm_on_exit": True}, False, stop_result, ()),
+            ({"stop_vm_on_exit": True}, True, {"was_running": True, "shutdown": "forced", "forced": True}, ("forced the VM to stop",)),
+        ):
+            with self.subTest(runtime_config=runtime_config, running=running, stop_result=stop_result_value):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ConfigStore(Path(tmp)).update({"runtime": runtime_config})
+                    httpd = self._serve_httpd()
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                        cli, "make_server", return_value=httpd
+                    ), mock.patch("signal.signal"), mock.patch.object(QemuManager, "status", return_value={"running": running}), mock.patch.object(
+                        RuntimeManager, "stop_vm", return_value=stop_result_value
+                    ) as stop_vm, redirect_stdout(out), redirect_stderr(err):
+                        code = cli.cmd_serve(self._serve_args())
+                    self.assertEqual(code, 0)
+                    httpd.server_close.assert_called_once()
+                    self.assertFalse((Path(tmp) / "server_state.json").exists())
+                    if running:
+                        stop_vm.assert_called_once_with()
+                    else:
+                        stop_vm.assert_not_called()
+                    for text in expected:
+                        self.assertIn(text, out.getvalue())
+                    self.assertEqual(err.getvalue(), "")
+
+    def test_cmd_serve_stop_on_exit_honors_off_remote_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"stop_vm_on_exit": True}})
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(QemuManager, "status", return_value={"running": True}), mock.patch.object(
+                RuntimeManager, "stop_vm", side_effect=AppError("A VM disk backup is running.", code="vm_busy")
+            ) as stop_vm, redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            stop_vm.assert_called_once_with()
+            self.assertIn("could not stop the macOS VM on exit", err.getvalue())
+            self.assertIn("A VM disk backup is running.", err.getvalue())
+            self.assertFalse((Path(tmp) / "server_state.json").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(QemuManager, "status", return_value={"running": True}), mock.patch.object(
+                RuntimeManager, "stop_vm"
+            ) as stop_vm, redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            stop_vm.assert_not_called()
+            self.assertNotIn("Stopping the macOS VM before MacRunner exits", out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"mode": "remote", "stop_vm_on_exit": True}})
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=self._serve_httpd()
+            ), mock.patch("signal.signal"), mock.patch.object(QemuManager, "status", return_value={"running": True}), mock.patch.object(
+                RuntimeManager, "stop_vm"
+            ) as stop_vm, redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(self._serve_args())
+            self.assertEqual(code, 0)
+            stop_vm.assert_not_called()
+
     def test_cmd_serve_reuses_existing_server_with_access_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "server_state.json"

@@ -133,6 +133,66 @@ def _open_browser(url: str) -> None:
         pass
 
 
+def _lifecycle_config(context: AppContext) -> dict[str, Any] | None:
+    try:
+        cfg = context.config_store.load()
+    except Exception as exc:
+        print(f"Warning: MacRunner could not read its settings: {exc}", file=sys.stderr, flush=True)
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def _auto_start_vm(context: AppContext) -> bool:
+    cfg = _lifecycle_config(context)
+    runtime = cfg.get("runtime") if cfg else None
+    runtime = runtime if isinstance(runtime, dict) else {}
+    if runtime.get("mode", "qemu") != "qemu" or not runtime.get("auto_start_vm"):
+        return False
+    try:
+        result = context.runtime.start_vm()
+    except AppError as exc:
+        print(f"Warning: MacRunner could not start the macOS VM automatically: {exc.message}", file=sys.stderr, flush=True)
+        return False
+    except Exception as exc:
+        print(f"Warning: MacRunner could not start the macOS VM automatically: {exc}", file=sys.stderr, flush=True)
+        return False
+    if isinstance(result, dict) and result.get("already_running"):
+        return False
+    print("Started the macOS VM automatically.", flush=True)
+    return True
+
+
+def _stop_vm_on_exit(context: AppContext) -> bool:
+    cfg = _lifecycle_config(context)
+    runtime = cfg.get("runtime") if cfg else None
+    runtime = runtime if isinstance(runtime, dict) else {}
+    if runtime.get("mode", "qemu") != "qemu" or not runtime.get("stop_vm_on_exit"):
+        return False
+    try:
+        status = context.runtime.qemu.status(cfg)
+    except Exception:
+        status = {}
+    if not isinstance(status, dict) or not status.get("running"):
+        return False
+    print("Stopping the macOS VM before MacRunner exits…", flush=True)
+    try:
+        result = context.runtime.stop_vm()
+    except AppError as exc:
+        print(f"Warning: MacRunner could not stop the macOS VM on exit: {exc.message}", file=sys.stderr, flush=True)
+        return False
+    except Exception as exc:
+        print(f"Warning: MacRunner could not stop the macOS VM on exit: {exc}", file=sys.stderr, flush=True)
+        return False
+    if isinstance(result, dict) and result.get("was_running"):
+        if result.get("forced"):
+            print("macOS did not shut down in time. MacRunner forced the VM to stop.", flush=True)
+        elif result.get("shutdown") == "exited":
+            print("The macOS VM exited before the shutdown request was delivered.", flush=True)
+        else:
+            print("The macOS VM shut down cleanly.", flush=True)
+    return True
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     host = str(getattr(args, "host", "127.0.0.1")).strip()
     port = int(args.port)
@@ -183,6 +243,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if not is_loopback_bind_host(host):
         print("Network access is enabled for this run. Use the same link with this PC's IP address from another device.", flush=True)
     print(f"Data folder: {context.data_dir}", flush=True)
+    _auto_start_vm(context)
     print("Press Ctrl+C to stop MacRunner.", flush=True)
     if not args.no_browser and not os.environ.get("MACRUNNER_NO_BROWSER"):
         timer = threading.Timer(0.5, _open_browser, args=(url,))
@@ -207,6 +268,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\nStopping MacRunner…", flush=True)
     finally:
+        _stop_vm_on_exit(context)
         httpd.server_close()
         current = read_json(state_path, None)
         if isinstance(current, dict) and current.get("pid") == os.getpid():

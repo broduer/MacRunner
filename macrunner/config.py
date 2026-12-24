@@ -28,6 +28,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "runtime": {
         "mode": "qemu",
+        "auto_start_vm": False,
+        "auto_connect_display": False,
+        "stop_vm_on_exit": False,
         "ssh": {
             "host": "",
             "port": 22,
@@ -130,6 +133,12 @@ def _choice(value: Any, field: str, options: tuple[str, ...]) -> str:
     return str(value)
 
 
+def _bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{field} must be true or false.")
+    return value
+
+
 def _host(value: Any, field: str) -> str:
     value = _text(value, field, limit=253)
     if value and not HOST_RE.fullmatch(value):
@@ -208,6 +217,9 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
         raise ConfigError("SSH user contains unsupported characters.")
 
     mode = _choice(runtime_in.get("mode", "qemu"), "Runtime mode", MODES)
+    auto_start_vm = _bool(runtime_in.get("auto_start_vm", False), "Auto-start VM")
+    auto_connect_display = _bool(runtime_in.get("auto_connect_display", False), "Auto-connect display")
+    stop_vm_on_exit = _bool(runtime_in.get("stop_vm_on_exit", False), "Stop VM on exit")
     vnc_port = _int(qemu_in.get("vnc_port", 5905), "VNC display port", 5900, 5999)
     ssh_port = _int(qemu_in.get("ssh_port", 2222), "VM SSH port", 1, 65535)
     qmp_port = _int(qemu_in.get("qmp_port", 4444), "QMP port", 1, 65535)
@@ -229,6 +241,9 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
         "version": 1,
         "runtime": {
             "mode": mode,
+            "auto_start_vm": auto_start_vm,
+            "auto_connect_display": auto_connect_display,
+            "stop_vm_on_exit": stop_vm_on_exit,
             "ssh": {
                 "host": _host(ssh_in.get("host", ""), "Mac host"),
                 "port": _int(ssh_in.get("port", 22), "SSH port", 1, 65535),

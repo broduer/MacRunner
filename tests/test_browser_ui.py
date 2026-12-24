@@ -401,6 +401,37 @@ class BrowserUiTests(BrowserTestBase):
         self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
         self.assert_clean_console()
 
+    def test_daily_use_settings_ui(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#f-auto-start-vm")
+        for selector in ("#f-auto-start-vm", "#f-auto-connect-display", "#f-stop-vm-on-exit"):
+            self.assertFalse(self.page.locator(selector).is_checked(), selector)
+
+        self.page.locator("#f-auto-start-vm").check()
+        self.page.locator("#f-auto-connect-display").check()
+        self.page.locator("#f-stop-vm-on-exit").check()
+        self.page.locator("#save-settings-btn").click()
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Runtime settings saved.')")
+        _wait_until(lambda: self.app.config_store.load()["runtime"]["stop_vm_on_exit"] is True, label="daily settings saved")
+        runtime = self.app.config_store.load()["runtime"]
+        self.assertTrue(runtime["auto_start_vm"])
+        self.assertTrue(runtime["auto_connect_display"])
+        self.assertTrue(runtime["stop_vm_on_exit"])
+        self.page.wait_for_function("() => document.querySelector('#f-auto-start-vm')?.checked === true")
+        self.assertTrue(self.page.locator("#f-auto-connect-display").is_checked())
+        self.assertTrue(self.page.locator("#f-stop-vm-on-exit").is_checked())
+
+        self.page.locator("#f-stop-vm-on-exit").uncheck()
+        self.page.locator("#save-settings-btn").click()
+        _wait_until(lambda: self.app.config_store.load()["runtime"]["stop_vm_on_exit"] is False, label="daily settings updated")
+        runtime = self.app.config_store.load()["runtime"]
+        self.assertTrue(runtime["auto_start_vm"])
+        self.assertTrue(runtime["auto_connect_display"])
+        self.page.wait_for_function("() => document.querySelector('#f-stop-vm-on-exit')?.checked === false")
+        self.assert_clean_console()
+
     def _open_setup_dialog(self):
         self.page.locator('button[data-action="open-vm-setup"]').first.click()
         self.page.wait_for_selector("#modal-root .modal")
@@ -502,6 +533,47 @@ class BrowserUiTests(BrowserTestBase):
         self.page.wait_for_selector('#modal-foot [data-action="start-vm-setup"]')
         self.page.locator('#modal-foot [data-action="close-modal"]').click()
         self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assert_clean_console()
+
+
+class BrowserAutoConnectTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.fake_vnc = FakeVncServer(port_range=(5900, 5999)).start()
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=True)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.config_store.update(
+            {"runtime": {"auto_connect_display": True, "qemu": {"vnc_port": self.fake_vnc.port}}}
+        )
+        self.app.qemu.status = lambda config=None: _qemu_status(running=True)
+        self.host = FakeHost()
+        self.app.runtime.get_host = lambda *args, **kwargs: self.host
+        self.app.runtime.doctor = _fake_doctor
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            fake_vnc = getattr(self, "fake_vnc", None)
+            if fake_vnc is not None:
+                fake_vnc.stop()
+
+    def test_auto_connects_display_once_and_stays_disconnected(self):
+        self.open_app()
+        self.page.wait_for_selector("#vnc-target canvas", timeout=10000)
+        _wait_until(lambda: self.fake_vnc.snapshot()["handshakes"] >= 1, label="auto VNC handshake")
+        self.page.wait_for_function("() => document.getElementById('vnc-connecting')?.hidden === true")
+        self.assertIn("Live screen", self.page.locator("#stage-chip").inner_text())
+        _wait_until(lambda: self.fake_vnc.snapshot()["active_connections"] == 1, label="auto VNC connection")
+
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(lambda: self.fake_vnc.snapshot()["active_connections"] == 0, label="auto VNC manual close")
+        self.page.wait_for_timeout(6500)
+        self.assertEqual(self.fake_vnc.snapshot()["handshakes"], 1)
+        self.assertEqual(self.fake_vnc.snapshot()["active_connections"], 0)
         self.assert_clean_console()
 
 

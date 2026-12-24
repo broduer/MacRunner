@@ -86,6 +86,7 @@ const state = {
   loading: true,
   bootError: null,
   vnc: { status: "idle", rfb: null },
+  autoConnectDone: false,
   stageSig: "",
   library: { query: "", sort: "recent" },
   settingsDirty: false,
@@ -1188,6 +1189,26 @@ async function connectDisplayFromGuide() {
   await refreshOverview({ silent: true });
   syncLive();
   await connectVNC();
+}
+
+async function maybeAutoConnectDisplay() {
+  if (state.autoConnectDone) return;
+  const runtime = state.settings?.runtime;
+  if (!runtime?.auto_connect_display || runtime.mode !== "qemu") return;
+  if (!state.overview?.runtime?.vm?.running) return;
+  if (state.vnc.status !== "idle") {
+    state.autoConnectDone = true;
+    return;
+  }
+  if (state.route !== "overview") {
+    window.location.hash = "#/overview";
+    await sleep(140);
+    if (state.route !== "overview") return;
+  }
+  await refreshOverview({ silent: true });
+  syncLive();
+  await connectVNC({ silent: true });
+  if (state.vnc.status !== "idle") state.autoConnectDone = true;
 }
 
 function runtimeSetupCardHtml() {
@@ -2748,6 +2769,27 @@ function runtimeFormHtml() {
           </div>
         </section>
 
+        <section class="form-card" data-mode-panel="qemu" ${qemuHidden ? "hidden" : ""}>
+          <div class="form-card-head">
+            <h2>Daily use</h2>
+            <p>Choose what MacRunner does when it starts or exits. These options apply to the local macOS VM.</p>
+          </div>
+          <div class="daily-options">
+            <div class="daily-option">
+              <label class="checkbox-field"><input type="checkbox" id="f-auto-start-vm" ${rt.auto_start_vm ? "checked" : ""}><span>Start the VM when MacRunner opens</span></label>
+              <span class="hint">MacRunner starts the local macOS VM when the server starts, if the VM files are ready. If starting fails, MacRunner stays open and shows a warning.</span>
+            </div>
+            <div class="daily-option">
+              <label class="checkbox-field"><input type="checkbox" id="f-auto-connect-display" ${rt.auto_connect_display ? "checked" : ""}><span>Connect the display automatically</span></label>
+              <span class="hint">When the local VM is running, MacRunner opens the display and switches to Overview. A manual disconnect stays disconnected.</span>
+            </div>
+            <div class="daily-option">
+              <label class="checkbox-field"><input type="checkbox" id="f-stop-vm-on-exit" ${rt.stop_vm_on_exit ? "checked" : ""}><span>Stop the VM when MacRunner exits</span></label>
+              <span class="hint">Ask macOS to shut down cleanly when the MacRunner server stops with Ctrl+C or a normal stop signal. A forced kill cannot run this cleanup.</span>
+            </div>
+          </div>
+        </section>
+
         <section class="form-card">
           <div class="form-card-head">
             <h2>Mac login (SSH)</h2>
@@ -3211,17 +3253,17 @@ async function disconnectVNC({ silent = false } = {}) {
   if (wasActive && !silent) toast("Display disconnected.", "info", 2500);
 }
 
-async function connectVNC() {
+async function connectVNC({ silent = false } = {}) {
   if (state.vnc.status !== "idle") return;
   let display;
   try {
     display = await api("/api/display");
   } catch (error) {
-    showError(error, "Could not check the display.");
+    if (!silent) showError(error, "Could not check the display.");
     return;
   }
   if (!display.ready) {
-    toast(display.reason || "The Mac display is not ready yet.", "warn");
+    if (!silent) toast(display.reason || "The Mac display is not ready yet.", "warn");
     await refreshOverview({ silent: true });
     syncLive();
     return;
@@ -3352,6 +3394,9 @@ function collectRuntimeForm() {
     clear_proxy_password: Boolean(document.getElementById("f-clear-proxy-password")?.checked),
     runtime: {
       mode,
+      auto_start_vm: Boolean(document.getElementById("f-auto-start-vm")?.checked),
+      auto_connect_display: Boolean(document.getElementById("f-auto-connect-display")?.checked),
+      stop_vm_on_exit: Boolean(document.getElementById("f-stop-vm-on-exit")?.checked),
       ssh: {
         host: val("f-remote-host").trim(),
         port: val("f-remote-port"),
@@ -3399,11 +3444,13 @@ async function saveRuntimeSettings({ silent = false, rerender = false } = {}) {
   setBusy("save-settings", true);
   syncRuntimeFormButtons();
   let saved = false;
+  const previousAutoConnect = Boolean(state.settings?.runtime?.auto_connect_display);
   try {
     const data = await api("/api/settings", { method: "PUT", json: collectRuntimeForm() });
     state.settings = data;
     state.settingsDirty = false;
     state.formMode = data.runtime.mode;
+    if (!previousAutoConnect && data.runtime?.auto_connect_display) state.autoConnectDone = false;
     saved = true;
     await refreshOverview({ refresh: true, silent: true });
     loadVmSetup({ silent: true });
@@ -3497,6 +3544,10 @@ async function startVm() {
       loadVmLogs();
       loadDoctor({ refresh: true, quiet: true });
     }
+    if (state.settings?.runtime?.auto_connect_display && state.overview?.runtime?.vm?.running) {
+      state.autoConnectDone = false;
+      await maybeAutoConnectDisplay();
+    }
   } catch (error) {
     showError(error, "QEMU could not start.");
   } finally {
@@ -3523,6 +3574,7 @@ async function stopVm() {
     else toast("The macOS VM shut down cleanly.", "success");
     if (state.vnc.status !== "idle") await disconnectVNC({ silent: true });
     await refreshOverview({ silent: true });
+    if (state.settings?.runtime?.auto_connect_display) state.autoConnectDone = false;
     if (state.route === "runtime") {
       loadVmLogs();
       loadDoctor({ refresh: true, quiet: true });
@@ -5312,6 +5364,7 @@ async function poll() {
     if (data) {
       if (state.route === "runtime") await loadSshKey({ force: false });
       syncLive();
+      await maybeAutoConnectDisplay();
     }
   } finally {
     pollInFlight = false;
@@ -5330,6 +5383,7 @@ async function boot() {
   await loadVmSetup({ silent: true });
   state.loading = false;
   renderRoute();
+  await maybeAutoConnectDisplay();
   window.setInterval(poll, 6000);
   window.setTimeout(() => loadDoctor({ quiet: true }), 200);
 }

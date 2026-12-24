@@ -108,6 +108,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(qemu["backup_keep"], 5)
         self.assertEqual(qemu["backup_max_gb"], 0)
         self.assertEqual(cfg["network"], {"proxy_url": "", "proxy_username": "", "proxy_password": "", "no_proxy": ""})
+        self.assertFalse(cfg["runtime"]["auto_start_vm"])
+        self.assertFalse(cfg["runtime"]["auto_connect_display"])
+        self.assertFalse(cfg["runtime"]["stop_vm_on_exit"])
         self.assertEqual(qemu["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertEqual(DEFAULT_CONFIG["runtime"]["qemu"]["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertNotIn("Penryn", DEFAULT_CPU_MODEL)
@@ -168,6 +171,40 @@ class ConfigTests(unittest.TestCase):
             normalize_config({"runtime": {"qemu": {"osk": 12345}}}, cfg)
         with self.assertRaises(ConfigError):
             normalize_config({"runtime": {"qemu": {"osk": "A" * 257}}})
+
+    def test_daily_use_settings(self):
+        cfg = normalize_config(
+            {
+                "runtime": {
+                    "auto_start_vm": True,
+                    "auto_connect_display": True,
+                    "stop_vm_on_exit": True,
+                }
+            }
+        )
+        self.assertTrue(cfg["runtime"]["auto_start_vm"])
+        self.assertTrue(cfg["runtime"]["auto_connect_display"])
+        self.assertTrue(cfg["runtime"]["stop_vm_on_exit"])
+        partial = normalize_config({"runtime": {"auto_connect_display": False}}, cfg)
+        self.assertTrue(partial["runtime"]["auto_start_vm"])
+        self.assertFalse(partial["runtime"]["auto_connect_display"])
+        self.assertTrue(partial["runtime"]["stop_vm_on_exit"])
+        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit"):
+            for value in ("true", 1, 0, None, [], {}):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ConfigError):
+                        normalize_config({"runtime": {field: value}})
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.update({"runtime": {"auto_start_vm": True, "stop_vm_on_exit": True}})
+            stored = store.load()["runtime"]
+            self.assertTrue(stored["auto_start_vm"])
+            self.assertFalse(stored["auto_connect_display"])
+            self.assertTrue(stored["stop_vm_on_exit"])
+            redacted = store.redacted()["runtime"]
+            self.assertTrue(redacted["auto_start_vm"])
+            self.assertTrue(redacted["stop_vm_on_exit"])
+            self.assertNotIn("auto_start_vm_configured", redacted)
 
     def test_proxy_settings_and_redaction(self):
         cfg = normalize_config(

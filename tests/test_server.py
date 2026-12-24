@@ -101,6 +101,9 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"f-proxy-url", body)
         self.assertIn(b"setup-import-path", body)
         self.assertIn(b"import-vm-files", body)
+        self.assertIn(b"f-auto-start-vm", body)
+        self.assertIn(b"f-auto-connect-display", body)
+        self.assertIn(b"f-stop-vm-on-exit", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1162,6 +1165,57 @@ class OfflineImportAndProxyApiTests(ServerTestBase):
             self.assertEqual(data["error"]["code"], "vm_busy")
         finally:
             self.app.vm_gate.release("backup")
+
+
+class DailyUseSettingsApiTests(ServerTestBase):
+    def test_daily_use_settings_defaults_update_and_validation(self):
+        status, _headers, settings = self.json_request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        runtime = settings["runtime"]
+        self.assertFalse(runtime["auto_start_vm"])
+        self.assertFalse(runtime["auto_connect_display"])
+        self.assertFalse(runtime["stop_vm_on_exit"])
+
+        status, _headers, data = self.json_request(
+            "PUT",
+            "/api/settings",
+            {
+                "runtime": {
+                    "auto_start_vm": True,
+                    "auto_connect_display": True,
+                    "stop_vm_on_exit": True,
+                }
+            },
+        )
+        self.assertEqual(status, 200, data)
+        runtime = data["runtime"]
+        self.assertTrue(runtime["auto_start_vm"])
+        self.assertTrue(runtime["auto_connect_display"])
+        self.assertTrue(runtime["stop_vm_on_exit"])
+        stored = self.app.config_store.load()["runtime"]
+        self.assertTrue(stored["auto_start_vm"])
+        self.assertTrue(stored["auto_connect_display"])
+        self.assertTrue(stored["stop_vm_on_exit"])
+
+        status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"auto_connect_display": False}})
+        self.assertEqual(status, 200, data)
+        runtime = data["runtime"]
+        self.assertTrue(runtime["auto_start_vm"])
+        self.assertFalse(runtime["auto_connect_display"])
+        self.assertTrue(runtime["stop_vm_on_exit"])
+
+        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit"):
+            for value in ("yes", 1, None):
+                with self.subTest(field=field, value=value):
+                    status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {field: value}})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(data["error"]["code"], "invalid_settings")
+        stored = self.app.config_store.load()["runtime"]
+        self.assertTrue(stored["auto_start_vm"])
+        self.assertFalse(stored["auto_connect_display"])
+        self.assertTrue(stored["stop_vm_on_exit"])
+
+
 class NewFeatureApiTests(ServerTestBase):
     def _seed_disk(self) -> Path:
         disk = self.data_dir / "vm" / "macOS.qcow2"
