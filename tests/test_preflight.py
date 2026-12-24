@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -42,6 +45,8 @@ def probe_stdout(
     cpu: str = "Apple M2",
     free_kb: int | str = 204800,
     apps: str = "ok",
+    pbcopy: str = "ok",
+    pbpaste: str = "ok",
 ) -> str:
     return (
         f"{PREFLIGHT_MARKER}\n"
@@ -51,6 +56,8 @@ def probe_stdout(
         f"CPU={cpu}\n"
         f"FREE_KB={free_kb}\n"
         f"APPS={apps}\n"
+        f"PBCOPY={pbcopy}\n"
+        f"PBPASTE={pbpaste}\n"
         f"{PREFLIGHT_END}\n"
     )
 
@@ -144,7 +151,7 @@ class PreflightManagerTests(unittest.TestCase):
         result = self._run(host)
 
         self.assertTrue(result["ok"])
-        self.assertEqual(result["summary"], {"passed": 6, "failed": 0})
+        self.assertEqual(result["summary"], {"passed": 8, "failed": 0})
         self.assertEqual(
             result["lines"],
             [
@@ -154,6 +161,8 @@ class PreflightManagerTests(unittest.TestCase):
                 "PASS Free disk space: 200.0 MB free. Test App needs 50.0 MB.",
                 "PASS CPU type: arm64 (Apple M2).",
                 "PASS Applications folder: The app can be saved to ~/Applications/MacRunner.",
+                "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.",
+                "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.",
             ],
         )
         self.assertEqual([check["id"] for check in result["checks"]], [
@@ -163,6 +172,8 @@ class PreflightManagerTests(unittest.TestCase):
             "free_disk",
             "cpu_type",
             "applications_folder",
+            "clipboard_copy",
+            "clipboard_paste",
         ])
         self.assertTrue(all(check["status"] == "pass" for check in result["checks"]))
         self.assertEqual(result["target"]["host"], HOST)
@@ -170,6 +181,9 @@ class PreflightManagerTests(unittest.TestCase):
         self.socket.assert_called_once_with((HOST, 22), timeout=4.0)
         self.assertEqual(host.timeout, 30)
         self.assertIn(f"$HOME/Applications/MacRunner/{APP_ID}", host.script)
+        self.assertIn("command -v pbcopy", host.script)
+        self.assertIn("command -v pbpaste", host.script)
+        self.assertIn("pbpaste >/dev/null 2>&1", host.script)
         saved = json.loads((self.data_dir / "preflight.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, result)
         self.assertEqual(self.manager.last_result(), result)
@@ -189,6 +203,8 @@ class PreflightManagerTests(unittest.TestCase):
                 "PASS Free disk space: 1.0 GB free.",
                 "PASS CPU type: arm64 (Apple M2).",
                 "PASS Applications folder: ~/Applications/MacRunner is writable.",
+                "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.",
+                "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.",
             ],
         )
         self.assertNotIn("$HOME/Applications/MacRunner/", host.script)
@@ -198,8 +214,8 @@ class PreflightManagerTests(unittest.TestCase):
         result = self._run(FakeHost(), None)
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["summary"], {"passed": 0, "failed": 6})
-        self.assertEqual(len(result["lines"]), 6)
+        self.assertEqual(result["summary"], {"passed": 0, "failed": 8})
+        self.assertEqual(len(result["lines"]), 8)
         self.assertTrue(result["lines"][0].startswith(f"FAIL Host reachable: Could not reach {HOST}:22 (Connection refused)."))
         self.assertIn("Remote Login", result["lines"][0])
         for line in result["lines"][1:]:
@@ -215,14 +231,14 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["lines"][0], "FAIL Host reachable: Set a valid Mac host name or IP address in Runtime settings.")
         self.socket.assert_not_called()
-        self.assertEqual(len(result["lines"]), 6)
+        self.assertEqual(len(result["lines"]), 8)
 
     def test_ssh_login_failure_propagates_reason_and_skips_remote_checks(self):
         host = FakeHost(result=CommandResult(255, "", "Permission denied (publickey)."))
         result = self._run(host, None)
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["summary"], {"passed": 1, "failed": 5})
+        self.assertEqual(result["summary"], {"passed": 1, "failed": 7})
         self.assertEqual(result["lines"][1], "FAIL SSH login: SSH login was rejected. Check the user name and add your public key to the Mac's ~/.ssh/authorized_keys file.")
         for line in result["lines"][2:]:
             self.assertRegex(line, r"^FAIL .*: SSH login failed, so this check did not run\.$")
@@ -261,7 +277,7 @@ class PreflightManagerTests(unittest.TestCase):
         result = self._run(host)
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["summary"], {"passed": 2, "failed": 4})
+        self.assertEqual(result["summary"], {"passed": 4, "failed": 4})
         self.assertEqual(
             result["lines"][2],
             "FAIL macOS version: This app needs macOS 13.0 or newer. The connected Mac has macOS 12.0.",
@@ -298,6 +314,70 @@ class PreflightManagerTests(unittest.TestCase):
             "FAIL Applications folder: Could not write to ~/Applications/MacRunner. Check folder permissions and free space.",
         )
 
+    def test_clipboard_checks_report_missing_and_failing_tools(self):
+        cases = (
+            (
+                "missing",
+                "fail",
+                "FAIL Clipboard copy (pbcopy): pbcopy is not available on the Mac.",
+                "FAIL Clipboard paste (pbpaste): pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
+            ),
+            (
+                "ok",
+                "missing",
+                "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.",
+                "FAIL Clipboard paste (pbpaste): pbpaste is not available on the Mac.",
+            ),
+        )
+        for pbcopy, pbpaste, copy_line, paste_line in cases:
+            with self.subTest(pbcopy=pbcopy, pbpaste=pbpaste):
+                host = FakeHost(result=CommandResult(0, probe_stdout(pbcopy=pbcopy, pbpaste=pbpaste), ""))
+                result = self._run(host, None)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["lines"][-2], copy_line)
+                self.assertEqual(result["lines"][-1], paste_line)
+        host = FakeHost(result=CommandResult(0, probe_stdout(pbcopy="missing", pbpaste="fail"), ""))
+        result = self._run(host, None)
+        self.assertEqual(result["summary"], {"passed": 6, "failed": 2})
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "POSIX shell is not available.")
+    def test_probe_script_reports_clipboard_tool_state(self):
+        script = PreflightManager._probe_script("")
+        shell = shutil.which("sh") or "/bin/sh"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+
+        def run_probe() -> dict[str, str]:
+            env = {"PATH": str(bin_dir), "HOME": str(self.root)}
+            proc = subprocess.run(
+                [shell, "-s"],
+                input=script.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            return PreflightManager._parse_probe(proc.stdout.decode("utf-8", "replace")) or {}
+
+        def write_tool(name: str, body: str) -> None:
+            path = bin_dir / name
+            path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            path.chmod(0o755)
+
+        write_tool("pbcopy", "exit 0")
+        write_tool("pbpaste", "exit 0")
+        both = run_probe()
+        self.assertEqual((both.get("PBCOPY"), both.get("PBPASTE")), ("ok", "ok"))
+
+        write_tool("pbpaste", "exit 1")
+        failed = run_probe()
+        self.assertEqual((failed.get("PBCOPY"), failed.get("PBPASTE")), ("ok", "fail"))
+
+        bin_dir.rename(self.root / "bin-unused")
+        bin_dir.mkdir()
+        missing = run_probe()
+        self.assertEqual((missing.get("PBCOPY"), missing.get("PBPASTE")), ("missing", "missing"))
+
     def test_unknown_app_id_is_rejected(self):
         with self.assertRaises(AppError) as caught:
             self.manager.run("deadbeefcafe")
@@ -322,7 +402,9 @@ class PreflightManagerTests(unittest.TestCase):
         output = out.getvalue()
         self.assertIn(f"PASS Host reachable: {HOST}:22 answered.\n", output)
         self.assertIn("PASS Applications folder: The app can be saved to ~/Applications/MacRunner.\n", output)
-        self.assertIn("6 checks passed, 0 failed.\n", output)
+        self.assertIn("PASS Clipboard copy (pbcopy): pbcopy is available over SSH.\n", output)
+        self.assertIn("PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.\n", output)
+        self.assertIn("8 checks passed, 0 failed.\n", output)
 
         self.runtime.host = FakeHost(result=CommandResult(255, "", "Permission denied (publickey)."))
         out = io.StringIO()
@@ -331,7 +413,7 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         payload = json.loads(out.getvalue())
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["summary"]["failed"], 5)
+        self.assertEqual(payload["summary"]["failed"], 7)
         self.assertTrue(payload["lines"][1].startswith("FAIL SSH login:"))
 
     def test_cli_preflight_rejects_unknown_app(self):

@@ -24,6 +24,8 @@ CHECK_LABELS = (
     ("free_disk", "Free disk space"),
     ("cpu_type", "CPU type"),
     ("applications_folder", "Applications folder"),
+    ("clipboard_copy", "Clipboard copy (pbcopy)"),
+    ("clipboard_paste", "Clipboard paste (pbpaste)"),
 )
 
 
@@ -73,6 +75,18 @@ if mkdir -p "$APP_ROOT" 2>/dev/null && PREFLIGHT_TMP=$(mktemp "$APP_ROOT/.macrun
   echo "APPS=ok"
 else
   echo "APPS=fail"
+fi
+if command -v pbcopy >/dev/null 2>&1; then
+  echo "PBCOPY=ok"
+else
+  echo "PBCOPY=missing"
+fi
+if ! command -v pbpaste >/dev/null 2>&1; then
+  echo "PBPASTE=missing"
+elif pbpaste >/dev/null 2>&1; then
+  echo "PBPASTE=ok"
+else
+  echo "PBPASTE=fail"
 fi
 echo "{PREFLIGHT_END}"
 """
@@ -272,6 +286,24 @@ echo "{PREFLIGHT_END}"
                 False,
                 "Could not write to ~/Applications/MacRunner. Check folder permissions and free space.",
             )
+
+        if probe.get("PBCOPY", "").strip() == "ok":
+            add("clipboard_copy", "Clipboard copy (pbcopy)", True, "pbcopy is available over SSH.")
+        else:
+            add("clipboard_copy", "Clipboard copy (pbcopy)", False, "pbcopy is not available on the Mac.")
+
+        pbpaste = probe.get("PBPASTE", "").strip()
+        if pbpaste == "ok":
+            add("clipboard_paste", "Clipboard paste (pbpaste)", True, "pbpaste read the Mac clipboard over SSH.")
+        elif pbpaste == "fail":
+            add(
+                "clipboard_paste",
+                "Clipboard paste (pbpaste)",
+                False,
+                "pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
+            )
+        else:
+            add("clipboard_paste", "Clipboard paste (pbpaste)", False, "pbpaste is not available on the Mac.")
         return self._save_result(checks, target, record)
 
     def _save_result(
