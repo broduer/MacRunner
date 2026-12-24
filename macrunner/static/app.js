@@ -2147,7 +2147,7 @@ async function cleanStorage() {
 
 /* ---------- Preflight, support bundle preview, and install queue ---------- */
 
-function preflightFailureListHtml(appSummary) {
+function preflightFailureListHtml(appSummary, busy = false) {
   const failures = Array.isArray(appSummary?.failures) ? appSummary.failures : [];
   if (!failures.length) return "";
   const rows = failures.map((item) => {
@@ -2155,7 +2155,14 @@ function preflightFailureListHtml(appSummary) {
     const reason = item?.reason || (Array.isArray(item?.reasons) ? item.reasons.join(" ") : "");
     return `<li class="preflight-failure-row"><strong>${esc(name)}</strong>${reason ? `: ${esc(reason)}` : ""}</li>`;
   }).join("");
-  return `<div class="preflight-failures" aria-label="Apps that failed"><strong>Failed apps</strong><ul>${rows}</ul></div>`;
+  return `
+    <div class="preflight-failures" aria-label="Apps that failed">
+      <div class="preflight-failures-head">
+        <strong>Failed apps</strong>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="recheck-preflight-failed" ${busy ? "disabled" : ""}>${icon("refresh")}Recheck failed apps</button>
+      </div>
+      <ul>${rows}</ul>
+    </div>`;
 }
 
 function preflightResultHtml() {
@@ -2195,7 +2202,7 @@ function preflightResultHtml() {
         <span>${esc(fmtDateTime(result.generated_at))}</span>
       </div>
       <ul class="preflight-lines">${items}</ul>
-      ${preflightFailureListHtml(appSummary)}
+      ${preflightFailureListHtml(appSummary, Boolean(state.preflight?.running || state.preflight?.loading))}
     </div>`;
 }
 
@@ -2356,28 +2363,52 @@ async function loadPreflight({ silent = false } = {}) {
   }
 }
 
-async function runPreflight() {
+async function submitPreflight(payload, { label = "", recheck = false } = {}) {
   if (state.preflight.running) return;
-  const app = preflightSelectedApp();
-  const payload = app ? { app_id: app.id } : { all_apps: true };
   state.preflight.running = true;
   state.preflight.error = "";
   refreshPreflightDom(true);
+  const failureMessage = recheck
+    ? "MacRunner could not recheck the failed apps."
+    : "MacRunner could not check the Mac connection.";
   try {
     const data = await api("/api/runtime/preflight", { method: "POST", json: payload });
     state.preflight.result = data.result || null;
     applyPreflightMeta(data);
     const ok = Boolean(state.preflight.result?.ok);
-    const label = app ? ` for ${app.name}` : " for all apps";
-    toast(ok ? `Readiness check passed${label}.` : `Readiness check found a problem${label}.`, ok ? "success" : "warn", 4500);
+    if (recheck) {
+      toast(ok ? "Rechecked failed apps. All passed." : "Rechecked failed apps. Some still fail.", ok ? "success" : "warn", 4500);
+    } else {
+      toast(ok ? `Readiness check passed${label}.` : `Readiness check found a problem${label}.`, ok ? "success" : "warn", 4500);
+    }
     loadBundlePreview({ silent: true });
   } catch (error) {
-    state.preflight.error = error.message || "MacRunner could not check the Mac connection.";
-    showError(error, "MacRunner could not check the Mac connection.");
+    state.preflight.error = error.message || failureMessage;
+    showError(error, failureMessage);
   } finally {
     state.preflight.running = false;
     refreshPreflightDom(true);
   }
+}
+
+async function runPreflight() {
+  if (state.preflight.running) return;
+  const app = preflightSelectedApp();
+  const payload = app ? { app_id: app.id } : { all_apps: true };
+  await submitPreflight(payload, { label: app ? ` for ${app.name}` : " for all apps" });
+}
+
+async function recheckFailedApps() {
+  if (state.preflight.running || state.preflight.loading) return;
+  const failures = state.preflight?.result?.app_summary?.failures;
+  const ids = (Array.isArray(failures) ? failures : [])
+    .map((item) => String(item?.id || "").trim())
+    .filter(Boolean);
+  if (!ids.length) {
+    toast("There are no failed apps to recheck.", "warn");
+    return;
+  }
+  await submitPreflight({ all_apps: true, app_ids: ids }, { recheck: true });
 }
 
 function bundlePreviewCardHtml() {
@@ -5561,6 +5592,9 @@ async function handleDocumentClick(event) {
       break;
     case "run-preflight":
       runPreflight();
+      break;
+    case "recheck-preflight-failed":
+      recheckFailedApps();
       break;
     case "copy-preflight-report":
       copyPreflightReport();

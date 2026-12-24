@@ -926,9 +926,27 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 all_apps = body.get("all_apps", False)
                 if not isinstance(all_apps, bool):
                     raise AppError("all_apps must be true or false.", code="bad_request")
-                if all_apps and app_id:
+                recheck_failed = body.get("recheck_failed", False)
+                if not isinstance(recheck_failed, bool):
+                    raise AppError("recheck_failed must be true or false.", code="bad_request")
+                app_ids = body.get("app_ids") if "app_ids" in body else None
+                if app_ids is not None:
+                    if not isinstance(app_ids, list) or any(not isinstance(item, str) for item in app_ids):
+                        raise AppError("app_ids must be a list of app id text.", code="bad_request")
+                    if "all_apps" in body and not all_apps:
+                        raise AppError("all_apps must be true with app_ids.", code="bad_request")
+                if recheck_failed and app_ids is not None:
+                    raise AppError("Choose recheck_failed or app_ids, not both.", code="bad_request")
+                if recheck_failed and "all_apps" in body and not all_apps:
+                    raise AppError("all_apps must be true with recheck_failed.", code="bad_request")
+                if app_id and (all_apps or app_ids is not None or recheck_failed):
                     raise AppError("Choose one app or all apps, not both.", code="bad_request")
-                result = app.preflight.run(app_id if app_id else None, all_apps=all_apps)
+                result = app.preflight.run(
+                    app_id if app_id else None,
+                    all_apps=all_apps,
+                    app_ids=app_ids,
+                    recheck_failed=recheck_failed,
+                )
                 self._send_json(
                     200,
                     {

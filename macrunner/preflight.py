@@ -105,6 +105,115 @@ def format_preflight_report(result: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def evaluate_app_limits(record: dict[str, Any], probe: dict[str, str]) -> dict[str, Any]:
+    """Evaluate one app's limits against one Mac probe. The single app check and All apps use this."""
+    app_id = str(record.get("id") or "").strip()
+    name = str(record.get("name") or record.get("bundle_name") or app_id or "App").strip()
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    macos_version = probe.get("VERSION", "").strip()
+    minimum = str(record.get("min_macos") or "").strip()
+    macos: dict[str, Any] = {"ok": True, "reason": "", "message": "", "minimum": minimum, "version": macos_version}
+    if not macos_version:
+        macos.update({"ok": False, "reason": "Could not read the macOS version.", "message": "Could not read the macOS version."})
+    elif minimum:
+        compatibility = app_macos_compatibility(minimum, macos_version)
+        if not compatibility["compatible"]:
+            reason = str(compatibility.get("message") or f"This app needs macOS {minimum} or newer.")
+            macos.update({"ok": False, "reason": reason, "message": reason})
+        else:
+            macos["message"] = f"macOS {macos_version} meets the app requirement (macOS {minimum} or newer)."
+    else:
+        macos["message"] = f"macOS {macos_version}."
+    if not macos["ok"]:
+        reasons.append(macos["reason"])
+
+    free_kb_text = probe.get("FREE_KB", "").strip()
+    try:
+        free_bytes = max(0, int(free_kb_text) * 1024)
+    except (TypeError, ValueError):
+        free_bytes = -1
+    try:
+        app_size = max(0, int(record.get("size_bytes") or 0))
+    except (TypeError, ValueError):
+        app_size = 0
+    disk: dict[str, Any] = {
+        "ok": True,
+        "reason": "",
+        "message": "",
+        "app_size": app_size,
+        "free_bytes": free_bytes,
+    }
+    if free_bytes < 0:
+        disk.update(
+            {
+                "ok": False,
+                "reason": "Could not read free disk space on the Mac.",
+                "message": "Could not read free disk space on the Mac.",
+            }
+        )
+    else:
+        free_text = format_bytes(free_bytes)
+        if app_size > 0 and app_size > free_bytes:
+            reason = f"This app needs {format_bytes(app_size)} free. The Mac has {free_text} free."
+            disk.update({"ok": False, "reason": reason, "message": reason})
+        elif app_size > 0:
+            disk["message"] = f"{free_text} free. {name} needs {format_bytes(app_size)}."
+        else:
+            disk["message"] = f"{free_text} free."
+    if not disk["ok"]:
+        reasons.append(disk["reason"])
+
+    arch = probe.get("ARCH", "").strip()
+    brand = probe.get("CPU", "").strip()
+    cpu_desc = arch + (f" ({brand})" if brand else "")
+    cpu: dict[str, Any] = {
+        "ok": True,
+        "reason": "",
+        "warning": "",
+        "message": "",
+        "cpu_desc": cpu_desc,
+        "arch": arch,
+        "brand": brand,
+    }
+    if not arch:
+        cpu.update({"ok": False, "reason": "Could not read the CPU type.", "message": "Could not read the CPU type."})
+    else:
+        cpu["message"] = f"{cpu_desc}."
+        architectures = record.get("architectures") or []
+        if architectures:
+            compatibility = app_arch_compatibility(architectures, arch)
+            if not compatibility["compatible"]:
+                reason = str(compatibility.get("message") or "The CPU type does not fit this app.")
+                cpu.update({"ok": False, "reason": reason, "message": reason})
+            elif compatibility.get("message"):
+                warning = str(compatibility["message"])
+                cpu["warning"] = warning
+                cpu["message"] = f"{cpu_desc}. {warning}"
+                warnings.append(warning)
+    if not cpu["ok"]:
+        reasons.append(cpu["reason"])
+
+    if reasons:
+        message = " ".join(reasons)
+    else:
+        message = "fits this Mac."
+        if warnings:
+            message = f"fits this Mac. {warnings[0]}"
+    return {
+        "app_id": app_id,
+        "name": name,
+        "ok": not reasons,
+        "reasons": reasons,
+        "warnings": warnings,
+        "message": message,
+        "macos": macos,
+        "disk": disk,
+        "cpu": cpu,
+    }
+
+
 class PreflightManager:
     """Run connection and install readiness checks, then keep the latest result."""
 
@@ -189,54 +298,17 @@ class PreflightManager:
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         app_id = str(record.get("id") or "").strip()
         name = str(record.get("name") or record.get("bundle_name") or app_id or "App").strip()
-        reasons: list[str] = []
-        warnings: list[str] = []
         if unavailable_reason:
-            reasons.append(unavailable_reason)
+            limits = {
+                "ok": False,
+                "reasons": [unavailable_reason],
+                "message": unavailable_reason,
+            }
         else:
-            macos_version = probe.get("VERSION", "").strip()
-            minimum = str(record.get("min_macos") or "").strip()
-            if minimum:
-                if not macos_version:
-                    reasons.append("MacRunner could not read the macOS version.")
-                else:
-                    compatibility = app_macos_compatibility(minimum, macos_version)
-                    if not compatibility["compatible"]:
-                        reasons.append(str(compatibility.get("message") or f"This app needs macOS {minimum} or newer."))
-            free_kb_text = probe.get("FREE_KB", "").strip()
-            try:
-                free_bytes = max(0, int(free_kb_text) * 1024)
-            except (TypeError, ValueError):
-                free_bytes = -1
-            try:
-                app_size = max(0, int(record.get("size_bytes") or 0))
-            except (TypeError, ValueError):
-                app_size = 0
-            if app_size > 0:
-                if free_bytes < 0:
-                    reasons.append("MacRunner could not read free disk space.")
-                elif app_size > free_bytes:
-                    reasons.append(
-                        f"This app needs {format_bytes(app_size)} free. The Mac has {format_bytes(free_bytes)} free."
-                    )
-            arch = probe.get("ARCH", "").strip()
-            architectures = record.get("architectures") or []
-            if architectures:
-                if not arch:
-                    reasons.append("MacRunner could not read the CPU type.")
-                else:
-                    compatibility = app_arch_compatibility(architectures, arch)
-                    if not compatibility["compatible"]:
-                        reasons.append(str(compatibility.get("message") or "The CPU type does not fit this app."))
-                    elif compatibility.get("message"):
-                        warnings.append(str(compatibility["message"]))
+            limits = evaluate_app_limits(record, probe)
+        reasons = list(limits["reasons"])
+        message = str(limits["message"])
         ok = not reasons
-        if ok:
-            message = "fits this Mac."
-            if warnings:
-                message = f"fits this Mac. {warnings[0]}"
-        else:
-            message = " ".join(reasons)
         check = {
             "id": f"app_{app_id}",
             "app_id": app_id,
@@ -303,10 +375,75 @@ echo "{PREFLIGHT_END}"
                 data[key.strip()] = value.strip()
         return data if ended else None
 
-    def run(self, app_id: str | None = None, *, all_apps: bool = False) -> dict[str, Any]:
-        if all_apps and app_id not in (None, ""):
+    def run(
+        self,
+        app_id: str | None = None,
+        *,
+        all_apps: bool = False,
+        app_ids: list[str] | None = None,
+        recheck_failed: bool = False,
+    ) -> dict[str, Any]:
+        if recheck_failed and app_ids is not None:
+            raise AppError("Choose failed apps or app_ids, not both.", code="bad_request", status=400)
+        if app_id not in (None, "") and (all_apps or app_ids is not None or recheck_failed):
             raise AppError("Choose one app or all apps, not both.", code="bad_request", status=400)
+        selected_ids: list[str] | None = None
+        if app_ids is not None:
+            if isinstance(app_ids, (str, bytes)) or not isinstance(app_ids, (list, tuple)):
+                raise AppError("app_ids must be a list of app ids.", code="bad_request", status=400)
+            selected_ids = []
+            for raw_id in app_ids:
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    raise AppError("app_ids must contain app id text.", code="bad_request", status=400)
+                cleaned = raw_id.strip()
+                if cleaned not in selected_ids:
+                    selected_ids.append(cleaned)
+            if not selected_ids:
+                raise AppError("Choose at least one app to recheck.", code="bad_request", status=400)
+        if recheck_failed:
+            latest = self.last_result()
+            latest_summary = latest.get("app_summary") if isinstance(latest, dict) else None
+            if not isinstance(latest, dict) or not latest.get("all_apps") or not isinstance(latest_summary, dict):
+                raise AppError(
+                    "Run Check all apps first, then recheck failed apps.",
+                    code="no_all_apps_report",
+                    status=409,
+                )
+            selected_ids = []
+            for failure in latest_summary.get("failures") or []:
+                if not isinstance(failure, dict):
+                    continue
+                failed_id = str(failure.get("id") or "").strip()
+                if failed_id and failed_id not in selected_ids:
+                    selected_ids.append(failed_id)
+            if not selected_ids:
+                raise AppError(
+                    "The last All apps report has no failed apps to recheck.",
+                    code="no_failed_apps",
+                    status=409,
+                )
+        recheck = bool(recheck_failed or app_ids is not None)
+        all_apps = bool(all_apps or selected_ids is not None)
         all_records = self._all_app_records() if all_apps else []
+        if selected_ids is not None:
+            by_id = {str(item.get("id") or ""): item for item in all_records}
+            if recheck_failed:
+                all_records = [item for item in all_records if str(item.get("id") or "") in set(selected_ids)]
+                if not all_records:
+                    raise AppError(
+                        "The failed apps are no longer in the library.",
+                        code="app_not_found",
+                        status=404,
+                    )
+            else:
+                missing = [item for item in selected_ids if item not in by_id]
+                if missing:
+                    raise AppError(
+                        f"These apps are not in the library: {', '.join(missing)}.",
+                        code="app_not_found",
+                        status=404,
+                    )
+                all_records = [by_id[item] for item in selected_ids]
         record = None if all_apps else self._resolve_app(app_id)
         target_app_id = str(record.get("id") or "") if record else ""
         app_name = str(record.get("name") or record.get("bundle_name") or "the app") if record else ""
@@ -351,7 +488,14 @@ echo "{PREFLIGHT_END}"
                     "failed": len(failures),
                     "failures": failures,
                 }
-            return self._save_result(checks, target, record, all_apps=all_apps, app_summary=app_summary)
+            return self._save_result(
+                checks,
+                target,
+                record,
+                all_apps=all_apps,
+                app_summary=app_summary,
+                recheck_failed=recheck,
+            )
 
         reachable = False
         reach_error = ""
@@ -422,73 +566,35 @@ echo "{PREFLIGHT_END}"
                 add(check_id, label, False, skip_reason)
             return finish("The Mac could not be checked, so this app did not run.")
 
-        macos_version = probe.get("VERSION", "").strip()
-        if not macos_version:
-            add("macos_version", "macOS version", False, "Could not read the macOS version.")
-        elif record:
-            minimum = str(record.get("min_macos") or "").strip()
-            compatibility = app_macos_compatibility(minimum, macos_version)
-            if not compatibility["compatible"]:
-                add("macos_version", "macOS version", False, compatibility["message"])
-            elif minimum:
-                add(
-                    "macos_version",
-                    "macOS version",
-                    True,
-                    f"macOS {macos_version} meets the app requirement (macOS {minimum} or newer).",
-                )
+        limits = evaluate_app_limits(record, probe) if record else None
+        if limits is not None:
+            add("macos_version", "macOS version", limits["macos"]["ok"], limits["macos"]["message"])
+            add("free_disk", "Free disk space", limits["disk"]["ok"], limits["disk"]["message"])
+            add("cpu_type", "CPU type", limits["cpu"]["ok"], limits["cpu"]["message"])
+        else:
+            macos_version = probe.get("VERSION", "").strip()
+            if not macos_version:
+                add("macos_version", "macOS version", False, "Could not read the macOS version.")
             else:
                 add("macos_version", "macOS version", True, f"macOS {macos_version}.")
-        else:
-            add("macos_version", "macOS version", True, f"macOS {macos_version}.")
 
-        free_kb_text = probe.get("FREE_KB", "").strip()
-        try:
-            free_bytes = max(0, int(free_kb_text) * 1024)
-        except (TypeError, ValueError):
-            free_bytes = -1
-        if free_bytes < 0:
-            add("free_disk", "Free disk space", False, "Could not read free disk space on the Mac.")
-        else:
-            free_text = format_bytes(free_bytes)
-            app_size = 0
-            if record:
-                try:
-                    app_size = max(0, int(record.get("size_bytes") or 0))
-                except (TypeError, ValueError):
-                    app_size = 0
-            if record and app_size > free_bytes:
-                add(
-                    "free_disk",
-                    "Free disk space",
-                    False,
-                    f"{free_text} free, but {app_name} needs {format_bytes(app_size)}.",
-                )
-            elif record and app_size > 0:
-                add(
-                    "free_disk",
-                    "Free disk space",
-                    True,
-                    f"{free_text} free. {app_name} needs {format_bytes(app_size)}.",
-                )
+            free_kb_text = probe.get("FREE_KB", "").strip()
+            try:
+                free_bytes = max(0, int(free_kb_text) * 1024)
+            except (TypeError, ValueError):
+                free_bytes = -1
+            if free_bytes < 0:
+                add("free_disk", "Free disk space", False, "Could not read free disk space on the Mac.")
             else:
-                add("free_disk", "Free disk space", True, f"{free_text} free.")
+                add("free_disk", "Free disk space", True, f"{format_bytes(free_bytes)} free.")
 
-        arch = probe.get("ARCH", "").strip()
-        brand = probe.get("CPU", "").strip()
-        cpu_desc = arch + (f" ({brand})" if brand else "")
-        if not arch:
-            add("cpu_type", "CPU type", False, "Could not read the CPU type.")
-        elif record:
-            compatibility = app_arch_compatibility(record.get("architectures") or [], arch)
-            if not compatibility["compatible"]:
-                add("cpu_type", "CPU type", False, f"{cpu_desc}. {compatibility['message']}")
-            elif compatibility.get("message"):
-                add("cpu_type", "CPU type", True, f"{cpu_desc}. {compatibility['message']}")
+            arch = probe.get("ARCH", "").strip()
+            brand = probe.get("CPU", "").strip()
+            cpu_desc = arch + (f" ({brand})" if brand else "")
+            if not arch:
+                add("cpu_type", "CPU type", False, "Could not read the CPU type.")
             else:
                 add("cpu_type", "CPU type", True, f"{cpu_desc}.")
-        else:
-            add("cpu_type", "CPU type", True, f"{cpu_desc}.")
 
         if probe.get("APPS", "").strip() == "ok":
             if record:
@@ -530,6 +636,7 @@ echo "{PREFLIGHT_END}"
         *,
         all_apps: bool = False,
         app_summary: dict[str, Any] | None = None,
+        recheck_failed: bool = False,
     ) -> dict[str, Any]:
         passed = sum(1 for check in checks if check.get("ok"))
         failed = len(checks) - passed
@@ -550,6 +657,8 @@ echo "{PREFLIGHT_END}"
             result["app"] = {"id": record.get("id") or "", "name": record.get("name") or ""}
         if all_apps:
             result["all_apps"] = True
+        if recheck_failed:
+            result["recheck_failed"] = True
         if app_summary is not None:
             result["app_summary"] = app_summary
         result["report"] = format_preflight_report(result)

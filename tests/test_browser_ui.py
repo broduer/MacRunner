@@ -2394,6 +2394,51 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertNotIn("- [x] FAIL", report)
         self.assert_clean_console()
 
+    def test_all_apps_failed_list_rechecks_only_failed_apps_until_they_pass(self):
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 10")
+        self.page.wait_for_selector('#preflight-card button[data-action="recheck-preflight-failed"]')
+        recheck_button = self.page.locator('#preflight-card button[data-action="recheck-preflight-failed"]')
+        self.assertEqual(recheck_button.inner_text().strip(), "Recheck failed apps")
+        failures = self.page.locator("#preflight-card .preflight-failures")
+        self.assertIn("Second App", failures.inner_text())
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 2 checked · 1 passed · 1 failed",
+        )
+        self.assertEqual(self.install_host.preflight_calls, 1)
+        first_history = self.page.locator("#preflight-card .preflight-history-row").first
+        self.assertEqual(first_history.locator(".preflight-history-count").inner_text(), "9 passed, 1 failed")
+
+        self.install_host.preflight_output = self.PREFLIGHT_OUTPUT.replace("VERSION=14.5", "VERSION=15.0")
+        recheck_button.click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 9")
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Rechecked failed apps. All passed.')"
+        )
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertEqual(lines[-1], "PASS Second App: fits this Mac.")
+        self.assertEqual(self.install_host.preflight_calls, 2)
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 0)
+        self.assertEqual(self.page.locator('#preflight-card button[data-action="recheck-preflight-failed"]').count(), 0)
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 1 checked · 1 passed · 0 failed",
+        )
+        first_history = self.page.locator("#preflight-card .preflight-history-row").first
+        self.assertEqual(first_history.locator(".preflight-history-count").inner_text(), "9 passed")
+        saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(saved[0]["recheck_failed"])
+        self.assertEqual(saved[0]["app_summary"]["total"], 1)
+        self.assertEqual(saved[0]["app_summary"]["passed"], 1)
+        self.assert_clean_console()
+
     def test_readiness_panel_backfills_and_copies_an_old_saved_report(self):
         old_result = {
             "generated_at": "2026-01-01T00:00:00Z",
@@ -2645,6 +2690,7 @@ class _BrowserQueueHost:
     def __init__(self, preflight_output: str):
         self.preflight_output = preflight_output
         self.calls: list[str] = []
+        self.preflight_calls = 0
         self.active = 0
         self.max_active = 0
         self.started = threading.Event()
@@ -2652,6 +2698,7 @@ class _BrowserQueueHost:
         self._lock = threading.Lock()
 
     def run(self, script: str, timeout: int = 30) -> CommandResult:
+        self.preflight_calls += 1
         return CommandResult(0, self.preflight_output, "")
 
     def probe(self) -> dict[str, Any]:

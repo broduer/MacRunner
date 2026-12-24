@@ -20,6 +20,7 @@ from macrunner.preflight import (
     PREFLIGHT_END,
     PREFLIGHT_MARKER,
     PreflightManager,
+    evaluate_app_limits,
 )
 from macrunner.remote import CommandResult
 from macrunner.server import AppContext
@@ -415,6 +416,199 @@ class PreflightManagerTests(unittest.TestCase):
             "Silicon App",
         ])
 
+    def test_shared_limit_helper_words_single_app_and_all_apps_the_same(self):
+        probe = PreflightManager._parse_probe(
+            probe_stdout(version="12.0", arch="x86_64", cpu="Intel(R) Core(TM) i7", free_kb=10 * 1024)
+        )
+        self.assertIsNotNone(probe)
+        record = {
+            "id": "aaaaaaaaaaaa",
+            "name": "Test App",
+            "min_macos": "13.0",
+            "architectures": ["arm64"],
+            "size_bytes": 50 * 1024 * 1024,
+        }
+        limits = evaluate_app_limits(record, probe)
+        self.assertFalse(limits["ok"])
+        self.assertEqual(
+            limits["reasons"],
+            [
+                "This app needs macOS 13.0 or newer. The connected Mac has macOS 12.0.",
+                "This app needs 50.0 MB free. The Mac has 10.0 MB free.",
+                "This app is built for Apple Silicon only. The connected Mac has an Intel CPU.",
+            ],
+        )
+        self.assertEqual(limits["message"], " ".join(limits["reasons"]))
+
+        self.library.records = {"aaaaaaaaaaaa": record}
+        host = FakeHost(
+            result=CommandResult(
+                0,
+                probe_stdout(version="12.0", arch="x86_64", cpu="Intel(R) Core(TM) i7", free_kb=10 * 1024),
+                "",
+            )
+        )
+        self.runtime.host = host
+        single = self.manager.run("aaaaaaaaaaaa")
+        self.assertEqual(single["lines"][2], f"FAIL macOS version: {limits['reasons'][0]}")
+        self.assertEqual(single["lines"][3], f"FAIL Free disk space: {limits['reasons'][1]}")
+        self.assertEqual(single["lines"][4], f"FAIL CPU type: {limits['reasons'][2]}")
+        all_result = self.manager.run(all_apps=True)
+        self.assertEqual(
+            all_result["lines"][8:],
+            [
+                f"FAIL Test App: {limits['reasons'][0]} {limits['reasons'][1]} {limits['reasons'][2]}",
+            ],
+        )
+        self.assertEqual(all_result["app_summary"]["failures"][0]["reasons"], limits["reasons"])
+        self.assertEqual(
+            all_result["report"].split("- Failed apps:\n", 1)[1].strip(),
+            f"- Test App: {' '.join(limits['reasons'])}",
+        )
+
+    def test_shared_limit_helper_words_missing_probe_values_and_warnings(self):
+        missing = evaluate_app_limits(APP, {"VERSION": "", "FREE_KB": "", "ARCH": ""})
+        self.assertEqual(
+            missing["reasons"],
+            [
+                "Could not read the macOS version.",
+                "Could not read free disk space on the Mac.",
+                "Could not read the CPU type.",
+            ],
+        )
+        intel_app = {**APP, "architectures": ["x86_64"]}
+        warning = evaluate_app_limits(
+            intel_app,
+            {"VERSION": "14.5", "FREE_KB": str(204800), "ARCH": "arm64", "CPU": "Apple M2"},
+        )
+        self.assertTrue(warning["ok"])
+        self.assertEqual(warning["warnings"], ["This is an Intel app. It needs Rosetta 2 on an Apple Silicon Mac."])
+        self.assertEqual(warning["message"], "fits this Mac. This is an Intel app. It needs Rosetta 2 on an Apple Silicon Mac.")
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.library.records = {"aaaaaaaaaaaa": {**intel_app, "id": "aaaaaaaaaaaa", "name": "Test App"}}
+        single = self.manager.run("aaaaaaaaaaaa")
+        self.assertTrue(single["ok"])
+        self.assertEqual(
+            single["lines"][4],
+            "PASS CPU type: arm64 (Apple M2). This is an Intel app. It needs Rosetta 2 on an Apple Silicon Mac.",
+        )
+
+    def test_recheck_failed_apps_runs_only_failed_apps_with_one_probe(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Good App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Old App",
+                "min_macos": "15.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "cccccccccccc": {
+                "id": "cccccccccccc",
+                "name": "Big App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 500 * 1024 * 1024,
+            },
+        }
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+        first = self.manager.run(all_apps=True)
+        self.assertEqual(host.calls, 1)
+        self.assertEqual([item["name"] for item in first["app_summary"]["failures"]], ["Big App", "Old App"])
+        self.assertEqual(first["app_summary"]["total"], 3)
+
+        recheck = self.manager.run(recheck_failed=True)
+
+        self.assertEqual(host.calls, 2)
+        self.assertTrue(recheck["all_apps"])
+        self.assertTrue(recheck["recheck_failed"])
+        self.assertEqual(recheck["app_summary"]["total"], 2)
+        self.assertEqual(recheck["app_summary"]["passed"], 0)
+        self.assertEqual(recheck["app_summary"]["failed"], 2)
+        self.assertEqual(
+            recheck["lines"][8:],
+            [
+                "FAIL Big App: This app needs 500.0 MB free. The Mac has 200.0 MB free.",
+                "FAIL Old App: This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5.",
+            ],
+        )
+        self.assertNotIn("Good App", "\n".join(recheck["lines"]))
+
+    def test_recheck_failed_apps_reports_an_app_that_now_passes(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Good App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Old App",
+                "min_macos": "15.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+        }
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+        first = self.manager.run(all_apps=True)
+        self.assertFalse(first["ok"])
+        self.assertEqual([item["name"] for item in first["app_summary"]["failures"]], ["Old App"])
+
+        self.library.records["bbbbbbbbbbbb"]["min_macos"] = "13.0"
+        now_passes = self.manager.run(recheck_failed=True)
+
+        self.assertEqual(host.calls, 2)
+        self.assertTrue(now_passes["ok"])
+        self.assertTrue(now_passes["recheck_failed"])
+        self.assertEqual(now_passes["app_summary"], {"total": 1, "passed": 1, "failed": 0, "failures": []})
+        self.assertEqual(now_passes["lines"][8:], ["PASS Old App: fits this Mac."])
+        self.assertEqual(now_passes["summary"], {"passed": 9, "failed": 0})
+        self.assertNotIn("- Failed apps:", now_passes["report"])
+        self.assertTrue(
+            now_passes["report"].startswith(
+                "## MacRunner readiness report\n\n- Apps: 1 checked, 1 passed, 0 failed\n"
+            )
+        )
+
+        with self.assertRaises(AppError) as caught:
+            self.manager.run(recheck_failed=True)
+        self.assertEqual(caught.exception.code, "no_failed_apps")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_recheck_failed_apps_needs_a_prior_all_apps_report_and_valid_ids(self):
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.manager.run(APP_ID)
+        with self.assertRaises(AppError) as caught:
+            self.manager.run(recheck_failed=True)
+        self.assertEqual(caught.exception.code, "no_all_apps_report")
+        self.assertEqual(caught.exception.status, 409)
+
+        with self.assertRaises(AppError) as caught:
+            self.manager.run(app_ids=[])
+        self.assertEqual(caught.exception.code, "bad_request")
+        with self.assertRaises(AppError) as caught:
+            self.manager.run(app_ids="abcdef012345")
+        self.assertEqual(caught.exception.code, "bad_request")
+        with self.assertRaises(AppError) as caught:
+            self.manager.run(app_ids=["deadbeefcafe"])
+        self.assertEqual(caught.exception.code, "app_not_found")
+        self.assertEqual(caught.exception.status, 404)
+
+        selected = self.manager.run(app_ids=[APP_ID])
+        self.assertTrue(selected["recheck_failed"])
+        self.assertEqual(selected["app_summary"]["total"], 1)
+        self.assertEqual(selected["lines"][8:], ["PASS Test App: fits this Mac."])
+
     def test_all_apps_requires_a_mac_target_and_counts_apps_unchecked_when_offline(self):
         self.library.records = {
             "aaaaaaaaaaaa": {
@@ -603,11 +797,11 @@ class PreflightManagerTests(unittest.TestCase):
         )
         self.assertEqual(
             result["lines"][3],
-            "FAIL Free disk space: 10.0 MB free, but Test App needs 50.0 MB.",
+            "FAIL Free disk space: This app needs 50.0 MB free. The Mac has 10.0 MB free.",
         )
         self.assertEqual(
             result["lines"][4],
-            "FAIL CPU type: x86_64 (Intel(R) Core(TM) i7). This app is built for Apple Silicon only. The connected Mac has an Intel CPU.",
+            "FAIL CPU type: This app is built for Apple Silicon only. The connected Mac has an Intel CPU.",
         )
         self.assertEqual(
             result["lines"][5],
