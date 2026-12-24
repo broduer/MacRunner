@@ -1,8 +1,27 @@
-# Windows verification record
+# Verification record
 
-This file records checks that ran on a real Windows PC. It does not replace the automated test suite.
+This file records checks that ran on real hardware. It does not replace the automated test suite.
 
-## 2026-12-23: safe install, smoke test, and doctor
+## Real Mac and Screen Sharing clipboard checks
+
+The automated tests use a fake SSH host, fake `pbcopy` and `pbpaste` commands, and a fake VNC server. Run this checklist on a real Mac in remote Mac mode and through Screen Sharing. Record the date and result in the table at the end.
+
+- [ ] `macrunner preflight` prints `PASS Clipboard copy (pbcopy)` and `PASS Clipboard paste (pbpaste)`. The preflight `pbcopy` check only confirms the command exists; the **Send to Mac** check below confirms a real write.
+- [ ] **Copy from Mac** over SSH: copy text with lines, quotes, and non-Latin-1 symbols such as emoji. Confirm the box has the exact text, and Ctrl+C copies it to this PC.
+- [ ] **Send to Mac** over SSH: send text with lines, quotes, and emoji. Confirm Command+V in macOS pastes the exact text.
+- [ ] Limits and errors: 64,000 characters pass. 64,001 characters fail. A null character and invalid Unicode fail with clear messages. An empty Mac clipboard shows the empty message.
+- [ ] Display refresh and fallback: with the display connected, change the Mac clipboard and wait about 3 seconds. Make SSH fail, then click **Copy from Mac**. Confirm the box gets the new text with the warning that it used the last clipboard text read from the Mac over SSH. Restore SSH, wait for another refresh, and confirm the next text arrives. Disconnect the display and confirm SSH clipboard reads stop.
+- [ ] Screen Sharing display fallback: make SSH fail before you connect the display (for example, stop Remote Login or use a wrong port). Connect the display, copy text on the Mac so Screen Sharing sends it, then click **Copy from Mac**. Confirm it uses the display clipboard and shows the warning about `?` for characters above Latin-1.
+- [ ] Local QEMU VM display: confirm display clipboard text usually does not cross into the VM, and SSH is used instead.
+- [ ] Shortcut and history: Ctrl+Shift+X (Command+Shift+X on a Mac) opens the panel. Turn on **Keep recent clipboard history**, add more than 10 entries, and confirm the order and the 10-entry limit. Click an entry, click **Clear history**, and disconnect the display to confirm the list clears.
+
+### Result record
+
+| Date | Tester | Mac model and macOS | Mode (remote Mac / Screen Sharing / local QEMU) | Result (pass / fail) | Notes |
+| --- | --- | --- | --- | --- | --- |
+|  |  |  |  |  |  |
+
+## Windows verification: 2026-12-23 safe install, smoke test, and doctor
 
 ### Test PC
 

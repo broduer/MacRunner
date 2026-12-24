@@ -25,7 +25,7 @@ macrunner doctor
 
 The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files.
 
-To check the Mac connection before an install, click **Check Mac connection** on the Runtime page. You can also run `macrunner preflight [app]`. Each check prints one `PASS` or `FAIL` line with a clear reason. MacRunner saves the latest result to `preflight.json`.
+To check the Mac connection before an install, click **Check Mac connection** on the Runtime page. You can also run `macrunner preflight [app]`. Each check prints one `PASS` or `FAIL` line with a clear reason. The check also prints a line for `pbcopy` and a line for `pbpaste`, so you can test the clipboard path over SSH. The `pbcopy` check does not change the Mac clipboard. MacRunner saves the latest result to `preflight.json`. For the real Mac and Screen Sharing clipboard checklist, see [VERIFICATION.md](VERIFICATION.md).
 
 The **Support bundle preview** card shows the bundle file list and sizes before download. It notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle`, to save the ZIP. The ZIP has the redacted diagnostics, `preflight.json`, setup log, VM log, launch log, and recent install logs.
 
@@ -200,7 +200,7 @@ Without SSH, the VM screen still works and you can use macOS by hand, but MacRun
 
 ### Copy text between this PC and macOS
 
-Use the **Clipboard** button in the display toolbar to send a long command, password, or license key to macOS, or to copy the Mac clipboard into the box.
+Use the **Clipboard** button in the display toolbar, or press Ctrl+Shift+X (Command+Shift+X on a Mac), to send a long command, password, or license key to macOS, or to copy the Mac clipboard into the box.
 
 To send text to the Mac:
 
@@ -216,7 +216,11 @@ To copy text from the Mac:
 
 The box clears after **Send to Mac** succeeds with SSH and when you close the panel. It keeps the text from **Copy from Mac** until you close the panel.
 
-MacRunner uses SSH for both directions, so the Mac must be online in SSH. If SSH is not ready, MacRunner tries the display clipboard instead. This can work on a remote Mac with Screen Sharing, but the display clipboard replaces characters above Latin-1, such as emoji, with `?`, and it usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. For **Copy from Mac**, the display fallback uses the last clipboard text sent by the display. If the display has not sent clipboard text, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until **SSH online** is done in the first-boot guide and try again.
+While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it.
+
+To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
+
+MacRunner uses SSH for both directions, so the Mac must be online in SSH. If SSH is not ready, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing, but the display clipboard replaces characters above Latin-1, such as emoji, with `?`, and it usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. For **Copy from Mac**, if the 3-second SSH refresh read the clipboard before SSH failed, MacRunner uses that last SSH text and says so. Else it uses the last clipboard text sent by the display and warns that special characters may be missing or wrong. If the display has not sent clipboard text and no SSH refresh succeeded, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until **SSH online** is done in the first-boot guide and try again.
 
 The text must not contain a null character or invalid Unicode, and it must not exceed 64,000 characters. Text to send must not be blank. The API serves `GET /api/display/clipboard` to read the Mac clipboard and returns `{"ok": true, "text": "...", "characters": N}`. It serves `POST /api/display/clipboard` with `{"text": "..."}` to write the Mac clipboard.
 
@@ -339,6 +343,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
 | Text from **Clipboard** does not paste or has `?`, or **Copy from Mac** shows no text or the wrong text | Try again after SSH is online. The display clipboard fallback usually does not reach the local VM and replaces some special characters with `?`, so use SSH. For **Send to Mac**, press Command+V inside macOS. For **Copy from Mac**, press Ctrl+C in the box. |
+| Recent clipboard history is empty after reconnect | The history list clears when the display disconnects. Turn on **Keep recent clipboard history** again after you reconnect the display. |
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |

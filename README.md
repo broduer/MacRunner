@@ -147,15 +147,17 @@ Launch waits up to 180 seconds for SSH after the VM starts. It stops early when 
 
 ## Clipboard in the Mac display
 
-Open the display and click **Clipboard** in the display toolbar. The panel sends text to the Mac and copies text from the Mac.
+Open the display and click **Clipboard** in the display toolbar, or press Ctrl+Shift+X (Command+Shift+X on a Mac). The panel sends text to the Mac and copies text from the Mac.
 
 To send text to the Mac, paste or type it in the box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). With SSH, MacRunner copies the text to the Mac clipboard exactly, including long text and special characters. Then press Command+V in macOS.
 
-To copy text from the Mac, click **Copy from Mac**. MacRunner reads the Mac clipboard over SSH with `pbpaste` and puts the text in the box. Click in the box and press Ctrl+C (or Command+C) to copy it to this PC. The box keeps the text until you close the panel.
+To copy text from the Mac, click **Copy from Mac**. MacRunner reads the Mac clipboard over SSH with `pbpaste` and puts the text in the box. Click in the box and press Ctrl+C (or Command+C) to copy it to this PC. The box keeps the text until you close the panel. While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it.
 
 Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. Text to send must not be blank. In both directions, the text must not contain a null character or invalid Unicode. The box clears after **Send to Mac** succeeds with SSH and when you close the panel.
 
-If SSH is not ready, both directions try the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. It usually does not reach the local QEMU VM. For **Copy from Mac**, the display fallback uses the last clipboard text sent by the display. If the display has not sent clipboard text, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until SSH is online and try again.
+To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
+
+If SSH is not ready, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. It usually does not reach the local QEMU VM. For **Copy from Mac**, if the 3-second SSH refresh read the clipboard before SSH failed, MacRunner uses that last SSH text and says so. Else it uses the last clipboard text sent by the display and warns that special characters may be missing or wrong. If the display has not sent clipboard text and no SSH refresh succeeded, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until SSH is online and try again.
 
 The API serves `GET /api/display/clipboard` to read the Mac clipboard. The response is `{"ok": true, "text": "...", "characters": N}`. It serves `POST /api/display/clipboard` with `{"text": "..."}` to write the Mac clipboard. The response is `{"ok": true, "characters": N}`. Both directions reject null characters, invalid Unicode, and text longer than 64,000 characters.
 
@@ -169,6 +171,8 @@ Click **Check Mac connection** in the **Mac connection preflight** card on the R
 - **Free disk space:** shows free space in the Mac user's home folder. With an app argument, it checks that the app fits.
 - **CPU type:** shows the CPU architecture and model. With an app argument, it checks the app's supported architectures.
 - **Applications folder:** checks that MacRunner can write to `~/Applications/MacRunner`, where it saves installed apps.
+- **Clipboard copy (pbcopy):** checks that `pbcopy` is available over SSH. It does not change the Mac clipboard.
+- **Clipboard paste (pbpaste):** checks that `pbpaste` is available and can read the Mac clipboard over SSH.
 
 The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json`. It is included in the support bundle as `preflight.json`. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` runs a new check. The JSON body is optional: `{"app_id": "..."}`.
 
@@ -325,7 +329,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH and its VNC fallback, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh, its VNC fallback, clipboard shortcuts and opt-in history, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
@@ -333,7 +337,7 @@ The test suite covers the FAT32 writer (with an independent FAT32 reader), the O
 - `macrunner/static/` web interface (`app.js`, `clipboard.js`, `styles.css`, `index.html`) and vendored assets.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.
-- `docs/VERIFICATION.md` checks and results from the real Windows verification run.
+- `docs/VERIFICATION.md` checks and results from the real Windows run and the real Mac and Screen Sharing clipboard checklist.
 - `tests/` automated tests, including browser UI tests and the fake VNC display.
 
 ## Third-party software
