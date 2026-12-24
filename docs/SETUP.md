@@ -198,18 +198,27 @@ The **First-boot guide** on the Runtime page is a live five-step flow: VM files 
 
 Without SSH, the VM screen still works and you can use macOS by hand, but MacRunner cannot copy apps into it.
 
-### Copy text into macOS from the display
+### Copy text between this PC and macOS
 
-Use the **Clipboard** button in the display toolbar to send a long command, password, or license key to macOS:
+Use the **Clipboard** button in the display toolbar to send a long command, password, or license key to macOS, or to copy the Mac clipboard into the box.
+
+To send text to the Mac:
 
 1. Open the display and click **Clipboard**.
 2. Paste or type the text in the box. Click **Paste from PC** to fill the box from this PC, or click the box and press Ctrl+V. The box accepts multiple lines and up to 64,000 characters.
 3. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac).
 4. Press Command+V in macOS.
 
-The box clears after SSH copies the text and when you close the panel.
+To copy text from the Mac:
 
-MacRunner sends the text over SSH with `pbcopy`, so the Mac must be online in SSH for this path. If SSH is not ready or `pbcopy` fails, MacRunner tries the display clipboard instead. The display clipboard can work on a remote Mac with Screen Sharing, but it replaces characters above Latin-1, such as emoji, with `?`. Use SSH for Unicode text. It usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. If the text does not paste, wait until **SSH online** is done in the first-boot guide and click **Send to Mac** again. The API serves `POST /api/display/clipboard` with `{"text": "..."}`. The text must not be blank, contain a null character, contain invalid Unicode, or exceed 64,000 characters.
+1. Click **Copy from Mac**. MacRunner reads the Mac clipboard over SSH with `pbpaste` and puts the text in the box.
+2. Click in the box and press Ctrl+C (or Command+C) to copy the text to this PC.
+
+The box clears after **Send to Mac** succeeds with SSH and when you close the panel. It keeps the text from **Copy from Mac** until you close the panel.
+
+MacRunner uses SSH for both directions, so the Mac must be online in SSH. If SSH is not ready, MacRunner tries the display clipboard instead. This can work on a remote Mac with Screen Sharing, but the display clipboard replaces characters above Latin-1, such as emoji, with `?`, and it usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. For **Copy from Mac**, the display fallback uses the last clipboard text sent by the display. If the text is missing, wrong, or does not paste, wait until **SSH online** is done in the first-boot guide and try again.
+
+The text must not contain a null character or invalid Unicode, and it must not exceed 64,000 characters. Text to send must not be blank. The API serves `GET /api/display/clipboard` to read the Mac clipboard and returns `{"ok": true, "text": "...", "characters": N}`. It serves `POST /api/display/clipboard` with `{"text": "..."}` to write the Mac clipboard.
 
 ## 5. Remote Mac (optional secondary mode)
 
@@ -329,7 +338,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | macOS installer does not list a disk | In Disk Utility use **View → Show All Devices**, select the QEMU HARDDISK, and erase it as APFS with GUID Partition Map. |
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
-| Text from **Clipboard** does not paste, or has `?` instead of symbols | Click **Send to Mac** again after SSH is online. The display clipboard path usually does not reach the local VM and replaces some special characters with `?`, so use SSH. Press Command+V inside macOS. |
+| Text from **Clipboard** does not paste or has `?`, or **Copy from Mac** shows no text or the wrong text | Try again after SSH is online. The display clipboard fallback usually does not reach the local VM and replaces some special characters with `?`, so use SSH. For **Send to Mac**, press Command+V inside macOS. For **Copy from Mac**, press Ctrl+C in the box. |
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |

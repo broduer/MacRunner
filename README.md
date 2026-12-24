@@ -147,13 +147,17 @@ Launch waits up to 180 seconds for SSH after the VM starts. It stops early when 
 
 ## Clipboard in the Mac display
 
-Open the display and click **Clipboard** in the display toolbar. Paste a command, password, or license key into the text box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). With SSH, MacRunner copies the text to the Mac clipboard exactly, including long text and special characters. Then press Command+V in macOS.
+Open the display and click **Clipboard** in the display toolbar. The panel sends text to the Mac and copies text from the Mac.
 
-Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. It clears after SSH copies the text and when you close the panel.
+To send text to the Mac, paste or type it in the box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). With SSH, MacRunner copies the text to the Mac clipboard exactly, including long text and special characters. Then press Command+V in macOS.
 
-If SSH is not ready or `pbcopy` fails, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. Use SSH for Unicode text. If the text does not paste, wait until SSH is online and try again.
+To copy text from the Mac, click **Copy from Mac**. MacRunner reads the Mac clipboard over SSH with `pbpaste` and puts the text in the box. Click in the box and press Ctrl+C (or Command+C) to copy it to this PC. The box keeps the text until you close the panel.
 
-The API serves `POST /api/display/clipboard` with `{"text": "..."}`. The text must not be blank, contain a null character, contain invalid Unicode, or exceed 64,000 characters. The response is `{"ok": true, "characters": N}`.
+Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. Text to send must not be blank. In both directions, the text must not contain a null character or invalid Unicode. The box clears after **Send to Mac** succeeds with SSH and when you close the panel.
+
+If SSH is not ready, both directions try the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. It usually does not reach the local QEMU VM. For **Copy from Mac**, the display fallback uses the last clipboard text sent by the display. If the text is missing, wrong, or does not paste, wait until SSH is online and try again.
+
+The API serves `GET /api/display/clipboard` to read the Mac clipboard. The response is `{"ok": true, "text": "...", "characters": N}`. It serves `POST /api/display/clipboard` with `{"text": "..."}` to write the Mac clipboard. The response is `{"ok": true, "characters": N}`. Both directions reject null characters, invalid Unicode, and text longer than 64,000 characters.
 
 ## Mac connection preflight
 
@@ -321,12 +325,12 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard copy over SSH and its VNC fallback, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH and its VNC fallback, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
-- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image).
-- `macrunner/static/` web interface (`app.js`, `styles.css`, `index.html`) and vendored assets.
+- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image; `clipboard.py` validates clipboard text and serves the clipboard API).
+- `macrunner/static/` web interface (`app.js`, `clipboard.js`, `styles.css`, `index.html`) and vendored assets.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.
 - `docs/VERIFICATION.md` checks and results from the real Windows verification run.
