@@ -72,22 +72,24 @@ def read_frame(rfile: BinaryIO) -> tuple[bool, int, bytes]:
     return fin, opcode, payload
 
 
-def _safe_send(sock: socket.socket, data: bytes, lock: threading.Lock) -> bool:
-    try:
-        with lock:
-            sock.sendall(data)
-        return True
-    except OSError:
-        return False
-
-
 def bridge_websocket(sock: socket.socket, rfile: BinaryIO, upstream: socket.socket) -> None:
     """Pump WebSocket binary payloads to the VNC socket and raw VNC bytes back."""
     send_lock = threading.Lock()
     done = threading.Event()
+    close_sent = False
 
     def send_ws(opcode: int, payload: bytes) -> bool:
-        return _safe_send(sock, encode_frame(opcode, payload), send_lock)
+        nonlocal close_sent
+        with send_lock:
+            if close_sent:
+                return False
+            if opcode == 0x8:
+                close_sent = True
+            try:
+                sock.sendall(encode_frame(opcode, payload))
+                return True
+            except OSError:
+                return False
 
     def reader() -> None:
         fragment_opcode: int | None = None

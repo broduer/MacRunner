@@ -1289,7 +1289,7 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.assertIsNotNone(bundle)
         self.assertEqual((bundle / "Contents" / "Resources" / "note.txt").read_text(encoding="utf-8"), "demo resource")
 
-        self.page.locator('a[href="#/library"]').click()
+        self.page.locator('a.nav-item[href="#/library"]').click()
         self.page.wait_for_function("() => document.querySelector('#page')?.textContent.includes('Demo')")
         self.assert_clean_console()
 
