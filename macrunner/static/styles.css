@@ -391,6 +391,7 @@ img, svg { display: block; }
 .vnc-clipboard-refresh.is-stale { border-color: rgba(255, 209, 138, 0.32); color: #ffd18a; }
 .vnc-clipboard-refresh.is-failed { border-color: rgba(255, 160, 142, 0.34); color: #ffa08e; }
 .vnc-clipboard-refresh.is-paused { border-color: rgba(154, 198, 240, 0.36); color: #c6d9ec; }
+.vnc-clipboard-refresh.is-paused_failed { border-color: rgba(255, 160, 142, 0.34); color: #ffa08e; }
 .vnc-clipboard-refresh.is-idle { color: #9fb8d1; }
 .vnc-clipboard-refresh-actions { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-left: auto; }
 .vnc-clipboard-text { width: 100%; min-height: 84px; padding: 10px 12px; resize: vertical; border-radius: 11px; border: 1px solid rgba(154, 198, 240, 0.26); background: rgba(4, 14, 26, 0.55); color: #f2f8ff; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; }

@@ -7,10 +7,17 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from macrunner.clipboard import MAX_CLIPBOARD_CHARS
+from macrunner.clipboard import (
+    MAX_CLIPBOARD_CHARS,
+    last_clipboard_status,
+    record_clipboard_panel_status,
+    render_clipboard_panel,
+)
+from macrunner.util import AppError
 from macrunner.remote import CommandResult, MacHost, RemoteError
 
 
@@ -200,6 +207,148 @@ class MacHostClipboardTests(unittest.TestCase):
             with self.assertRaises(RemoteError) as caught:
                 self.host.read_clipboard()
         self.assertIn("did not return the clipboard text in time", caught.exception.message)
+
+
+class ClipboardPanelStatusTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.data_dir = Path(self._tmp.name)
+
+    @staticmethod
+    def _iso(value: datetime) -> str:
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def test_render_clipboard_panel_covers_every_state_and_line(self):
+        now = datetime(2026, 12, 24, 12, 0, 10, tzinfo=timezone.utc)
+        recent = self._iso(now - timedelta(seconds=2))
+        stale = self._iso(now - timedelta(seconds=10))
+        last_good = self._iso(now - timedelta(seconds=5))
+        cases = (
+            ({}, "idle", "Mac clipboard has not refreshed yet."),
+            ({"last_refresh_at": recent}, "fresh", "Mac clipboard refreshed 2s ago."),
+            ({"last_refresh_at": stale}, "stale", "Mac clipboard refresh is stale. Last refreshed 10s ago."),
+            ({"last_error": "SSH login was rejected."}, "failed", "Refresh failed: SSH login was rejected."),
+            (
+                {"last_error": "SSH login was rejected.", "last_refresh_at": last_good},
+                "failed",
+                "Refresh failed: SSH login was rejected. Last good refresh 5s ago.",
+            ),
+            ({"paused": True}, "paused", "Refresh paused. Mac clipboard has not refreshed yet."),
+            (
+                {"paused": True, "last_refresh_at": recent},
+                "paused",
+                "Refresh paused. Last refreshed 2s ago.",
+            ),
+            (
+                {"paused": True, "last_error": "SSH login was rejected."},
+                "paused_failed",
+                "Refresh paused. Refresh failed: SSH login was rejected.",
+            ),
+            (
+                {"paused": True, "last_error": "SSH login was rejected.", "last_refresh_at": last_good},
+                "paused_failed",
+                "Refresh paused. Refresh failed: SSH login was rejected. Last good refresh 5s ago.",
+            ),
+        )
+        for status, expected_state, expected_line in cases:
+            with self.subTest(state=expected_state, status=status):
+                rendered = render_clipboard_panel(status, now=now)
+                self.assertEqual(rendered, {"state": expected_state, "line": expected_line})
+
+    def test_record_clipboard_panel_status_saves_the_time_of_each_change(self):
+        t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(seconds=2)
+        t2 = t0 + timedelta(seconds=7)
+        t3 = t0 + timedelta(seconds=10)
+        t4 = t0 + timedelta(seconds=12)
+        t5 = t0 + timedelta(seconds=15)
+
+        first = record_clipboard_panel_status(self.data_dir, {"paused": False}, now=t0)
+        self.assertEqual(first["state"], "idle")
+        self.assertEqual(first["changed_at"], "2026-12-24T12:00:00Z")
+        self.assertEqual(first["line"], "Mac clipboard has not refreshed yet.")
+
+        fresh = record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": False, "last_refresh_at": self._iso(t1)},
+            now=t1,
+        )
+        self.assertEqual(fresh["state"], "fresh")
+        self.assertEqual(fresh["line"], "Mac clipboard refreshed just now.")
+        self.assertEqual(fresh["changed_at"], "2026-12-24T12:00:02Z")
+        self.assertEqual(fresh["paused_at"], "")
+        self.assertEqual(fresh["error_at"], "")
+
+        paused = record_clipboard_panel_status(self.data_dir, {"paused": True, "last_refresh_at": self._iso(t1)}, now=t2)
+        self.assertEqual(paused["state"], "paused")
+        self.assertEqual(paused["line"], "Refresh paused. Last refreshed 5s ago.")
+        self.assertEqual(paused["changed_at"], "2026-12-24T12:00:07Z")
+        self.assertEqual(paused["paused_at"], "2026-12-24T12:00:07Z")
+
+        paused_failed = record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": True, "last_refresh_at": self._iso(t1), "last_error": "SSH went away."},
+            now=t3,
+        )
+        self.assertEqual(paused_failed["state"], "paused_failed")
+        self.assertEqual(
+            paused_failed["line"],
+            "Refresh paused. Refresh failed: SSH went away. Last good refresh 8s ago.",
+        )
+        self.assertEqual(paused_failed["changed_at"], "2026-12-24T12:00:10Z")
+        self.assertEqual(paused_failed["paused_at"], "2026-12-24T12:00:07Z")
+        self.assertEqual(paused_failed["error_at"], "2026-12-24T12:00:10Z")
+
+        failed = record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": False, "last_refresh_at": self._iso(t1), "last_error": "SSH went away."},
+            now=t4,
+        )
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["line"], "Refresh failed: SSH went away. Last good refresh 10s ago.")
+        self.assertEqual(failed["changed_at"], "2026-12-24T12:00:12Z")
+        self.assertEqual(failed["paused_at"], "")
+        self.assertEqual(failed["error_at"], "2026-12-24T12:00:10Z")
+
+        recovered = record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": False, "last_refresh_at": self._iso(t5)},
+            now=t5,
+        )
+        self.assertEqual(recovered["state"], "fresh")
+        self.assertEqual(recovered["changed_at"], "2026-12-24T12:00:15Z")
+        self.assertEqual(recovered["error_at"], "")
+        self.assertEqual(
+            [(item["state"], item["changed_at"]) for item in recovered["history"]],
+            [
+                ("idle", "2026-12-24T12:00:00Z"),
+                ("fresh", "2026-12-24T12:00:02Z"),
+                ("paused", "2026-12-24T12:00:07Z"),
+                ("paused_failed", "2026-12-24T12:00:10Z"),
+                ("failed", "2026-12-24T12:00:12Z"),
+                ("fresh", "2026-12-24T12:00:15Z"),
+            ],
+        )
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["state"], "fresh")
+        self.assertEqual(saved["updated_at"], "2026-12-24T12:00:15Z")
+        self.assertEqual(saved["history"][-1]["changed_at"], "2026-12-24T12:00:15Z")
+
+    def test_record_clipboard_panel_status_rejects_invalid_payloads(self):
+        cases = (
+            (["paused"], "JSON object"),
+            ({}, "paused must be true or false"),
+            ({"paused": "yes"}, "paused must be true or false"),
+            ({"paused": False, "last_error": 12}, "last_error must be text"),
+            ({"paused": False, "last_refresh_at": "not a date"}, "last_refresh_at must be an ISO date"),
+        )
+        for payload, fragment in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(AppError) as caught:
+                    record_clipboard_panel_status(self.data_dir, payload)
+                self.assertEqual(caught.exception.code, "bad_request")
+                self.assertIn(fragment, caught.exception.message)
 
 
 if __name__ == "__main__":

@@ -2379,6 +2379,84 @@ class DisplayClipboardApiTests(ServerTestBase):
         self.assertFalse(saved["ok"])
         self.assertEqual(saved["error"], expected)
 
+    def test_clipboard_panel_status_api_saves_each_state_and_bundle_uses_current_line(self):
+        from datetime import datetime, timedelta, timezone
+
+        from macrunner.clipboard import clipboard_status_for_bundle, last_clipboard_status
+
+        now = datetime(2026, 12, 24, 12, 0, 10, tzinfo=timezone.utc)
+        fresh_at = (now - timedelta(seconds=3)).isoformat().replace("+00:00", "Z")
+        with mock.patch("macrunner.clipboard._utcnow", return_value=now):
+            payloads = (
+                ({"paused": False}, "idle", "Mac clipboard has not refreshed yet."),
+                (
+                    {"paused": False, "last_refresh_at": fresh_at},
+                    "fresh",
+                    "Mac clipboard refreshed 3s ago.",
+                ),
+                (
+                    {"paused": True, "last_refresh_at": fresh_at},
+                    "paused",
+                    "Refresh paused. Last refreshed 3s ago.",
+                ),
+                (
+                    {"paused": True, "last_refresh_at": fresh_at, "last_error": "SSH went away."},
+                    "paused_failed",
+                    "Refresh paused. Refresh failed: SSH went away. Last good refresh 3s ago.",
+                ),
+                (
+                    {"paused": False, "last_refresh_at": fresh_at, "last_error": "SSH went away."},
+                    "failed",
+                    "Refresh failed: SSH went away. Last good refresh 3s ago.",
+                ),
+            )
+            for payload, expected_state, expected_line in payloads:
+                with self.subTest(state=expected_state):
+                    status, _headers, data = self.json_request(
+                        "POST", "/api/display/clipboard/status", payload
+                    )
+                    self.assertEqual(status, 200, data)
+                    self.assertEqual(data["status"]["state"], expected_state)
+                    self.assertEqual(data["status"]["line"], expected_line)
+                    saved = last_clipboard_status(self.data_dir)
+                    self.assertEqual(saved["state"], expected_state)
+                    self.assertEqual(saved["line"], expected_line)
+                    self.assertEqual(saved["changed_at"], "2026-12-24T12:00:10Z")
+
+            status, _headers, data = self.json_request("POST", "/api/display/clipboard/status", {"paused": "no"})
+            self.assertEqual(status, 400)
+            self.assertEqual(data["error"]["code"], "bad_request")
+            status, _headers, data = self.json_request(
+                "POST", "/api/display/clipboard/status", {"paused": False, "last_refresh_at": "bad"}
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(data["error"]["code"], "bad_request")
+
+            (self.data_dir / "clipboard_status.json").write_text(
+                json.dumps(
+                    {
+                        "state": "fresh",
+                        "line": "old line",
+                        "changed_at": "2026-12-24T12:00:00Z",
+                        "paused": True,
+                        "last_refresh_at": fresh_at,
+                        "last_error": "",
+                        "paused_at": "2026-12-24T12:00:05Z",
+                        "error_at": "",
+                        "history": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw, _filename = self.app.support_bundle(extra_secrets=(self.server.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+        status, _headers, data = self.json_request("GET", "/api/display/clipboard/status", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(clipboard["line"], "Refresh paused. Last refreshed 3s ago.")
+        self.assertEqual(clipboard["state"], "paused")
+        self.assertEqual(clipboard_status_for_bundle(self.data_dir, now=now)["line"], clipboard["line"])
+
     def test_clipboard_api_read_requires_the_access_key(self):
         status, _headers, data = self.json_request("GET", "/api/display/clipboard", auth=False)
         self.assertEqual(status, 401)

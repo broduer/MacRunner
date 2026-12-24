@@ -1165,6 +1165,40 @@ class BrowserScreenTests(BrowserTestBase):
         self.console_errors.clear()
         self.assert_clean_console()
 
+    def test_display_clipboard_panel_paused_bundle_matches_the_panel_line(self):
+        self._connect_display()
+        self.page.evaluate(
+            """() => {
+                document.querySelector('[data-action="toggle-vnc-clipboard"]').click();
+                document.querySelector('[data-action="toggle-clipboard-refresh-pause"]').click();
+            }"""
+        )
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'paused'"
+        )
+        status_path = self.data_dir / "clipboard_status.json"
+        _wait_until(
+            lambda: status_path.is_file()
+            and json.loads(status_path.read_text(encoding="utf-8")).get("state") == "paused",
+            label="paused clipboard status saved",
+        )
+        panel_line = self.page.locator("#vnc-clipboard-refresh").inner_text()
+        self.assertEqual(panel_line, "Refresh paused. Mac clipboard has not refreshed yet.")
+        raw, _filename = self.app.support_bundle()
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+        self.assertEqual(clipboard["state"], "paused")
+        self.assertEqual(clipboard["line"], panel_line)
+        self.assertTrue(clipboard["changed_at"])
+        self.assertTrue(clipboard["paused_at"])
+        self.assertEqual(clipboard["history"][-1]["state"], "paused")
+        self.assertTrue(clipboard["history"][-1]["changed_at"])
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        self.assert_clean_console()
+
     def test_display_clipboard_refresh_stops_on_disconnect(self):
         self._connect_display()
         _wait_until(lambda: self.host.clipboard_reads >= 1, timeout=8.0, label="background clipboard refresh")

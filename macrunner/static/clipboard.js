@@ -41,6 +41,8 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   let refreshStatusTimer = 0;
   let refreshGeneration = 0;
   let readSequence = 0;
+  let lastStatusKey = "";
+  let statusPost = Promise.resolve();
 
   function hasUnpairedSurrogate(text) {
     for (let index = 0; index < text.length; index += 1) {
@@ -93,7 +95,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         const lastGood = refresh.lastSuccessAt
           ? ` Last good refresh ${formatRefreshAge(now - refresh.lastSuccessAt)}.`
           : "";
-        return { state: "paused", text: `Refresh paused. Refresh failed: ${reason}.${lastGood}` };
+        return { state: "paused_failed", text: `Refresh paused. Refresh failed: ${reason}.${lastGood}` };
       }
       if (!refresh.lastSuccessAt) {
         return { state: "paused", text: "Refresh paused. Mac clipboard has not refreshed yet." };
@@ -118,6 +120,24 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     return { state: "fresh", text: `Mac clipboard refreshed ${formatRefreshAge(ageMs)}.` };
   }
 
+  function saveRefreshStatus(status) {
+    const refresh = clipboard.refresh;
+    const payload = {
+      state: status.state,
+      line: status.text,
+      paused: Boolean(clipboard.paused),
+      last_refresh_at: refresh.lastSuccessAt ? new Date(refresh.lastSuccessAt).toISOString() : "",
+      last_error: String(refresh.lastError || "").trim(),
+    };
+    const key = JSON.stringify([payload.state, payload.paused, payload.last_refresh_at, payload.last_error]);
+    if (key === lastStatusKey) return;
+    lastStatusKey = key;
+    statusPost = statusPost
+      .catch(() => {})
+      .then(() => api("/api/display/clipboard/status", { method: "POST", json: payload }))
+      .catch(() => {});
+  }
+
   function updateRefreshStatus() {
     const line = document.getElementById("vnc-clipboard-refresh");
     if (!line) return;
@@ -125,6 +145,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     line.textContent = status.text;
     line.dataset.refreshState = status.state;
     line.className = `vnc-clipboard-refresh is-${status.state}`;
+    saveRefreshStatus(status);
   }
 
   function markRefreshSuccess() {
@@ -745,6 +766,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   function reset() {
     stopRefresh();
     stopRefreshStatusTimer();
+    lastStatusKey = "";
     clipboard.open = false;
     clipboard.busy = "";
     clipboard.status = "";

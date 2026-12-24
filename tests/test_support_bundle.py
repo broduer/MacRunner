@@ -7,12 +7,18 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
-from macrunner.clipboard import last_clipboard_status, record_clipboard_status
+from macrunner.clipboard import (
+    last_clipboard_status,
+    record_clipboard_panel_status,
+    record_clipboard_status,
+    render_clipboard_panel,
+)
 from macrunner.server import AppContext
 from macrunner.support import (
     EMPTY_LOG_TEXT,
@@ -341,6 +347,76 @@ class SupportBundleTests(unittest.TestCase):
         self.assertEqual(clipboard["action"], "")
         self.assertEqual(clipboard["error"], "")
         self.assertIn("No clipboard status has been saved yet.", clipboard["note"])
+
+    def test_support_bundle_matches_the_panel_line_while_paused(self):
+        t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        fresh_at = t0 + timedelta(seconds=2)
+        paused_at = t0 + timedelta(seconds=7)
+        bundle_at = t0 + timedelta(seconds=20)
+        iso = lambda value: value.isoformat().replace("+00:00", "Z")
+        record_clipboard_panel_status(self.data_dir, {"paused": False}, now=t0)
+        record_clipboard_panel_status(
+            self.data_dir, {"paused": False, "last_refresh_at": iso(fresh_at)}, now=fresh_at
+        )
+        record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": True, "last_refresh_at": iso(fresh_at)},
+            now=paused_at,
+        )
+        with mock.patch("macrunner.clipboard._utcnow", return_value=bundle_at):
+            raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+        self.assertEqual([item["path"] for item in manifest["files"]], archive.namelist())
+        expected = render_clipboard_panel(clipboard, now=bundle_at)
+        self.assertEqual(clipboard["state"], "paused")
+        self.assertEqual(clipboard["line"], "Refresh paused. Last refreshed 18s ago.")
+        self.assertEqual(clipboard["line"], expected["line"])
+        self.assertEqual(clipboard["changed_at"], "2026-12-24T12:00:07Z")
+        self.assertEqual(clipboard["paused_at"], "2026-12-24T12:00:07Z")
+        self.assertEqual(clipboard["last_refresh_at"], iso(fresh_at).replace("Z", ".000Z"))
+        self.assertEqual(
+            [item["state"] for item in clipboard["history"]],
+            ["idle", "fresh", "paused"],
+        )
+        self.assertTrue(all(item["changed_at"] for item in clipboard["history"]))
+
+    def test_support_bundle_matches_the_panel_line_while_paused_with_a_failure(self):
+        t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        fresh_at = t0 + timedelta(seconds=2)
+        paused_at = t0 + timedelta(seconds=7)
+        failed_at = t0 + timedelta(seconds=9)
+        bundle_at = t0 + timedelta(seconds=14)
+        iso = lambda value: value.isoformat().replace("+00:00", "Z")
+        record_clipboard_panel_status(self.data_dir, {"paused": False}, now=t0)
+        record_clipboard_panel_status(
+            self.data_dir, {"paused": False, "last_refresh_at": iso(fresh_at)}, now=fresh_at
+        )
+        record_clipboard_panel_status(
+            self.data_dir, {"paused": True, "last_refresh_at": iso(fresh_at)}, now=paused_at
+        )
+        record_clipboard_panel_status(
+            self.data_dir,
+            {"paused": True, "last_refresh_at": iso(fresh_at), "last_error": "SSH login was rejected."},
+            now=failed_at,
+        )
+        with mock.patch("macrunner.clipboard._utcnow", return_value=bundle_at):
+            raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+        self.assertEqual(clipboard["state"], "paused_failed")
+        self.assertEqual(
+            clipboard["line"],
+            "Refresh paused. Refresh failed: SSH login was rejected. Last good refresh 12s ago.",
+        )
+        self.assertEqual(clipboard["paused_at"], "2026-12-24T12:00:07Z")
+        self.assertEqual(clipboard["error_at"], "2026-12-24T12:00:09Z")
+        self.assertEqual(clipboard["changed_at"], "2026-12-24T12:00:09Z")
+        self.assertEqual(
+            [item["state"] for item in clipboard["history"]],
+            ["idle", "fresh", "paused", "paused_failed"],
+        )
 
     def test_support_bundle_keeps_only_the_last_clipboard_status(self):
         record_clipboard_status(self.data_dir, action="read", ok=True, characters=12)

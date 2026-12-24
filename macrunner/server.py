@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, startup
 from .backups import BACKUP_ID_RE, VMBackupManager
-from .clipboard import handle_clipboard_api, last_clipboard_status
+from .clipboard import clipboard_status_for_bundle, handle_clipboard_api
 from .config import ConfigError, ConfigStore
 from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
@@ -327,7 +327,7 @@ class AppContext:
             install_logs=install_logs,
             preflight=self.preflight.last_result(),
             preflight_history=self.preflight.history(),
-            clipboard_status=last_clipboard_status(self.data_dir),
+            clipboard_status=clipboard_status_for_bundle(self.data_dir),
             config=cfg,
             extra_secrets=tuple(secrets),
         )
