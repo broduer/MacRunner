@@ -325,6 +325,113 @@ class TrayHelperTests(unittest.TestCase):
         self.assertTrue(icon.is_file())
         self.assertEqual(icon.name, "favicon.ico")
 
+    def test_tray_tooltip_mentions_the_failed_app_count_in_plain_words(self):
+        self.assertEqual(
+            tray.tray_tooltip("MacRunner - click to open", 1),
+            "MacRunner - click to open - 1 failed app in the latest All apps run",
+        )
+        self.assertEqual(
+            tray.tray_tooltip("MacRunner", 3),
+            "MacRunner - 3 failed apps in the latest All apps run",
+        )
+        self.assertEqual(tray.tray_tooltip("MacRunner", 0), "MacRunner")
+        self.assertEqual(tray.tray_tooltip("MacRunner", -2), "MacRunner")
+        self.assertEqual(tray.tray_tooltip("MacRunner", "bad"), "MacRunner")
+        long_tip = tray.tray_tooltip("x" * 200, 2)
+        self.assertEqual(len(long_tip), 127)
+        self.assertTrue(long_tip.endswith("- 2 failed apps in the latest All apps run"))
+
+    def test_tray_badge_icon_draws_the_count_and_clears(self):
+        icon_path = tray.tray_icon_path()
+        self.assertIsNotNone(icon_path)
+        base = icon_path.read_bytes()
+        self.assertEqual(tray.tray_badge_ico_bytes(base, 0), base)
+        one = tray.tray_badge_ico_bytes(base, 1)
+        two = tray.tray_badge_ico_bytes(base, 2)
+        self.assertNotEqual(one, base)
+        self.assertNotEqual(one, two)
+        self.assertTrue(one.startswith(b"\x00\x00\x01\x00\x01\x00"))
+        width, height, rows = tray._decode_png_rgba(one[22:])
+        self.assertEqual((width, height), (32, 32))
+        pixels = {
+            tuple(rows[y][x * 4 : x * 4 + 4])
+            for y in range(height)
+            for x in range(width)
+        }
+        self.assertIn((217, 74, 48, 255), pixels)
+        self.assertIn((255, 255, 255, 255), pixels)
+        self.assertEqual(tray.tray_badge_text(1), "1")
+        self.assertEqual(tray.tray_badge_text(42), "42")
+        self.assertEqual(tray.tray_badge_text(120), "99+")
+        self.assertEqual(tray.tray_badge_text(0), "")
+
+    def test_tray_badge_state_updates_and_clears_the_tooltip(self):
+        icon_path = tray.tray_icon_path()
+        instance = tray.WindowsTray(
+            on_open=lambda: None,
+            on_exit=lambda: None,
+            icon_path=icon_path,
+            tooltip="MacRunner - click to open",
+        )
+        self.assertEqual(instance.badge, 0)
+        self.assertEqual(instance.tooltip, "MacRunner - click to open")
+        instance.set_badge(2)
+        self.assertEqual(instance.badge, 2)
+        self.assertEqual(instance.tooltip, "MacRunner - click to open - 2 failed apps in the latest All apps run")
+        instance.set_badge(1)
+        self.assertEqual(instance.badge, 1)
+        self.assertIn("1 failed app in the latest All apps run", instance.tooltip)
+        instance.set_badge(120)
+        self.assertEqual(instance.badge, 120)
+        self.assertEqual(instance.tooltip, "MacRunner - click to open - 120 failed apps in the latest All apps run")
+        instance.set_badge(0)
+        self.assertEqual(instance.badge, 0)
+        self.assertEqual(instance.tooltip, "MacRunner - click to open")
+        instance.set_badge("bad")
+        self.assertEqual(instance.badge, 0)
+
+    def test_controller_updates_the_badge_count_and_clears_it(self):
+        created: list = []
+
+        class FakeTrayIcon:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.started = 0
+                self.stopped = 0
+                self.badges: list[int] = []
+
+            def set_badge(self, failed_count):
+                self.badges.append(failed_count)
+
+            def start(self):
+                self.started += 1
+
+            def stop(self):
+                self.stopped += 1
+
+        def factory(**kwargs):
+            icon = FakeTrayIcon(**kwargs)
+            created.append(icon)
+            return icon
+
+        controller = tray.TrayController(
+            on_open=lambda: None,
+            on_exit=lambda: None,
+            supported=True,
+            factory=factory,
+        )
+        self.assertTrue(controller.sync(True, 2))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].started, 1)
+        self.assertEqual(created[0].badges, [2])
+        self.assertTrue(controller.sync(True, 0))
+        self.assertEqual(created[0].badges, [2, 0])
+        self.assertTrue(controller.sync(True, 1))
+        self.assertEqual(created[0].badges, [2, 0, 1])
+        self.assertEqual(len(created), 1)
+        controller.stop()
+        self.assertEqual(created[0].stopped, 1)
+
     def test_stop_without_start_is_safe(self):
         stopped = tray.WindowsTray(on_open=lambda: None, on_exit=lambda: None)
         stopped.stop()

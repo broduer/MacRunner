@@ -443,6 +443,7 @@ class BrowserUiTests(BrowserTestBase):
                 "preflight.json",
                 "preflight_history.json",
                 "all_apps_history.json",
+                "all_apps_comparison.json",
                 "clipboard_status.json",
                 "logs/setup.log",
                 "logs/vm.log",
@@ -456,6 +457,13 @@ class BrowserUiTests(BrowserTestBase):
             self.assertEqual(json.loads(archive.read("all_apps_history.json").decode("utf-8")), [])
             all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
             self.assertEqual(all_apps_row["entry_count"], 0)
+            comparison = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
+            self.assertFalse(comparison["has_previous"])
+            self.assertEqual(comparison["lines"], [])
+            comparison_row = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+            self.assertFalse(comparison_row["has_previous"])
+            self.assertEqual(comparison_row["new_failure_count"], 0)
+            self.assertEqual(comparison_row["fixed_count"], 0)
             clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
             self.assertIn("No clipboard status has been saved yet.", clipboard["note"])
         self.assertEqual(
@@ -2310,6 +2318,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             "preflight.json",
             "preflight_history.json",
             "all_apps_history.json",
+            "all_apps_comparison.json",
             "clipboard_status.json",
             "logs/setup.log",
             "logs/vm.log",
@@ -2331,6 +2340,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             saved = json.loads(archive.read("preflight.json").decode("utf-8"))
             history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
             all_apps = json.loads(archive.read("all_apps_history.json").decode("utf-8"))
+            comparison = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
             names = archive.namelist()
@@ -2345,6 +2355,12 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertEqual([item["path"] for item in manifest["files"]], names)
         all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
         self.assertEqual(all_apps_row["entry_count"], 1)
+        self.assertFalse(comparison["has_previous"])
+        self.assertEqual(comparison["lines"], [])
+        comparison_row = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+        self.assertFalse(comparison_row["has_previous"])
+        self.assertEqual(comparison_row["new_failure_count"], 0)
+        self.assertEqual(comparison_row["fixed_count"], 0)
         self.assertEqual(clipboard["note"], "No clipboard status has been saved yet.")
         self.assert_clean_console()
 
@@ -2567,6 +2583,142 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
         self.assertEqual(lines[-1], "PASS Second App: fits this Mac.")
         self.assertEqual(self.install_host.preflight_calls, 3)
+        self.assert_clean_console()
+
+    def test_sidebar_readiness_badge_shows_failed_count_and_clears_after_pass(self):
+        self.app.library.update_app("abcdef012345", min_macos="15.0")
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        self.open_app()
+        badge = self.page.locator("#nav-readiness-badge")
+        self.assertTrue(badge.evaluate("(el) => el.hidden"))
+        self.assertEqual(badge.inner_text(), "")
+
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#preflight-card button[data-action="run-preflight"]')
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 0 passed · 2 failed'"
+        )
+        self.page.wait_for_function(
+            "() => { const el = document.getElementById('nav-readiness-badge'); return el && !el.hidden && el.textContent === '2'; }"
+        )
+        self.assertEqual(badge.get_attribute("title"), "2 failed apps in the latest All apps run")
+        self.assertEqual(badge.get_attribute("aria-label"), "2 failed apps in the latest All apps run")
+
+        self.page.locator('a.nav-item[href="#/overview"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#page h1')?.textContent === 'Run Mac apps without leaving this PC.'"
+        )
+        self.page.wait_for_function(
+            "() => { const el = document.getElementById('nav-readiness-badge'); return el && !el.hidden && el.textContent === '2'; }"
+        )
+
+        self.app.library.update_app("abcdef012345", min_macos="13.0")
+        self.app.library.update_app("abcdef012346", min_macos="13.0")
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#preflight-card button[data-action="run-preflight"]')
+        self.page.wait_for_function(
+            "() => { const btn = document.querySelector('#preflight-card button[data-action=\"recheck-preflight-failed\"]'); return btn && !btn.disabled; }"
+        )
+        self.page.locator('button[data-action="recheck-preflight-failed"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Rechecked failed apps. All passed.')"
+        )
+        self.page.wait_for_function(
+            "() => { const el = document.getElementById('nav-readiness-badge'); return el && el.hidden && el.textContent === ''; }"
+        )
+        self.assertEqual(badge.get_attribute("title"), "")
+        self.assertIsNone(badge.get_attribute("aria-label"))
+
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 1 passed · 1 failed'"
+        )
+        self.page.wait_for_function(
+            "() => { const el = document.getElementById('nav-readiness-badge'); return el && !el.hidden && el.textContent === '1'; }"
+        )
+        self.assertEqual(badge.get_attribute("title"), "1 failed app in the latest All apps run")
+        self.assert_clean_console()
+
+    def test_overview_comparison_first_run_new_failure_fixed_and_both(self):
+        def open_overview_card():
+            self.page.locator('a.nav-item[href="#/overview"]').click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#page h1')?.textContent === 'Run Mac apps without leaving this PC.'"
+            )
+            self.page.wait_for_selector("#overview-preflight-summary-card")
+
+        def run_all_apps(expected_total):
+            self.page.locator('a.nav-item[href="#/runtime"]').click()
+            self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+            self.page.wait_for_selector('#preflight-card button[data-action="run-preflight"]')
+            self.page.wait_for_function(
+                "() => { const select = document.getElementById('preflight-app'); return select && select.value === ''; }"
+            )
+            self.page.locator('button[data-action="run-preflight"]').click()
+            expected_json = json.dumps(expected_total)
+            self.page.wait_for_function(
+                f"() => {{ const btn = document.querySelector('#preflight-card button[data-action=\"run-preflight\"]'); return btn && !btn.disabled && document.querySelector('#preflight-card .preflight-app-total')?.textContent === {expected_json}; }}"
+            )
+
+        self.open_app()
+        self.page.wait_for_selector("#overview-preflight-summary-card")
+        self.assertIn("No All apps run yet.", self.page.locator("#overview-preflight-summary-card").inner_text())
+        self.assertEqual(self.page.locator("#overview-preflight-summary-card .overview-allapps-compare").count(), 0)
+
+        self.app.library.update_app("abcdef012345", min_macos="15.0")
+        run_all_apps("All apps: 2 checked · 1 passed · 1 failed")
+        open_overview_card()
+        self.page.wait_for_function(
+            "() => document.querySelector('#overview-preflight-summary-card .overview-allapps-compare')?.dataset.compare === 'first-run'"
+        )
+        first = self.page.locator("#overview-preflight-summary-card .overview-allapps-compare")
+        self.assertIn("First All apps run. Run it again to compare changes.", first.inner_text())
+        self.assertEqual(first.locator(".overview-allapps-change").count(), 0)
+
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        run_all_apps("All apps: 2 checked · 0 passed · 2 failed")
+        open_overview_card()
+        self.page.wait_for_function(
+            "() => document.querySelector('#overview-preflight-summary-card .overview-allapps-compare')?.dataset.compare === 'changes'"
+        )
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertEqual(card.locator(".overview-allapps-change").count(), 1)
+        new_row = card.locator('.overview-allapps-change[data-change="new-failure"]')
+        self.assertEqual(new_row.count(), 1)
+        self.assertEqual(card.locator('.overview-allapps-change[data-change="fixed"]').count(), 0)
+        self.assertIn("New failure: Second App: This app needs macOS 15.0 or newer.", new_row.inner_text())
+        self.assertIn("The connected Mac has macOS 14.5.", new_row.inner_text())
+
+        self.app.library.update_app("abcdef012346", min_macos="13.0")
+        run_all_apps("All apps: 2 checked · 1 passed · 1 failed")
+        open_overview_card()
+        self.page.wait_for_function(
+            "() => document.querySelector('#overview-preflight-summary-card .overview-allapps-change[data-change=\"fixed\"]')?.textContent.includes('Fixed: Second App')"
+        )
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertEqual(card.locator(".overview-allapps-change").count(), 1)
+        fixed_row = card.locator('.overview-allapps-change[data-change="fixed"]')
+        self.assertEqual(fixed_row.count(), 1)
+        self.assertEqual(card.locator('.overview-allapps-change[data-change="new-failure"]').count(), 0)
+        self.assertEqual(fixed_row.inner_text().strip(), "Fixed: Second App")
+
+        self.app.library.update_app("abcdef012345", min_macos="13.0")
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        run_all_apps("All apps: 2 checked · 1 passed · 1 failed")
+        open_overview_card()
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('#overview-preflight-summary-card .overview-allapps-change').length === 2"
+        )
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertEqual(card.locator(".overview-allapps-change").count(), 2)
+        self.assertEqual(card.locator('.overview-allapps-change[data-change="new-failure"]').count(), 1)
+        self.assertEqual(card.locator('.overview-allapps-change[data-change="fixed"]').count(), 1)
+        self.assertIn("New failure: Second App:", card.locator('.overview-allapps-change[data-change="new-failure"]').inner_text())
+        self.assertEqual(card.locator('.overview-allapps-change[data-change="fixed"]').inner_text().strip(), "Fixed: Test App")
         self.assert_clean_console()
 
     def test_readiness_panel_backfills_and_copies_an_old_saved_report(self):

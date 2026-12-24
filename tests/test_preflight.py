@@ -20,6 +20,7 @@ from macrunner.preflight import (
     PREFLIGHT_END,
     PREFLIGHT_MARKER,
     PreflightManager,
+    compare_all_apps_runs,
     evaluate_app_limits,
 )
 from macrunner.remote import CommandResult
@@ -646,6 +647,78 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertTrue(selected["recheck_failed"])
         self.assertEqual(selected["app_summary"]["total"], 1)
         self.assertEqual(selected["lines"][8:], ["PASS Test App: fits this Mac."])
+
+    def test_all_apps_comparison_first_run_new_failure_fixed_and_both(self):
+        def make_run(stamp, failures=(), passed=()):
+            checks = [
+                {
+                    "id": f"app_{app_id}",
+                    "app_id": app_id,
+                    "name": name,
+                    "label": name,
+                    "ok": True,
+                    "status": "pass",
+                    "message": "fits this Mac.",
+                }
+                for app_id, name in passed
+            ]
+            return {
+                "generated_at": stamp,
+                "ok": not failures,
+                "all_apps": True,
+                "summary": {"passed": len(checks), "failed": len(failures)},
+                "lines": [],
+                "checks": checks,
+                "app_summary": {
+                    "total": len(passed) + len(failures),
+                    "passed": len(passed),
+                    "failed": len(failures),
+                    "failures": [dict(item) for item in failures],
+                },
+            }
+
+        before = self.manager.all_apps_comparison()
+        self.assertFalse(before["has_previous"])
+        self.assertEqual(before["lines"], [])
+        self.assertEqual(before["new_failures"], [])
+        self.assertEqual(before["fixed"], [])
+
+        alpha_failed = {"id": "aaaaaaaaaaaa", "name": "Alpha", "reason": "Too old."}
+        beta_failed = {"id": "bbbbbbbbbbbb", "name": "Beta", "reason": "Too big."}
+
+        first = make_run("2026-01-01T00:01:00Z", failures=[alpha_failed], passed=[("bbbbbbbbbbbb", "Beta")])
+        first_cmp = compare_all_apps_runs(first, None)
+        self.assertFalse(first_cmp["has_previous"])
+        self.assertEqual(first_cmp["latest_generated_at"], "2026-01-01T00:01:00Z")
+        self.assertEqual(first_cmp["previous_generated_at"], "")
+        self.assertEqual(first_cmp["lines"], [])
+
+        previous_alpha = make_run("2026-01-01T00:01:00Z", failures=[alpha_failed], passed=[("bbbbbbbbbbbb", "Beta")])
+        latest_new = make_run("2026-01-01T00:02:00Z", failures=[alpha_failed, beta_failed])
+        new_cmp = compare_all_apps_runs(latest_new, previous_alpha)
+        self.assertTrue(new_cmp["has_previous"])
+        self.assertEqual(new_cmp["new_failures"], [{"id": "bbbbbbbbbbbb", "name": "Beta", "reason": "Too big."}])
+        self.assertEqual(new_cmp["fixed"], [])
+        self.assertEqual(new_cmp["lines"], ["New failure: Beta: Too big."])
+
+        previous_both = make_run("2026-01-01T00:02:00Z", failures=[alpha_failed, beta_failed])
+        latest_fixed = make_run("2026-01-01T00:03:00Z", failures=[alpha_failed], passed=[("bbbbbbbbbbbb", "Beta")])
+        fixed_cmp = compare_all_apps_runs(latest_fixed, previous_both)
+        self.assertTrue(fixed_cmp["has_previous"])
+        self.assertEqual(fixed_cmp["new_failures"], [])
+        self.assertEqual(fixed_cmp["fixed"], [{"id": "bbbbbbbbbbbb", "name": "Beta"}])
+        self.assertEqual(fixed_cmp["lines"], ["Fixed: Beta"])
+
+        latest_both = make_run("2026-01-01T00:04:00Z", failures=[beta_failed], passed=[("aaaaaaaaaaaa", "Alpha")])
+        both_cmp = compare_all_apps_runs(latest_both, latest_fixed)
+        self.assertTrue(both_cmp["has_previous"])
+        self.assertEqual(both_cmp["new_failures"], [{"id": "bbbbbbbbbbbb", "name": "Beta", "reason": "Too big."}])
+        self.assertEqual(both_cmp["fixed"], [{"id": "aaaaaaaaaaaa", "name": "Alpha"}])
+        self.assertEqual(both_cmp["lines"], ["New failure: Beta: Too big.", "Fixed: Alpha"])
+
+        unchanged_cmp = compare_all_apps_runs(latest_fixed, latest_fixed)
+        self.assertTrue(unchanged_cmp["has_previous"])
+        self.assertEqual(unchanged_cmp["lines"], [])
 
     def test_all_apps_history_keeps_last_three_newest_first_and_backfills(self):
         self.library.records = {

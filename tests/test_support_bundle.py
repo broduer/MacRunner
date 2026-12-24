@@ -19,6 +19,7 @@ from macrunner.clipboard import (
     record_clipboard_status,
     render_clipboard_panel,
 )
+from macrunner.preflight import compare_all_apps_runs
 from macrunner.server import AppContext
 from macrunner.support import (
     EMPTY_LOG_TEXT,
@@ -294,6 +295,7 @@ class SupportBundleTests(unittest.TestCase):
             ]
             saved_history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
             saved_all_apps = json.loads(archive.read("all_apps_history.json").decode("utf-8"))
+            saved_comparison = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
             saved_clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
 
         for path in (
@@ -303,6 +305,7 @@ class SupportBundleTests(unittest.TestCase):
             "preflight.json",
             "preflight_history.json",
             "all_apps_history.json",
+            "all_apps_comparison.json",
             "clipboard_status.json",
             "logs/setup.log",
             "logs/vm.log",
@@ -311,13 +314,26 @@ class SupportBundleTests(unittest.TestCase):
             self.assertIn(path, names)
         self.assertEqual(manifest["file_count"], len(names))
         self.assertEqual(
-            [{key: value for key, value in item.items() if key != "entry_count"} for item in manifest["files"]],
+            [
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key not in ("entry_count", "has_previous", "new_failure_count", "fixed_count")
+                }
+                for item in manifest["files"]
+            ],
             archive_files,
         )
         self.assertEqual([item["path"] for item in manifest["files"]], names)
         self.assertEqual(manifest["files"][1], {"path": "manifest.json", "size_bytes": len(manifest_bytes)})
         all_apps_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
         self.assertEqual(all_apps_manifest["entry_count"], 1)
+        comparison_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+        self.assertFalse(comparison_manifest["has_previous"])
+        self.assertEqual(comparison_manifest["new_failure_count"], 0)
+        self.assertEqual(comparison_manifest["fixed_count"], 0)
+        self.assertFalse(saved_comparison["has_previous"])
+        self.assertEqual(saved_comparison["lines"], [])
         self.assertEqual(len(saved_all_apps), 1)
         self.assertEqual(saved_all_apps[0]["label"], "All apps")
         self.assertTrue(manifest["generated_at"])
@@ -345,17 +361,25 @@ class SupportBundleTests(unittest.TestCase):
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
             all_apps = json.loads(archive.read("all_apps_history.json").decode("utf-8"))
+            comparison = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
             clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
             self.assertEqual(archive.read("preflight_history.json").decode("utf-8"), "[]\n")
             self.assertEqual(archive.read("all_apps_history.json").decode("utf-8"), "[]\n")
         self.assertEqual(history, [])
         self.assertEqual(all_apps, [])
+        self.assertFalse(comparison["has_previous"])
+        self.assertEqual(comparison["lines"], [])
         self.assertEqual([item["path"] for item in manifest["files"]], names)
         self.assertEqual(manifest["file_count"], len(names))
         all_apps_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
         self.assertEqual(all_apps_manifest["entry_count"], 0)
+        comparison_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+        self.assertFalse(comparison_manifest["has_previous"])
+        self.assertEqual(comparison_manifest["new_failure_count"], 0)
+        self.assertEqual(comparison_manifest["fixed_count"], 0)
         self.assertIn("preflight_history.json", names)
         self.assertIn("all_apps_history.json", names)
+        self.assertIn("all_apps_comparison.json", names)
         self.assertIn("clipboard_status.json", names)
         self.assertIn("manifest.json", names)
         self.assertIsNone(clipboard["ok"])
@@ -370,7 +394,17 @@ class SupportBundleTests(unittest.TestCase):
                 "ok": True,
                 "summary": {"passed": 9, "failed": 0},
                 "lines": ["PASS Second App: fits this Mac."],
-                "checks": [],
+                "checks": [
+                    {
+                        "id": "app_abcdef012346",
+                        "app_id": "abcdef012346",
+                        "name": "Second App",
+                        "label": "Second App",
+                        "ok": True,
+                        "status": "pass",
+                        "message": "fits this Mac.",
+                    }
+                ],
                 "all_apps": True,
                 "recheck_failed": True,
                 "app_summary": {"total": 1, "passed": 1, "failed": 0, "failures": []},
@@ -382,7 +416,18 @@ class SupportBundleTests(unittest.TestCase):
                 "lines": ["FAIL Second App: This app needs macOS 15.0 or newer."],
                 "checks": [],
                 "all_apps": True,
-                "app_summary": {"total": 2, "passed": 1, "failed": 1, "failures": []},
+                "app_summary": {
+                    "total": 2,
+                    "passed": 1,
+                    "failed": 1,
+                    "failures": [
+                        {
+                            "id": "abcdef012346",
+                            "name": "Second App",
+                            "reason": "This app needs macOS 15.0 or newer.",
+                        }
+                    ],
+                },
             },
             {
                 "generated_at": "2026-12-24T01:00:00Z",
@@ -401,9 +446,12 @@ class SupportBundleTests(unittest.TestCase):
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             saved_bytes = archive.read("all_apps_history.json")
             saved = json.loads(saved_bytes.decode("utf-8"))
+            comparison_bytes = archive.read("all_apps_comparison.json")
+            saved_comparison = json.loads(comparison_bytes.decode("utf-8"))
             manifest_bytes = archive.read("manifest.json")
 
         self.assertIn("all_apps_history.json", names)
+        self.assertIn("all_apps_comparison.json", names)
         self.assertEqual(len(saved), 2)
         self.assertEqual([item["label"] for item in saved], ["Recheck", "All apps"])
         self.assertTrue(saved[0]["recheck_failed"])
@@ -414,6 +462,15 @@ class SupportBundleTests(unittest.TestCase):
         all_apps_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
         self.assertEqual(all_apps_manifest["entry_count"], 2)
         self.assertEqual(all_apps_manifest["size_bytes"], len(saved_bytes))
+        self.assertTrue(saved_comparison["has_previous"])
+        self.assertEqual(saved_comparison["new_failures"], [])
+        self.assertEqual(saved_comparison["fixed"], [{"id": "abcdef012346", "name": "Second App"}])
+        self.assertEqual(saved_comparison["lines"], ["Fixed: Second App"])
+        comparison_manifest = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+        self.assertTrue(comparison_manifest["has_previous"])
+        self.assertEqual(comparison_manifest["new_failure_count"], 0)
+        self.assertEqual(comparison_manifest["fixed_count"], 1)
+        self.assertEqual(comparison_manifest["size_bytes"], len(comparison_bytes))
         self.assertEqual([item["path"] for item in manifest["files"]], names)
         self.assertEqual(manifest["files"][1], {"path": "manifest.json", "size_bytes": len(manifest_bytes)})
 
@@ -536,9 +593,16 @@ class SupportBundleTests(unittest.TestCase):
             self.assertIsNone(placeholder["ok"])
             self.assertIn("No Mac connection preflight has run yet.", placeholder["note"])
             self.assertEqual(json.loads(archive.read("all_apps_history.json").decode("utf-8")), [])
+            comparison = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
             self.assertEqual(row["entry_count"], 0)
+            self.assertFalse(comparison["has_previous"])
+            self.assertEqual(comparison["lines"], [])
+            comparison_row = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+            self.assertFalse(comparison_row["has_previous"])
+            self.assertEqual(comparison_row["new_failure_count"], 0)
+            self.assertEqual(comparison_row["fixed_count"], 0)
 
     def test_support_bundle_entries_lists_paths_and_sizes(self):
         raw, _filename = build_support_bundle(
@@ -556,9 +620,61 @@ class SupportBundleTests(unittest.TestCase):
             ]
         self.assertEqual(entries, expected)
         paths = [entry["path"] for entry in entries]
-        for path in ("README.txt", "diagnostics.json", "preflight.json", "preflight_history.json", "all_apps_history.json", "logs/setup.log", "logs/vm.log", "logs/launch.log", "logs/installs/install.log"):
+        for path in ("README.txt", "diagnostics.json", "preflight.json", "preflight_history.json", "all_apps_history.json", "all_apps_comparison.json", "logs/setup.log", "logs/vm.log", "logs/launch.log", "logs/installs/install.log"):
             self.assertIn(path, paths)
         self.assertTrue(all(isinstance(entry["size_bytes"], int) and entry["size_bytes"] > 0 for entry in entries))
+
+    def test_support_bundle_comparison_json_and_manifest_for_all_change_kinds(self):
+        alpha_failed = {"id": "aaaaaaaaaaaa", "name": "Alpha", "reason": "Too old."}
+        beta_failed = {"id": "bbbbbbbbbbbb", "name": "Beta", "reason": "Too big."}
+
+        def run(stamp, failures=(), passed=()):
+            return {
+                "generated_at": stamp,
+                "all_apps": True,
+                "checks": [
+                    {"id": f"app_{app_id}", "app_id": app_id, "name": name, "status": "pass", "ok": True}
+                    for app_id, name in passed
+                ],
+                "app_summary": {
+                    "total": len(passed) + len(failures),
+                    "passed": len(passed),
+                    "failed": len(failures),
+                    "failures": [dict(item) for item in failures],
+                },
+            }
+
+        first = run("2026-01-01T00:01:00Z", failures=[alpha_failed], passed=[("bbbbbbbbbbbb", "Beta")])
+        new_failure = run("2026-01-01T00:02:00Z", failures=[alpha_failed, beta_failed])
+        fixed = run("2026-01-01T00:03:00Z", failures=[alpha_failed], passed=[("bbbbbbbbbbbb", "Beta")])
+        both = run("2026-01-01T00:04:00Z", failures=[beta_failed], passed=[("aaaaaaaaaaaa", "Alpha")])
+        cases = (
+            ("first-run", first, None, [], 0, 0),
+            ("new-failure", new_failure, first, ["New failure: Beta: Too big."], 1, 0),
+            ("fixed", fixed, new_failure, ["Fixed: Beta"], 0, 1),
+            ("both", both, fixed, ["New failure: Beta: Too big.", "Fixed: Alpha"], 1, 1),
+        )
+        for name, latest, previous, lines, new_count, fixed_count in cases:
+            with self.subTest(case=name):
+                comparison = compare_all_apps_runs(latest, previous)
+                raw, _filename = build_support_bundle(
+                    diagnostics={"vm_setup": {}},
+                    setup_log="",
+                    vm_log="",
+                    launch_log="",
+                    install_logs=[],
+                    all_apps_history=[item for item in (latest, previous) if item is not None],
+                    all_apps_comparison=comparison,
+                )
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    saved = json.loads(archive.read("all_apps_comparison.json").decode("utf-8"))
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                self.assertEqual(saved["lines"], lines)
+                self.assertEqual(saved["has_previous"], previous is not None)
+                row = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+                self.assertEqual(row["has_previous"], previous is not None)
+                self.assertEqual(row["new_failure_count"], new_count)
+                self.assertEqual(row["fixed_count"], fixed_count)
 
 
 if __name__ == "__main__":

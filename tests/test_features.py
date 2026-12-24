@@ -53,6 +53,10 @@ class FakeTray:
         self.start_error = start_error
         self.started = 0
         self.stopped = 0
+        self.badges: list[int] = []
+
+    def set_badge(self, failed_count: int) -> None:
+        self.badges.append(failed_count)
 
     def start(self) -> None:
         if self.start_error is not None:
@@ -2165,6 +2169,7 @@ class ServeCliTests(unittest.TestCase):
             self.assertGreaterEqual(tray.stopped, 1)
             self.assertEqual(tray.icon_path, Path("favicon.ico"))
             self.assertIn("MacRunner", tray.tooltip)
+            self.assertEqual(tray.badges, [0])
             timer.assert_not_called()
             browser.assert_called_once_with("http://127.0.0.1:3847/?key=run-key")
             self.assertTrue(httpd.shutdown.called)

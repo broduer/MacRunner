@@ -122,18 +122,13 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Download support bundle", body)
         self.assertIn(b"/api/support/bundle/preview", body)
         self.assertIn(b"Support bundle preview", body)
-        self.assertIn(b"/api/runtime/preflight", body)
-        self.assertIn(b"Check all apps", body)
-        self.assertIn(b"Check app", body)
         self.assertIn(b"Readiness", body)
-        self.assertIn(b"Copy report", body)
-        self.assertIn(b"copy-preflight-report", body)
         self.assertIn(b"Open support folder", body)
-        self.assertIn(b"preflight_history.json", body)
         self.assertIn(b"/api/install/queue", body)
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
         self.assertIn(b"./clipboard.js", body)
+        self.assertIn(b"./readiness.js", body)
 
         status, headers, body = self.request("GET", "/static/clipboard.js")
         self.assertEqual(status, 200)
@@ -156,6 +151,26 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"vnc-clipboard-refresh", body)
         self.assertIn(b"ArrowDown", body)
         self.assertIn(b"Refresh failed:", body)
+
+        status, headers, body = self.request("GET", "/static/readiness.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"/api/runtime/preflight",
+            b"Check all apps",
+            b"Check app",
+            b"Readiness",
+            b"Copy report",
+            b"copy-preflight-report",
+            b"preflight_history.json",
+            b"all_apps_comparison.json",
+            b"New failure:",
+            b"Fixed:",
+            b"nav-readiness-badge",
+            b"recheckFailedFromResult",
+            b"overview-preflight-summary-card",
+        ):
+            self.assertIn(marker, body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1261,7 +1276,7 @@ class DailyUseSettingsApiTests(ServerTestBase):
             self.assertTrue(data["startup"]["registered"])
             self.assertTrue(data["startup"]["matches"])
             self.assertEqual(registry.value, data["startup"]["command"])
-            tray_sync.assert_called_once_with(True)
+            tray_sync.assert_called_once_with(True, 0)
             stored = self.app.config_store.load()["runtime"]
             self.assertTrue(stored["auto_start_vm"])
             self.assertTrue(stored["auto_connect_display"])
@@ -1276,7 +1291,7 @@ class DailyUseSettingsApiTests(ServerTestBase):
             self.assertTrue(runtime["stop_vm_on_exit"])
             self.assertTrue(runtime["start_at_sign_in"])
             self.assertEqual(registry.value, data["startup"]["command"])
-            self.assertEqual(tray_sync.call_args_list[-1], mock.call(True))
+            self.assertEqual(tray_sync.call_args_list[-1], mock.call(True, 0))
 
             for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit", "start_at_sign_in"):
                 for value in ("yes", 1, None):
@@ -1297,7 +1312,7 @@ class DailyUseSettingsApiTests(ServerTestBase):
             self.assertIsNone(registry.value)
             self.assertFalse(self.app.config_store.load()["runtime"]["start_at_sign_in"])
             self.assertTrue(self.app.config_store.load()["runtime"]["auto_start_vm"])
-            self.assertEqual([call.args[0] for call in tray_sync.call_args_list], [True, True, False])
+            self.assertEqual([call.args for call in tray_sync.call_args_list], [(True, 0), (True, 0), (False, 0)])
 
     def test_start_at_sign_in_failures_do_not_save_the_setting(self):
         unsupported = FakeStartupRegistry(supported=False)
@@ -1868,6 +1883,7 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             "preflight.json",
             "preflight_history.json",
             "all_apps_history.json",
+            "all_apps_comparison.json",
             "clipboard_status.json",
             "logs/setup.log",
             "logs/vm.log",
@@ -1908,15 +1924,27 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             names = archive.namelist()
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
         self.assertEqual([item["path"] for item in manifest["files"]], names)
-        for path in ("manifest.json", "preflight_history.json", "all_apps_history.json", "clipboard_status.json"):
+        for path in (
+            "manifest.json",
+            "preflight_history.json",
+            "all_apps_history.json",
+            "all_apps_comparison.json",
+            "clipboard_status.json",
+        ):
             self.assertIn(path, names)
         all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
         self.assertEqual(all_apps_row["entry_count"], 0)
+        comparison_row = next(item for item in manifest["files"] if item["path"] == "all_apps_comparison.json")
+        self.assertFalse(comparison_row["has_previous"])
+        self.assertEqual(comparison_row["new_failure_count"], 0)
+        self.assertEqual(comparison_row["fixed_count"], 0)
 
     def test_overview_shows_latest_all_apps_summary_and_updates_after_recheck(self):
         status, _headers, overview = self.json_request("GET", "/api/overview")
         self.assertEqual(status, 200, overview)
         self.assertIsNone(overview["preflight"]["latest_all_apps"])
+        self.assertFalse(overview["preflight"]["comparison"]["has_previous"])
+        self.assertEqual(overview["preflight"]["comparison"]["lines"], [])
 
         self._seed_app("abcdef012345", "Test App")
         self._seed_app("abcdef012346", "Future App", min_macos="15.0")
@@ -1946,6 +1974,14 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             self.assertEqual(latest["app_summary"]["failed"], 1)
             self.assertEqual([item["name"] for item in latest["app_summary"]["failures"]], ["Future App"])
             self.assertFalse(latest.get("recheck_failed", False))
+            first_comparison = overview["preflight"]["comparison"]
+            self.assertFalse(first_comparison["has_previous"])
+            self.assertEqual(first_comparison["latest_generated_at"], result["generated_at"])
+            self.assertEqual(first_comparison["previous_generated_at"], "")
+            self.assertEqual(first_comparison["new_failures"], [])
+            self.assertEqual(first_comparison["fixed"], [])
+            self.assertEqual(first_comparison["lines"], [])
+            self.assertEqual(data["comparison"], first_comparison)
 
             self.app.library.update_app("abcdef012346", min_macos="13.0")
             status, _headers, data = self.json_request(
@@ -1963,6 +1999,38 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             self.assertEqual(latest["app_summary"]["total"], 1)
             self.assertEqual(latest["app_summary"]["passed"], 1)
             self.assertEqual(latest["app_summary"]["failed"], 0)
+            comparison = overview["preflight"]["comparison"]
+            self.assertTrue(comparison["has_previous"])
+            self.assertEqual(comparison["new_failures"], [])
+            self.assertEqual(comparison["fixed"], [{"id": "abcdef012346", "name": "Future App"}])
+            self.assertEqual(comparison["lines"], ["Fixed: Future App"])
+
+    def test_preflight_updates_tray_count_and_clears_when_latest_run_passes(self):
+        tray_sync = mock.Mock()
+        self.app.tray_sync = tray_sync
+        self.assertEqual(self.app.latest_preflight_failed_count(), 0)
+        self._seed_app("abcdef012345", "Test App")
+        self._seed_app("abcdef012346", "Future App", min_macos="15.0")
+
+        def run(script: str, timeout: int = 30) -> CommandResult:
+            return CommandResult(0, self._probe(), "")
+
+        host = SimpleNamespace(run=run)
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"all_apps": True})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["result"]["app_summary"]["failed"], 1)
+            self.assertEqual(tray_sync.call_args_list[-1], mock.call(False, 1))
+            self.assertEqual(self.app.latest_preflight_failed_count(), 1)
+
+            self.app.library.update_app("abcdef012346", min_macos="13.0")
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"recheck_failed": True})
+            self.assertEqual(status, 200, data)
+            self.assertTrue(data["result"]["ok"])
+            self.assertEqual(tray_sync.call_args_list[-1], mock.call(False, 0))
+            self.assertEqual(self.app.latest_preflight_failed_count(), 0)
 
     def test_all_apps_preflight_api_runs_one_probe_and_keeps_one_history_entry(self):
         self._seed_app("abcdef012345", "Test App")
