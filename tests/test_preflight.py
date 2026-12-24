@@ -720,6 +720,33 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertTrue(unchanged_cmp["has_previous"])
         self.assertEqual(unchanged_cmp["lines"], [])
 
+        summary_only_fixed = {
+            "generated_at": "2026-01-01T00:05:00Z",
+            "ok": True,
+            "all_apps": True,
+            "checks": [],
+            "app_summary": {"total": 1, "passed": 1, "failed": 0, "failures": []},
+        }
+        summary_fixed_cmp = compare_all_apps_runs(summary_only_fixed, previous_alpha)
+        self.assertEqual(summary_fixed_cmp["fixed"], [{"id": "aaaaaaaaaaaa", "name": "Alpha"}])
+        self.assertEqual(summary_fixed_cmp["lines"], ["Fixed: Alpha"])
+
+        summary_ambiguous = compare_all_apps_runs(summary_only_fixed, previous_both)
+        self.assertEqual(summary_ambiguous["fixed"], [])
+        self.assertEqual(summary_ambiguous["lines"], [])
+
+        summary_only_failure = {
+            "generated_at": "2026-01-01T00:05:00Z",
+            "ok": False,
+            "all_apps": True,
+            "checks": [],
+            "app_summary": {"total": 1, "passed": 0, "failed": 1, "failures": [beta_failed]},
+        }
+        summary_failure_cmp = compare_all_apps_runs(summary_only_failure, previous_alpha)
+        self.assertEqual(summary_failure_cmp["new_failures"], [{"id": "bbbbbbbbbbbb", "name": "Beta", "reason": "Too big."}])
+        self.assertEqual(summary_failure_cmp["fixed"], [])
+        self.assertEqual(summary_failure_cmp["lines"], ["New failure: Beta: Too big."])
+
     def test_all_apps_history_keeps_last_three_newest_first_and_backfills(self):
         self.library.records = {
             APP_ID: {

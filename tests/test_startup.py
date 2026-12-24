@@ -337,6 +337,9 @@ class TrayHelperTests(unittest.TestCase):
         self.assertEqual(tray.tray_tooltip("MacRunner", 0), "MacRunner")
         self.assertEqual(tray.tray_tooltip("MacRunner", -2), "MacRunner")
         self.assertEqual(tray.tray_tooltip("MacRunner", "bad"), "MacRunner")
+        self.assertEqual(tray.tray_failed_label(1), "1 failed app in the latest All apps run")
+        self.assertEqual(tray.tray_failed_label(3), "3 failed apps in the latest All apps run")
+        self.assertEqual(tray.tray_failed_label(0), "")
         long_tip = tray.tray_tooltip("x" * 200, 2)
         self.assertEqual(len(long_tip), 127)
         self.assertTrue(long_tip.endswith("- 2 failed apps in the latest All apps run"))
@@ -375,9 +378,15 @@ class TrayHelperTests(unittest.TestCase):
         )
         self.assertEqual(instance.badge, 0)
         self.assertEqual(instance.tooltip, "MacRunner - click to open")
+        updates: list[int] = []
+        instance._post_update = lambda: updates.append(instance.badge)
+        instance.set_badge(0)
+        self.assertEqual(updates, [])
         instance.set_badge(2)
         self.assertEqual(instance.badge, 2)
         self.assertEqual(instance.tooltip, "MacRunner - click to open - 2 failed apps in the latest All apps run")
+        instance.set_badge(2)
+        self.assertEqual(updates, [2])
         instance.set_badge(1)
         self.assertEqual(instance.badge, 1)
         self.assertIn("1 failed app in the latest All apps run", instance.tooltip)
@@ -389,6 +398,7 @@ class TrayHelperTests(unittest.TestCase):
         self.assertEqual(instance.tooltip, "MacRunner - click to open")
         instance.set_badge("bad")
         self.assertEqual(instance.badge, 0)
+        self.assertEqual(updates, [2, 1, 120, 0])
 
     def test_controller_updates_the_badge_count_and_clears_it(self):
         created: list = []

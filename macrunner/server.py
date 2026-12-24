@@ -319,6 +319,7 @@ class AppContext:
             install_logs.append(
                 (str(log_info.get("filename") or f"{log_id}.log"), str(data.get("content") or ""))
             )
+        all_apps_history, all_apps_comparison = self.preflight.all_apps_snapshot()
         return build_support_bundle(
             diagnostics=diagnostics,
             setup_log=build_setup_log(diagnostics),
@@ -327,8 +328,8 @@ class AppContext:
             install_logs=install_logs,
             preflight=self.preflight.last_result(),
             preflight_history=self.preflight.history(),
-            all_apps_history=self.preflight.all_apps_history(),
-            all_apps_comparison=self.preflight.all_apps_comparison(),
+            all_apps_history=all_apps_history,
+            all_apps_comparison=all_apps_comparison,
             clipboard_status=clipboard_status_for_bundle(self.data_dir),
             config=cfg,
             extra_secrets=tuple(secrets),
@@ -365,8 +366,7 @@ class AppContext:
             app["running"] = app["id"] in running
         extractor = dmg_tool_label(data_dir=self.data_dir)
         first_boot = self.first_boot_payload(setup_state=setup_state, status=status)
-        all_apps_history = self.preflight.all_apps_history()
-        comparison = self.preflight.all_apps_comparison()
+        all_apps_history, comparison = self.preflight.all_apps_snapshot()
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -876,14 +876,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
             if path == "/api/runtime/preflight":
+                all_apps_history, comparison = app.preflight.all_apps_snapshot()
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "result": app.preflight.last_result(),
                         "history": app.preflight.history(),
-                        "all_apps_history": app.preflight.all_apps_history(),
-                        "comparison": app.preflight.all_apps_comparison(),
+                        "all_apps_history": all_apps_history,
+                        "comparison": comparison,
                         "apps": _preflight_app_options(app.library),
                     },
                 )
@@ -971,14 +972,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     recheck_failed=recheck_failed,
                 )
                 app.refresh_tray()
+                all_apps_history, comparison = app.preflight.all_apps_snapshot()
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "result": result,
                         "history": app.preflight.history(),
-                        "all_apps_history": app.preflight.all_apps_history(),
-                        "comparison": app.preflight.all_apps_comparison(),
+                        "all_apps_history": all_apps_history,
+                        "comparison": comparison,
                         "apps": _preflight_app_options(app.library),
                     },
                 )

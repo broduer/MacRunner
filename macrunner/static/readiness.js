@@ -518,10 +518,8 @@ export function createReadinessController({
   }
 
   return {
-    cardHtml: preflightCardHtml,
     refreshPreflightDom,
     loadPreflight,
-    submitPreflight,
     runPreflight,
     recheckFailedApps,
     recheckFailedFromOverview,
@@ -529,7 +527,6 @@ export function createReadinessController({
     copyPreflightReport,
     copyPreflightHistory,
     openPreflightAllAppsHistory,
-    applyPreflightMeta,
     selectApp,
     overviewSummaryHtml: overviewPreflightSummaryHtml,
     refreshOverviewSummary: refreshOverviewPreflightSummary,

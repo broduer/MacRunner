@@ -255,6 +255,12 @@ def _passed_app_keys(run: dict[str, Any] | None) -> set[str]:
     return passed
 
 
+def _positive_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
 def compare_all_apps_runs(latest: dict[str, Any] | None, previous: dict[str, Any] | None) -> dict[str, Any]:
     """Compare the latest two All apps runs and list new failures and fixed apps."""
     latest_run = latest if isinstance(latest, dict) else None
@@ -281,13 +287,33 @@ def compare_all_apps_runs(latest: dict[str, Any] | None, previous: dict[str, Any
         for entry in current_failures
         if (entry["id"] or entry["name"]) not in previous_keys
     ]
-    passed_keys = _passed_app_keys(latest_run)
-    fixed = [
-        {"id": entry["id"], "name": entry["name"]}
-        for entry in previous_failures
-        if (entry["id"] or entry["name"]) not in current_keys
-        and (entry["id"] in passed_keys or entry["name"] in passed_keys)
+    candidates = [
+        entry for entry in previous_failures if (entry["id"] or entry["name"]) not in current_keys
     ]
+    checks = latest_run.get("checks") if isinstance(latest_run.get("checks"), list) else []
+    has_app_checks = any(
+        isinstance(check, dict) and (check.get("app_id") or str(check.get("id") or "").startswith("app_"))
+        for check in checks
+    )
+    if has_app_checks:
+        passed_keys = _passed_app_keys(latest_run)
+        fixed = [
+            {"id": entry["id"], "name": entry["name"]}
+            for entry in candidates
+            if entry["id"] in passed_keys or entry["name"] in passed_keys
+        ]
+    else:
+        # Old runs can keep only app_summary. Infer fixed apps only when the
+        # summary shows enough passes to cover every previous failure that is
+        # no longer failing; a partial recheck is too ambiguous to call fixed.
+        summary_total = _positive_count(latest_summary.get("total"))
+        summary_passed = _positive_count(latest_summary.get("passed"))
+        infer_fixed = summary_total >= len(previous_failures) and summary_passed >= len(candidates)
+        fixed = [
+            {"id": entry["id"], "name": entry["name"]}
+            for entry in candidates
+            if infer_fixed
+        ]
     lines: list[str] = []
     for entry in new_failures:
         line = f"New failure: {entry['name']}"
@@ -365,10 +391,15 @@ class PreflightManager:
         merged.sort(key=lambda item: str(item.get("generated_at") or ""), reverse=True)
         return merged[:PREFLIGHT_ALL_APPS_HISTORY_LIMIT]
 
+    def all_apps_snapshot(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return All apps history and its comparison from one history read."""
+        runs = self.all_apps_history()
+        comparison = compare_all_apps_runs(runs[0] if runs else None, runs[1] if len(runs) > 1 else None)
+        return runs, comparison
+
     def all_apps_comparison(self) -> dict[str, Any]:
         """Return new failures and fixed apps for the latest two All apps runs."""
-        runs = self.all_apps_history()
-        return compare_all_apps_runs(runs[0] if runs else None, runs[1] if len(runs) > 1 else None)
+        return self.all_apps_snapshot()[1]
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
         if app_id in (None, ""):

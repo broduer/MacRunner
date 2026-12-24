@@ -41,13 +41,20 @@ def tray_badge_text(failed_count: Any) -> str:
     return str(count) if count <= 99 else "99+"
 
 
-def tray_tooltip(title: str = "MacRunner", failed_count: Any = 0) -> str:
-    base = (title or "MacRunner ").strip() or "MacRunner"
+def tray_failed_label(failed_count: Any) -> str:
     count = tray_failed_count(failed_count)
     if count <= 0:
-        return base[:127]
+        return ""
     noun = "app" if count == 1 else "apps"
-    suffix = f" - {count} failed {noun} in the latest All apps run"
+    return f"{count} failed {noun} in the latest All apps run"
+
+
+def tray_tooltip(title: str = "MacRunner", failed_count: Any = 0) -> str:
+    base = (title or "MacRunner ").strip() or "MacRunner"
+    label = tray_failed_label(failed_count)
+    if not label:
+        return base[:127]
+    suffix = f" - {label}"
     room = 127 - len(suffix)
     clipped = base[: max(0, room)].rstrip()
     return f"{clipped}{suffix}" if clipped else suffix.lstrip(" -")[:127]
@@ -303,6 +310,8 @@ class WindowsTray:
         """Show the failed app count in the tray icon, tooltip, and menu."""
         count = tray_failed_count(failed_count)
         with self._actions_lock:
+            if count == self.badge:
+                return
             self.badge = count
             self.tooltip = tray_tooltip(self._title, count)
             post_update = self._post_update
@@ -473,6 +482,8 @@ class WindowsTray:
         user32.LoadImageW.restype = wintypes.HANDLE
         user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
         user32.LoadIconW.restype = wintypes.HICON
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
         user32.CreatePopupMenu.argtypes = []
         user32.CreatePopupMenu.restype = wintypes.HMENU
         user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
@@ -532,6 +543,8 @@ class WindowsTray:
             def __init__(self) -> None:
                 self.hwnd = None
                 self.icon = None
+                self.custom_icon = None
+                self.shown_custom = None
                 self.icon_added = False
                 self.window_proc = None
 
@@ -554,10 +567,12 @@ class WindowsTray:
             operation = NIM_MODIFY if state.icon_added else NIM_ADD
             data = notify_data(hwnd)
             if shell32.Shell_NotifyIconW(operation, ctypes.byref(data)):
-                was_added = state.icon_added
                 state.icon_added = True
-                if not was_added:
-                    user32.KillTimer(hwnd, TIMER_RETRY)
+                user32.KillTimer(hwnd, TIMER_RETRY)
+                previous_custom = state.shown_custom
+                state.shown_custom = state.custom_icon
+                if previous_custom and previous_custom != state.shown_custom:
+                    user32.DestroyIcon(previous_custom)
                 return True
             return False
 
@@ -588,10 +603,8 @@ class WindowsTray:
                 return
             try:
                 user32.AppendMenuW(menu, MF_STRING, TrayActions.OPEN, "Open MacRunner")
-                count = self.badge
-                if count > 0:
-                    noun = "app" if count == 1 else "apps"
-                    status = f"{count} failed {noun} in the latest All apps run"
+                status = tray_failed_label(self.badge)
+                if status:
                     user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status)
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
                 user32.AppendMenuW(menu, MF_STRING, TrayActions.EXIT, "Exit MacRunner")
@@ -624,8 +637,14 @@ class WindowsTray:
                         show_menu(hwnd)
                     return 0
                 if message == WM_UPDATE:
-                    state.icon = badge_icon_for(self.badge) or base_icon
-                    add_icon(hwnd)
+                    new_custom = badge_icon_for(self.badge)
+                    old_custom = state.custom_icon
+                    state.custom_icon = new_custom
+                    state.icon = new_custom or base_icon
+                    if old_custom and old_custom != new_custom and old_custom != state.shown_custom:
+                        user32.DestroyIcon(old_custom)
+                    if not add_icon(hwnd):
+                        user32.SetTimer(hwnd, TIMER_RETRY, 2000, None)
                     return 0
                 if message == taskbar_created and taskbar_created:
                     state.icon_added = False
@@ -670,11 +689,15 @@ class WindowsTray:
 
         hinstance = kernel32.GetModuleHandleW(None)
         base_icon = None
+        base_icon_owned = False
         if self.icon_path is not None and Path(self.icon_path).is_file():
             base_icon = user32.LoadImageW(None, str(self.icon_path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+            base_icon_owned = bool(base_icon)
         if not base_icon:
             base_icon = user32.LoadIconW(None, ctypes.c_void_p(32512))
-        state.icon = badge_icon_for(self.badge) or base_icon
+        initial_custom = badge_icon_for(self.badge)
+        state.custom_icon = initial_custom
+        state.icon = initial_custom or base_icon
 
         window_proc = WNDPROC(wnd_proc)
         state.window_proc = window_proc
@@ -718,6 +741,14 @@ class WindowsTray:
                     self._hwnd = None
                     self._post_update = None
                 self._post_close = None
+            custom_icons: list[Any] = []
+            for custom in (state.custom_icon, state.shown_custom):
+                if custom and custom not in custom_icons:
+                    custom_icons.append(custom)
+            for custom in custom_icons:
+                user32.DestroyIcon(custom)
+            if base_icon_owned and base_icon:
+                user32.DestroyIcon(base_icon)
             for badge_file in badge_files:
                 try:
                     badge_file.unlink(missing_ok=True)
@@ -748,7 +779,6 @@ class TrayController:
         self._factory = factory if factory is not None else create_tray
         self._lock = threading.RLock()
         self._tray: WindowsTray | None = None
-        self._failed_count = 0
         self.error = ""
 
     @property
@@ -760,7 +790,6 @@ class TrayController:
         want = self._supported and (self._forced or bool(enabled))
         count = tray_failed_count(failed_count)
         with self._lock:
-            self._failed_count = count
             if want and self._tray is None:
                 tray: WindowsTray | None = None
                 try:
