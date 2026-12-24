@@ -2015,10 +2015,11 @@ class DisplayClipboardApiTests(ServerTestBase):
             ({"text": " \n\t "}, "Enter text to send to the Mac clipboard."),
             ({"text": 42}, "Enter text to send to the Mac clipboard."),
             ({"text": "bad\x00text"}, "null character"),
+            ({"text": "bad\ud800text"}, "invalid characters"),
             ({"text": "x" * (MAX_CLIPBOARD_CHARS + 1)}, "64,000 characters or fewer"),
         )
         for payload, fragment in cases:
-            with self.subTest(payload=str(payload)[:40]):
+            with self.subTest(payload=repr(payload)[:48]):
                 status, _headers, data = self.json_request("POST", "/api/display/clipboard", payload)
                 self.assertEqual(status, 400)
                 self.assertEqual(data["error"]["code"], "bad_request")

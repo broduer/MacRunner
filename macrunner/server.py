@@ -34,7 +34,7 @@ from .library import Library, LibraryError
 from .preflight import PreflightManager
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
-from .remote import MAX_CLIPBOARD_CHARS, RemoteError, find_ssh_tool
+from .remote import RemoteError, find_ssh_tool, validate_clipboard_text
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
@@ -824,19 +824,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if method == "POST":
             if path == "/api/display/clipboard":
                 body = self._read_json()
-                text = body.get("text")
-                if not isinstance(text, str) or not text.strip():
-                    raise AppError("Enter text to send to the Mac clipboard.", code="bad_request", status=400)
-                if "\x00" in text:
-                    raise AppError(
-                        "The clipboard text has a null character. Remove it and try again.", code="bad_request", status=400
-                    )
-                if len(text) > MAX_CLIPBOARD_CHARS:
-                    raise AppError(
-                        f"The clipboard text is too long. Use {MAX_CLIPBOARD_CHARS:,} characters or fewer.",
-                        code="bad_request",
-                        status=400,
-                    )
+                try:
+                    text = validate_clipboard_text(body.get("text"))
+                except ValueError as exc:
+                    raise AppError(str(exc), code="bad_request", status=400) from None
                 try:
                     app.runtime.get_host().copy_to_clipboard(text)
                 except RemoteError as exc:

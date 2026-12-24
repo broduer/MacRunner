@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from macrunner.remote import CommandResult, MacHost, RemoteError
+from macrunner.remote import MAX_CLIPBOARD_CHARS, CommandResult, MacHost, RemoteError
 
 
 class MacHostClipboardTests(unittest.TestCase):
@@ -72,6 +72,22 @@ class MacHostClipboardTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
         self.assertEqual(destination.read_text(encoding="utf-8"), text)
+
+    def test_copy_to_clipboard_rejects_invalid_text_before_ssh(self):
+        cases = (
+            ("", "Enter text to send to the Mac clipboard."),
+            (" \n\t ", "Enter text to send to the Mac clipboard."),
+            ("bad\x00text", "null character"),
+            ("x" * (MAX_CLIPBOARD_CHARS + 1), "64,000 characters or fewer"),
+            ("bad\ud800text", "invalid characters"),
+        )
+        with mock.patch.object(self.host, "run") as run:
+            for text, fragment in cases:
+                with self.subTest(fragment=fragment):
+                    with self.assertRaises(ValueError) as caught:
+                        self.host.copy_to_clipboard(text)
+                    self.assertIn(fragment, str(caught.exception))
+        run.assert_not_called()
 
     def test_copy_to_clipboard_reports_missing_pbcopy(self):
         result = CommandResult(127, "", "MACRUNNER_ERROR:pbcopy is not available on the Mac.\n")

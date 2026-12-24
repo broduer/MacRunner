@@ -615,7 +615,7 @@ function stageBodyHtml() {
           <div class="vnc-clipboard-head">
             <div>
               <strong>Send text to the Mac clipboard</strong>
-              <span>Paste a long command, password, or license key. Then press Command+V in macOS.</span>
+              <span>Paste a long command, password, or license key. MacRunner copies it through SSH, then press Command+V in macOS.</span>
             </div>
             <button class="btn btn-on-dark btn-icon btn-sm" type="button" data-action="close-vnc-clipboard" aria-label="Close clipboard panel" title="Close clipboard">${icon("x")}</button>
           </div>
@@ -722,6 +722,12 @@ function updateVncClipboardUi() {
 
 function toggleVncClipboard(open = null) {
   state.vnc.clipboardOpen = open === null ? !state.vnc.clipboardOpen : Boolean(open);
+  if (!state.vnc.clipboardOpen) {
+    const area = document.getElementById("vnc-clipboard-text");
+    if (area) area.value = "";
+    state.vnc.clipboardStatus = "";
+    state.vnc.clipboardTone = "";
+  }
   updateVncClipboardUi();
   if (state.vnc.clipboardOpen) document.getElementById("vnc-clipboard-text")?.focus();
   else document.querySelector('[data-action="toggle-vnc-clipboard"]')?.focus();
@@ -745,7 +751,7 @@ async function pasteClipboardToVnc() {
       return;
     }
     area.value = text;
-    setVncClipboardStatus(`${text.length} characters ready to send.`, "info");
+    setVncClipboardStatus(`${[...text].length} characters ready to send.`, "info");
   } catch {
     setVncClipboardStatus("Press Ctrl+V (or Command+V) in the text box to paste.", "info");
   }
@@ -783,7 +789,8 @@ async function sendVncClipboard() {
       }
     }
     if (sentOverDisplay) {
-      setVncClipboardStatus("MacRunner could not copy through SSH. It sent the text through the display instead. Try Command+V in macOS. If it does not paste, check SSH and try again.", "warn");
+      const special = /[^\u0000-\u00ff]/.test(text) ? " Some special characters may arrive as '?'." : "";
+      setVncClipboardStatus(`MacRunner could not copy through SSH. It sent the text through the display instead.${special} Try Command+V in macOS. If it does not paste, check SSH and try again.`, "warn");
       toast("Sent the text through the display instead of SSH.", "warn", 6000);
     } else {
       const message = error?.message || "MacRunner could not copy the text to the Mac clipboard.";

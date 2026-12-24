@@ -65,7 +65,6 @@ class FakeVncServer:
         self.keys: list[tuple[int, bool]] = []
         self.pointers: list[tuple[int, int, int]] = []
         self.clipboard: list[str] = []
-        self.clipboard_extended: list[bytes] = []
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -264,15 +263,12 @@ class FakeVncServer:
                 header = _recv_exact(conn, 7, stop)
                 if header is None:
                     break
-                length = struct.unpack(">i", header[3:7])[0]
-                payload = _recv_exact(conn, abs(length), stop) if length else b""
+                length = struct.unpack(">I", header[3:7])[0]
+                payload = _recv_exact(conn, length, stop) if length else b""
                 if payload is None:
                     break
                 with self._lock:
-                    if length < 0:
-                        self.clipboard_extended.append(payload)
-                    else:
-                        self.clipboard.append(payload.decode("latin-1"))
+                    self.clipboard.append(payload.decode("latin-1"))
             else:
                 break
 
@@ -299,5 +295,4 @@ class FakeVncServer:
                 "keys": list(self.keys),
                 "pointers": list(self.pointers),
                 "clipboard": list(self.clipboard),
-                "clipboard_extended": list(self.clipboard_extended),
             }

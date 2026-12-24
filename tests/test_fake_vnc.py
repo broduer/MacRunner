@@ -99,13 +99,8 @@ class FakeVncServerTests(unittest.TestCase):
 
         text = b"sw_vers && echo 'secret'"
         sock.sendall(struct.pack(">B3xI", 6, len(text)) + text)
-        extended = b"\x00\xffbinary"
-        sock.sendall(struct.pack(">B3xi", 6, -len(extended)) + extended)
 
-        _wait_until(
-            lambda: self.server.snapshot()["clipboard"] == [text.decode("latin-1")]
-            and self.server.snapshot()["clipboard_extended"] == [extended]
-        )
+        _wait_until(lambda: self.server.snapshot()["clipboard"] == [text.decode("latin-1")])
         sock.close()
         _wait_until(lambda: self.server.snapshot()["active_connections"] == 0)
 

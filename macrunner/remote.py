@@ -126,6 +126,21 @@ def parse_remote_error(result: CommandResult) -> str:
     return "The command on the Mac failed."
 
 
+def validate_clipboard_text(text: object) -> str:
+    """Check clipboard text before it goes to the Mac. Raises ValueError with a user message."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Enter text to send to the Mac clipboard.")
+    if "\x00" in text:
+        raise ValueError("The clipboard text has a null character. Remove it and try again.")
+    if len(text) > MAX_CLIPBOARD_CHARS:
+        raise ValueError(f"The clipboard text is too long. Use {MAX_CLIPBOARD_CHARS:,} characters or fewer.")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("The clipboard text has invalid characters. Remove them and try again.") from None
+    return text
+
+
 def _valid_mac_app_name(name: str) -> bool:
     if not name or len(name) > 200 or not name.lower().endswith(".app"):
         return False
@@ -284,6 +299,7 @@ class MacHost:
 
     def copy_to_clipboard(self, text: str) -> None:
         """Put plain text on the Mac clipboard with pbcopy."""
+        text = validate_clipboard_text(text)
         script = (
             "command -v pbcopy >/dev/null 2>&1 || "
             "{ echo 'MACRUNNER_ERROR:pbcopy is not available on the Mac.' >&2; exit 127; }\n"

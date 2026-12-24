@@ -742,6 +742,8 @@ class BrowserScreenTests(BrowserTestBase):
 
         self.page.locator('[data-action="close-vnc-clipboard"]').click()
         self.page.wait_for_function("() => document.getElementById('vnc-clipboard-panel')?.hidden === true")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
         self.page.wait_for_timeout(200)
         self.assertEqual(self.fake_vnc.snapshot()["handshakes"], 1)
         self.assertEqual(self.fake_vnc.snapshot()["active_connections"], 1)
@@ -772,9 +774,35 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertIn("is-warn", status.get_attribute("class"))
         self.assertIn("could not copy through SSH", status.inner_text())
         self.assertIn("check SSH and try again", status.inner_text())
+        self.assertNotIn("special characters", status.inner_text())
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
         self.assertEqual(self.host.clipboard_texts, [])
         self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+
+        special = "echo café 🔑"
+        self.page.locator("#vnc-clipboard-text").fill(special)
+        self.page.locator('[data-action="send-to-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('special characters may arrive')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["clipboard"] == [text, "echo café ?"],
+            label="fake VNC special-character fallback",
+        )
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertIn("Some special characters may arrive as '?'.", status.inner_text())
+        self.assertEqual(self.host.clipboard_texts, [])
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+
+        self.page.locator('[data-action="close-vnc-clipboard"]').click()
+        self.page.wait_for_function("() => document.getElementById('vnc-clipboard-panel')?.hidden === true")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
+        self.assertEqual(self.fake_vnc.snapshot()["active_connections"], 1)
         self.assertTrue(any("502" in error for error in self.console_errors))
         self.console_errors.clear()
         self.assert_clean_console()
@@ -810,24 +838,98 @@ class BrowserScreenTests(BrowserTestBase):
             "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard on this PC is empty.'"
         )
 
-        text = "echo 'pasted from pc' && sw_vers"
+        text = "echo 'pasted from pc' && sw_vers 🔑"
+        expected_ready = f"{len(text)} characters ready to send."
         self.page.evaluate("(text) => navigator.clipboard.writeText(text)", text)
         self.page.locator('[data-action="paste-from-pc"]').click()
         self.page.wait_for_function(
-            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('characters ready to send.')"
+            "(expected) => document.getElementById('vnc-clipboard-status')?.textContent === expected",
+            arg=expected_ready,
         )
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
         self.assertIn("is-info", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
 
         self.page.locator('[data-action="send-to-mac"]').click()
         _wait_until(lambda: self.host.clipboard_texts == [text], label="clipboard send after paste")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('Press Command+V in macOS.')"
+        )
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+
+        self.page.evaluate(
+            """() => {
+                Object.defineProperty(navigator, "clipboard", {
+                    configurable: true,
+                    value: { readText: () => Promise.reject(new Error("Clipboard permission denied")) },
+                });
+            }"""
+        )
+        self.page.locator('[data-action="paste-from-pc"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'Press Ctrl+V (or Command+V) in the text box to paste.'"
+        )
+        self.assertIn("is-info", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+
         self.page.locator("#vnc-clipboard-text").focus()
         self.page.keyboard.press("Escape")
         self.page.wait_for_function("() => document.getElementById('vnc-clipboard-panel')?.hidden === true")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
         self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
         self.assertEqual(self.fake_vnc.snapshot()["active_connections"], 1)
         self.assertIn("Live screen", self.page.locator("#stage-chip").inner_text())
         self.assert_clean_console()
+
+    def test_display_clipboard_disconnect_during_send_does_not_leave_stale_state(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def slow_copy(text: str) -> None:
+            gate.wait(3)
+            self.host.clipboard_texts.append(text)
+
+        self.host.copy_to_clipboard = slow_copy
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        text = "slow secret text"
+        self.page.locator("#vnc-clipboard-text").fill(text)
+        self.page.locator('[data-action="send-to-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'Sending to the Mac…'"
+        )
+        self.assertTrue(self.page.locator('[data-action="send-to-mac"]').is_disabled())
+
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
+            label="display close during clipboard send",
+        )
+        gate.set()
+        _wait_until(lambda: self.host.clipboard_texts == [text], label="slow clipboard copy completes")
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Text copied to the Mac clipboard.')"
+        )
+
+        self.page.locator('[data-action="connect-vnc"]').first.click()
+        self.page.wait_for_selector("#vnc-target canvas")
+        self.page.wait_for_function("() => document.getElementById('vnc-connecting')?.hidden === true")
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["handshakes"] >= 2
+            and self.fake_vnc.snapshot()["active_connections"] == 1,
+            label="fake VNC reconnect after clipboard send",
+        )
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertFalse(self.page.locator('[data-action="send-to-mac"]').is_disabled())
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+        self.assertEqual(self.page_errors, [])
 
 
 class BrowserLaunchProgressTests(BrowserTestBase):
