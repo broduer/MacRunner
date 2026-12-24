@@ -135,6 +135,10 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"The clipboard text has a null character. Remove it and try again.", body)
         self.assertIn(b"The clipboard text is too long. Use 64,000 characters or fewer.", body)
         self.assertIn(b"The clipboard text has invalid characters. Remove them and try again.", body)
+        self.assertIn(b"Keep recent clipboard history", body)
+        self.assertIn(b"Ctrl+Shift+X", body)
+        self.assertIn(b"clear-clipboard-history", body)
+        self.assertIn(b"use-clipboard-history", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1770,6 +1774,8 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             "CPU=Apple M2\n"
             "FREE_KB=1048576\n"
             "APPS=ok\n"
+            "PBCOPY=ok\n"
+            "PBPASTE=ok\n"
             f"{PREFLIGHT_END}\n"
         )
 
@@ -1818,9 +1824,11 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             self.assertEqual(status, 200)
             result = data["result"]
             self.assertTrue(result["ok"])
-            self.assertEqual(result["summary"], {"passed": 6, "failed": 0})
-            self.assertEqual(len(result["lines"]), 6)
+            self.assertEqual(result["summary"], {"passed": 8, "failed": 0})
+            self.assertEqual(len(result["lines"]), 8)
             self.assertEqual(result["lines"][0], f"PASS Host reachable: {self.HOST}:22 answered.")
+            self.assertEqual(result["lines"][6], "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.")
+            self.assertEqual(result["lines"][7], "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.")
             self.assertEqual(
                 result["lines"][2],
                 "PASS macOS version: macOS 14.5 meets the app requirement (macOS 13.0 or newer).",
@@ -1857,9 +1865,9 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         self.assertEqual(status, 200)
         result = data["result"]
         self.assertFalse(result["ok"])
-        self.assertEqual(result["summary"], {"passed": 1, "failed": 5})
+        self.assertEqual(result["summary"], {"passed": 1, "failed": 7})
         self.assertTrue(result["lines"][1].startswith("FAIL SSH login: SSH login was rejected."))
-        self.assertEqual(len(result["lines"]), 6)
+        self.assertEqual(len(result["lines"]), 8)
 
     def test_install_queue_api_serial_order_reasons_remove_and_persistence(self):
         self._seed_app("aaaaaaaaaaaa", "App One")

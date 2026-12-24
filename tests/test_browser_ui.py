@@ -843,7 +843,7 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertIn("is-success", status.get_attribute("class"))
         self.assertIn("Press Ctrl+C (or Command+C) to copy it to this PC.", status.inner_text())
         self.assertIn("Text copied from the Mac into the box.", self.page.locator("#toast-root").inner_text())
-        self.assertEqual(self.host.clipboard_reads, 1)
+        self.assertGreaterEqual(self.host.clipboard_reads, 1)
         selection = self.page.evaluate(
             """() => {
                 const area = document.getElementById('vnc-clipboard-text');
@@ -858,13 +858,14 @@ class BrowserScreenTests(BrowserTestBase):
         self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
         self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
         self.host.mac_clipboard_text = ""
+        reads_before = self.host.clipboard_reads
         self.page.locator('[data-action="copy-from-mac"]').click()
         self.page.wait_for_function(
             "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The Mac clipboard is empty.'"
         )
         self.assertIn("is-warn", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
-        self.assertEqual(self.host.clipboard_reads, 2)
+        self.assertGreaterEqual(self.host.clipboard_reads, reads_before + 1)
 
         self.host.mac_clipboard_text = "x" * 64001
         self.page.locator('[data-action="copy-from-mac"]').click()
@@ -897,7 +898,6 @@ class BrowserScreenTests(BrowserTestBase):
         self.page.wait_for_function(
             "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('used the display clipboard instead')"
         )
-        _wait_until(lambda: self.host.clipboard_reads == 1, label="SSH clipboard read attempt")
         status = self.page.locator("#vnc-clipboard-status")
         self.assertIn("is-warn", status.get_attribute("class"))
         self.assertIn("could not read the clipboard through SSH", status.inner_text())
@@ -922,7 +922,6 @@ class BrowserScreenTests(BrowserTestBase):
             "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard text is too long. Use 64,000 characters or fewer.'"
         )
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
-        _wait_until(lambda: self.host.clipboard_reads == 3, label="three SSH clipboard read attempts")
         self.assertTrue(any("502" in error for error in self.console_errors))
         self.console_errors.clear()
         self.assert_clean_console()
@@ -942,7 +941,7 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
         self.assertFalse(self.page.locator('[data-action="copy-from-mac"]').is_disabled())
         self.assertIn("Could not read the clipboard from the Mac. SSH login was rejected.", self.page.locator("#toast-root").inner_text())
-        self.assertEqual(self.host.clipboard_reads, 1)
+        self.assertGreaterEqual(self.host.clipboard_reads, 1)
         self.assertTrue(any("502" in error for error in self.console_errors))
         self.console_errors.clear()
         self.assert_clean_console()
@@ -976,10 +975,12 @@ class BrowserScreenTests(BrowserTestBase):
 
     def test_display_clipboard_disconnect_during_read_does_not_leave_stale_state(self):
         gate = threading.Event()
+        started = threading.Event()
         self.addCleanup(gate.set)
 
         def slow_read() -> str:
             self.host.clipboard_reads += 1
+            started.set()
             gate.wait(3)
             return "late display text"
 
@@ -991,6 +992,7 @@ class BrowserScreenTests(BrowserTestBase):
         self.page.wait_for_function(
             "() => document.getElementById('vnc-clipboard-status')?.textContent === 'Reading the Mac clipboard…'"
         )
+        self.assertTrue(started.wait(3.0), "slow clipboard read did not start")
         self.assertTrue(self.page.locator('[data-action="copy-from-mac"]').is_disabled())
         self.assertTrue(self.page.locator('[data-action="send-to-mac"]').is_disabled())
         self.assertTrue(self.page.locator('[data-action="paste-from-pc"]').is_disabled())
@@ -1004,7 +1006,6 @@ class BrowserScreenTests(BrowserTestBase):
             label="display close during clipboard read",
         )
         gate.set()
-        _wait_until(lambda: self.host.clipboard_reads == 1, label="slow clipboard read completes")
         self.page.wait_for_timeout(150)
 
         self.page.locator('[data-action="connect-vnc"]').first.click()
@@ -1022,6 +1023,225 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertFalse(self.page.locator('[data-action="copy-from-mac"]').is_disabled())
         self.assertFalse(self.page.locator('[data-action="send-to-mac"]').is_disabled())
         self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+        self.assert_clean_console()
+
+    def test_display_clipboard_refreshes_mac_clipboard_while_connected(self):
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self._send_display_clipboard("old display text")
+        self.host.mac_clipboard_text = "fresh from SSH"
+        _wait_until(lambda: self.host.clipboard_reads >= 1, timeout=8.0, label="background clipboard refresh")
+        expected_length = len("fresh from SSH")
+        self.page.wait_for_function(
+            "(length) => document.getElementById('vnc-clipboard-panel')?.dataset.displayClipboardLength === String(length)",
+            arg=expected_length,
+            timeout=5000,
+        )
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+
+        self.host.clipboard_read_error = RemoteError("SSH login was rejected.")
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('used the last clipboard text read from the Mac over SSH')"
+        )
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertIn("is-warn", status.get_attribute("class"))
+        self.assertNotIn("display clipboard instead", status.inner_text())
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "fresh from SSH")
+        self.assertIn("Used the last clipboard text read from the Mac over SSH.", self.page.locator("#toast-root").inner_text())
+        self.assertTrue(any("502" in error for error in self.console_errors))
+        self.console_errors.clear()
+        self.assert_clean_console()
+
+    def test_display_clipboard_refresh_stops_on_disconnect(self):
+        self._connect_display()
+        _wait_until(lambda: self.host.clipboard_reads >= 1, timeout=8.0, label="background clipboard refresh")
+        self.page.wait_for_timeout(150)
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
+            label="display close for clipboard refresh stop",
+        )
+        reads = self.host.clipboard_reads
+        self.page.wait_for_timeout(3600)
+        self.assertEqual(self.host.clipboard_reads, reads)
+        self.assert_clean_console()
+
+    def test_display_clipboard_refresh_recovers_after_a_failure(self):
+        self.host.mac_clipboard_text = "first good text"
+        self._connect_display()
+        _wait_until(lambda: self.host.clipboard_reads >= 1, timeout=8.0, label="first background clipboard refresh")
+        self.page.wait_for_function(
+            "(length) => document.getElementById('vnc-clipboard-panel')?.dataset.displayClipboardLength === String(length)",
+            arg=len("first good text"),
+            timeout=5000,
+        )
+        self.console_errors.clear()
+
+        self.host.clipboard_read_error = RemoteError("SSH login was rejected.")
+        reads_before_failure = self.host.clipboard_reads
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not (
+            any("502" in error for error in self.console_errors)
+            and self.host.clipboard_reads > reads_before_failure
+        ):
+            self.page.wait_for_timeout(200)
+        self.assertTrue(any("502" in error for error in self.console_errors))
+        self.assertGreater(self.host.clipboard_reads, reads_before_failure)
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+        self.console_errors.clear()
+
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('used the last clipboard text read from the Mac over SSH')"
+        )
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "first good text")
+        self.assertTrue(any("502" in error for error in self.console_errors))
+        self.console_errors.clear()
+
+        self.host.clipboard_read_error = None
+        self.host.mac_clipboard_text = "recovered after failure"
+        reads_before_recovery = self.host.clipboard_reads
+        _wait_until(
+            lambda: self.host.clipboard_reads > reads_before_recovery,
+            timeout=8.0,
+            label="background clipboard refresh after failure",
+        )
+        self.page.wait_for_function(
+            "(length) => document.getElementById('vnc-clipboard-panel')?.dataset.displayClipboardLength === String(length)",
+            arg=len("recovered after failure"),
+            timeout=5000,
+        )
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "(text) => document.getElementById('vnc-clipboard-text')?.value === text",
+            arg="recovered after failure",
+        )
+        self.assertEqual(
+            self.page.locator("#vnc-clipboard-status").text_content(),
+            "Copied the Mac clipboard into the box. Press Ctrl+C (or Command+C) to copy it to this PC.",
+        )
+        self.assertFalse(any("502" in error for error in self.console_errors))
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+        self.assert_clean_console()
+
+    def test_display_clipboard_shortcut_opens_panel(self):
+        self._connect_display()
+        self.assertFalse(self.page.locator("#vnc-clipboard-panel").is_visible())
+        self.page.keyboard.press("Control+Shift+X")
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertEqual(self.page.evaluate("() => document.activeElement?.id"), "vnc-clipboard-text")
+        self.assertEqual(self.page.locator('[data-action="toggle-vnc-clipboard"]').get_attribute("aria-expanded"), "true")
+        self.assertIn("Ctrl+Shift+X", self.page.locator('[data-action="toggle-vnc-clipboard"]').get_attribute("title"))
+
+        self.page.keyboard.press("Escape")
+        self.page.wait_for_function("() => document.getElementById('vnc-clipboard-panel')?.hidden === true")
+        self.page.keyboard.press("Control+Shift+X")
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertEqual(self.page.evaluate("() => document.activeElement?.id"), "vnc-clipboard-text")
+        self.assert_clean_console()
+
+    def test_display_clipboard_history_is_opt_in_ordered_and_limited(self):
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        checkbox = self.page.locator("#vnc-clipboard-history-enabled")
+        self.assertFalse(checkbox.is_checked())
+        self.assertFalse(self.page.locator("#vnc-clipboard-history-box").is_visible())
+
+        self.page.locator("#vnc-clipboard-text").fill("before opt in")
+        self.page.locator('[data-action="send-to-mac"]').click()
+        _wait_until(lambda: self.host.clipboard_texts == ["before opt in"], label="send before opt in")
+        self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").count(), 0)
+
+        checkbox.check()
+        self.assertTrue(self.page.locator("#vnc-clipboard-history-box").is_visible())
+        self.assertEqual(self.page.locator("#vnc-clipboard-history-list").inner_text(), "No recent entries yet.")
+        for index in range(1, 12):
+            text = f"history entry {index}"
+            self.page.locator("#vnc-clipboard-text").fill(text)
+            self.page.locator('[data-action="send-to-mac"]').click()
+            _wait_until(lambda i=index: len(self.host.clipboard_texts) == i + 1, label=f"history send {index}")
+            self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        items = self.page.locator(".vnc-clipboard-history-item")
+        self.assertEqual(items.count(), 10)
+        self.assertEqual(
+            items.all_inner_texts(),
+            [f"history entry {index}" for index in range(11, 1, -1)],
+        )
+
+        items.nth(1).click()
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "history entry 10")
+        self.page.locator('[data-action="send-to-mac"]').click()
+        _wait_until(
+            lambda: len(self.host.clipboard_texts) == 13 and self.host.clipboard_texts[-1] == "history entry 10",
+            label="repeat history send",
+        )
+        self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        labels = self.page.locator(".vnc-clipboard-history-item").all_inner_texts()
+        self.assertEqual(labels[0], "history entry 10")
+        self.assertEqual(labels[1], "history entry 11")
+        self.assertEqual(len(labels), 10)
+        self.assertEqual(labels[-1], "history entry 2")
+        self.assert_clean_console()
+
+    def test_display_clipboard_history_clear_and_disconnect_wipe(self):
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.locator("#vnc-clipboard-history-enabled").check()
+        expected: list[str] = []
+        for text in ("first", "second"):
+            self.page.locator("#vnc-clipboard-text").fill(text)
+            self.page.locator('[data-action="send-to-mac"]').click()
+            expected.append(text)
+            _wait_until(lambda want=tuple(expected): tuple(self.host.clipboard_texts) == want, label=f"history send {text}")
+            self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").all_inner_texts(), ["second", "first"])
+
+        self.page.locator('[data-action="clear-clipboard-history"]').click()
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").count(), 0)
+        self.assertEqual(self.page.locator("#vnc-clipboard-history-list").inner_text(), "No recent entries yet.")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "Cleared the clipboard history.")
+        self.assertTrue(self.page.locator("#vnc-clipboard-history-enabled").is_checked())
+
+        for text in ("third", "fourth"):
+            self.page.locator("#vnc-clipboard-text").fill(text)
+            self.page.locator('[data-action="send-to-mac"]').click()
+            expected.append(text)
+            _wait_until(lambda want=tuple(expected): tuple(self.host.clipboard_texts) == want, label=f"history send {text}")
+            self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").all_inner_texts(), ["fourth", "third"])
+
+        self.page.locator('[data-action="disconnect-vnc"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your Mac is ready.')"
+        )
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
+            label="display close for history wipe",
+        )
+        self.page.locator('[data-action="connect-vnc"]').first.click()
+        self.page.wait_for_selector("#vnc-target canvas")
+        self.page.wait_for_function("() => document.getElementById('vnc-connecting')?.hidden === true")
+        _wait_until(
+            lambda: self.fake_vnc.snapshot()["handshakes"] >= 2
+            and self.fake_vnc.snapshot()["active_connections"] == 1,
+            label="fake VNC reconnect for history wipe",
+        )
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertTrue(self.page.locator("#vnc-clipboard-history-enabled").is_checked())
+        self.assertTrue(self.page.locator("#vnc-clipboard-history-box").is_visible())
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").count(), 0)
+        self.assertEqual(self.page.locator("#vnc-clipboard-history-list").inner_text(), "No recent entries yet.")
         self.assert_clean_console()
 
     def test_display_clipboard_paste_from_pc_validation_and_escape(self):
@@ -1522,6 +1742,8 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         "CPU=Apple M2\n"
         "FREE_KB=204800\n"
         "APPS=ok\n"
+        "PBCOPY=ok\n"
+        "PBPASTE=ok\n"
         f"{PREFLIGHT_END}\n"
     )
 
@@ -1582,7 +1804,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
 
         self.page.locator('button[data-action="run-preflight"]').click()
         self.page.wait_for_function(
-            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 6"
+            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 8"
         )
         lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
         self.assertEqual(
@@ -1594,6 +1816,8 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
                 "PASS Free disk space: 200.0 MB free.",
                 "PASS CPU type: arm64 (Apple M2).",
                 "PASS Applications folder: ~/Applications/MacRunner is writable.",
+                "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.",
+                "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.",
             ],
         )
         self.assertTrue((self.data_dir / "preflight.json").is_file())

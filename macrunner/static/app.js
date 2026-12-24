@@ -3617,6 +3617,7 @@ async function connectVNC({ silent = false } = {}) {
     if (state.vnc.rfb !== rfb) return;
     connectedOnce = true;
     state.vnc.status = "connected";
+    clipboard.startRefresh();
     updateVncOverlay();
     refreshRuntimeCard();
     refreshRuntimeLivePanel(true);
@@ -5306,7 +5307,7 @@ async function handleDocumentClick(event) {
   const action = actionEl.dataset.action;
   const appId = actionEl.dataset.appId;
   const backupId = actionEl.dataset.backupId;
-  if (clipboard.handleAction(action)) return;
+  if (clipboard.handleAction(action, actionEl)) return;
   switch (action) {
     case "install":
       openInstallModal();
@@ -5533,6 +5534,7 @@ function handleDocumentInput(event) {
 function handleDocumentChange(event) {
   const target = event.target;
   if (!target) return;
+  if (clipboard.handleChange(target)) return;
   if (target.id === "library-sort") {
     state.library.sort = target.value;
     renderLibraryGrid();

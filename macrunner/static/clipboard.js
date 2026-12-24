@@ -1,9 +1,41 @@
 /* ---------- Display clipboard panel ---------- */
 
 const MAX_CLIPBOARD_CHARS = 64000;
+const CLIPBOARD_REFRESH_MS = 3000;
+const HISTORY_LIMIT = 10;
+const HISTORY_STORAGE_KEY = "macrunner.clipboardHistoryEnabled";
+const OPEN_SHORTCUT_KEY = "x";
+
+function loadHistoryPreference() {
+  try {
+    return window.localStorage.getItem(HISTORY_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveHistoryPreference(enabled) {
+  try {
+    window.localStorage.setItem(HISTORY_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // The choice still applies to this page when storage is not available.
+  }
+}
 
 export function createClipboardController({ api, icon, toast, showError, getConnection, hasModal }) {
-  const clipboard = { open: false, busy: "", status: "", tone: "", displayText: null };
+  const clipboard = {
+    open: false,
+    busy: "",
+    status: "",
+    tone: "",
+    displayText: null,
+    refreshedText: null,
+    historyEnabled: loadHistoryPreference(),
+    history: [],
+  };
+  let refreshTimer = 0;
+  let refreshGeneration = 0;
+  let readSequence = 0;
 
   function hasUnpairedSurrogate(text) {
     for (let index = 0; index < text.length; index += 1) {
@@ -27,8 +59,59 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     return "";
   }
 
+  function cachedClipboard() {
+    if (typeof clipboard.refreshedText === "string") return { text: clipboard.refreshedText, source: "ssh" };
+    if (typeof clipboard.displayText === "string") return { text: clipboard.displayText, source: "display" };
+    return { text: "", source: "" };
+  }
+
+  function syncClipboardCacheDataset() {
+    const panel = document.getElementById("vnc-clipboard-panel");
+    if (panel) panel.dataset.displayClipboardLength = String(cachedClipboard().text.length);
+  }
+
+  function previewText(text) {
+    const chars = [...text.replace(/\s+/g, " ").trim()];
+    return chars.length > 90 ? `${chars.slice(0, 90).join("")}…` : chars.join("");
+  }
+
+  function renderHistory() {
+    const enabled = document.getElementById("vnc-clipboard-history-enabled");
+    if (enabled) enabled.checked = Boolean(clipboard.historyEnabled);
+    const box = document.getElementById("vnc-clipboard-history-box");
+    if (box) box.hidden = !clipboard.historyEnabled;
+    const list = document.getElementById("vnc-clipboard-history-list");
+    if (!list) return;
+    list.replaceChildren();
+    if (!clipboard.history.length) {
+      const empty = document.createElement("li");
+      empty.className = "vnc-clipboard-history-empty";
+      empty.textContent = "No recent entries yet.";
+      list.appendChild(empty);
+      return;
+    }
+    clipboard.history.forEach((text, index) => {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "vnc-clipboard-history-item";
+      button.dataset.action = "use-clipboard-history";
+      button.dataset.index = String(index);
+      button.title = "Put this text in the box";
+      button.textContent = previewText(text);
+      item.appendChild(button);
+      list.appendChild(item);
+    });
+  }
+
+  function remember(text) {
+    if (!clipboard.historyEnabled || typeof text !== "string" || !text.trim()) return;
+    clipboard.history = [text, ...clipboard.history.filter((item) => item !== text)].slice(0, HISTORY_LIMIT);
+    renderHistory();
+  }
+
   function toolbarButtonHtml() {
-    return `<button class="btn btn-on-dark btn-sm" type="button" data-action="toggle-vnc-clipboard" aria-expanded="false" aria-controls="vnc-clipboard-panel">${icon("copy")}Clipboard</button>`;
+    return `<button class="btn btn-on-dark btn-sm" type="button" data-action="toggle-vnc-clipboard" aria-expanded="false" aria-controls="vnc-clipboard-panel" aria-keyshortcuts="Control+Shift+X Meta+Shift+X" title="Open clipboard panel (Ctrl+Shift+X, or Command+Shift+X on a Mac)">${icon("copy")}Clipboard</button>`;
   }
 
   function panelHtml() {
@@ -37,7 +120,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
           <div class="vnc-clipboard-head">
             <div>
               <strong>Mac clipboard</strong>
-              <span>Send text to the Mac, or copy the Mac clipboard into this box. SSH keeps long text and special symbols exact.</span>
+              <span>Send text to the Mac, or copy the Mac clipboard into this box. SSH keeps long text and special symbols exact. Press Ctrl+Shift+X (Command+Shift+X on a Mac) to open this panel.</span>
             </div>
             <button class="btn btn-on-dark btn-icon btn-sm" type="button" data-action="close-vnc-clipboard" aria-label="Close clipboard panel" title="Close clipboard">${icon("x")}</button>
           </div>
@@ -50,6 +133,19 @@ export function createClipboardController({ api, icon, toast, showError, getConn
               <button class="btn btn-primary btn-sm" type="button" data-action="send-to-mac">${icon("arrow")}Send to Mac</button>
             </span>
           </div>
+          <div class="vnc-clipboard-history">
+            <label class="vnc-clipboard-optin">
+              <input type="checkbox" id="vnc-clipboard-history-enabled"${clipboard.historyEnabled ? " checked" : ""}>
+              <span>Keep recent clipboard history</span>
+            </label>
+            <div class="vnc-clipboard-history-box" id="vnc-clipboard-history-box" hidden>
+              <div class="vnc-clipboard-history-head">
+                <span>Recent entries on this connection</span>
+                <button class="btn btn-on-dark btn-sm" type="button" data-action="clear-clipboard-history">Clear history</button>
+              </div>
+              <ul class="vnc-clipboard-history-list" id="vnc-clipboard-history-list"></ul>
+            </div>
+          </div>
         </div>`;
   }
 
@@ -57,7 +153,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     const panel = document.getElementById("vnc-clipboard-panel");
     if (panel) {
       panel.hidden = !clipboard.open;
-      panel.dataset.displayClipboardLength = String(clipboard.displayText?.length ?? 0);
+      syncClipboardCacheDataset();
     }
     const toggleButton = document.querySelector('[data-action="toggle-vnc-clipboard"]');
     if (toggleButton) toggleButton.setAttribute("aria-expanded", String(Boolean(clipboard.open)));
@@ -79,6 +175,55 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       send.disabled = busy;
       send.innerHTML = clipboard.busy === "send" ? `<span class="spinner"></span>Sending…` : `${icon("arrow")}Send to Mac`;
     }
+    renderHistory();
+  }
+
+  function stopRefresh() {
+    refreshGeneration += 1;
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = 0;
+    }
+  }
+
+  function scheduleRefresh(generation) {
+    if (generation !== refreshGeneration) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = 0;
+      refreshOnce(generation);
+    }, CLIPBOARD_REFRESH_MS);
+  }
+
+  async function refreshOnce(generation) {
+    if (generation !== refreshGeneration) return;
+    if (clipboard.busy) {
+      scheduleRefresh(generation);
+      return;
+    }
+    const connection = getConnection().rfb;
+    if (!connection || getConnection().status !== "connected") return;
+    const token = ++readSequence;
+    try {
+      const data = await api("/api/display/clipboard");
+      if (generation !== refreshGeneration || getConnection().rfb !== connection || token !== readSequence) return;
+      const text = typeof data?.text === "string" ? data.text : "";
+      if (!incomingProblem(text)) {
+        clipboard.refreshedText = text;
+        syncClipboardCacheDataset();
+      }
+    } catch {
+      // Keep the last good clipboard text. The next refresh tries again.
+    } finally {
+      if (generation === refreshGeneration && getConnection().rfb === connection) {
+        scheduleRefresh(generation);
+      }
+    }
+  }
+
+  function startRefresh() {
+    stopRefresh();
+    scheduleRefresh(refreshGeneration);
   }
 
   function toggle(open = null) {
@@ -113,6 +258,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       }
       area.value = text;
       setStatus(`${[...text].length} characters ready to send.`, "info");
+      remember(text);
     } catch {
       setStatus("Press Ctrl+V (or Command+V) in the text box to paste.", "info");
     }
@@ -136,6 +282,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       if (isActive()) {
         if (area && area.value === text) area.value = "";
         setStatus("Copied to the Mac clipboard. Press Command+V in macOS.", "success");
+        remember(text);
       }
       toast("Text copied to the Mac clipboard. Press Command+V in macOS.", "success", 4500);
     } catch (error) {
@@ -154,6 +301,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         const special = /[^\u0000-\u00ff]/.test(text) ? " Some special characters may arrive as '?'." : "";
         setStatus(`MacRunner could not copy through SSH. It sent the text through the display instead.${special} Try Command+V in macOS. If it does not paste, check SSH and try again.`, "warn");
         toast("Sent the text through the display instead of SSH.", "warn", 6000);
+        remember(text);
       } else {
         const message = error?.message || "MacRunner could not copy the text to the Mac clipboard.";
         if (isActive()) setStatus(message, "error");
@@ -173,11 +321,13 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     setStatus("Reading the Mac clipboard…", "info");
     const connection = getConnection().rfb;
     const isActive = () => getConnection().rfb === connection;
+    const token = ++readSequence;
     try {
       const data = await api("/api/display/clipboard");
       if (!isActive()) return;
       const text = typeof data?.text === "string" ? data.text : "";
       if (!text) {
+        if (token === readSequence) clipboard.refreshedText = "";
         setStatus("The Mac clipboard is empty.", "warn");
         return;
       }
@@ -187,6 +337,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         showError(new Error(problem), problem);
         return;
       }
+      if (token === readSequence) clipboard.refreshedText = text;
       const area = document.getElementById("vnc-clipboard-text");
       if (area) {
         area.value = text;
@@ -195,14 +346,15 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       }
       setStatus("Copied the Mac clipboard into the box. Press Ctrl+C (or Command+C) to copy it to this PC.", "success");
       toast("Text copied from the Mac into the box.", "success", 4500);
+      remember(text);
     } catch (error) {
       if (!isActive()) {
         showError(error, "MacRunner could not read the clipboard from the Mac.");
         return;
       }
-      const fallbackText = (!error?.status || error.status >= 500) ? clipboard.displayText : null;
-      if (typeof fallbackText === "string" && fallbackText.length > 0) {
-        const problem = incomingProblem(fallbackText);
+      const fallback = (!error?.status || error.status >= 500) ? cachedClipboard() : { text: "", source: "" };
+      if (fallback.text.length > 0) {
+        const problem = incomingProblem(fallback.text);
         if (problem) {
           setStatus(problem, "error");
           showError(new Error(problem), problem);
@@ -210,12 +362,18 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         }
         const area = document.getElementById("vnc-clipboard-text");
         if (area) {
-          area.value = fallbackText;
+          area.value = fallback.text;
           area.focus();
           area.select();
         }
-        setStatus("MacRunner could not read the clipboard through SSH. It used the display clipboard instead. Some special characters may be missing or wrong. Press Ctrl+C (or Command+C) to copy it to this PC. If the text is wrong, check SSH and try again.", "warn");
-        toast("Used the display clipboard instead of SSH.", "warn", 6000);
+        if (fallback.source === "ssh") {
+          setStatus("MacRunner could not read the clipboard through SSH. It used the last clipboard text read from the Mac over SSH. Press Ctrl+C (or Command+C) to copy it to this PC. If the text is wrong, check SSH and try again.", "warn");
+          toast("Used the last clipboard text read from the Mac over SSH.", "warn", 6000);
+        } else {
+          setStatus("MacRunner could not read the clipboard through SSH. It used the display clipboard instead. Some special characters may be missing or wrong. Press Ctrl+C (or Command+C) to copy it to this PC. If the text is wrong, check SSH and try again.", "warn");
+          toast("Used the display clipboard instead of SSH.", "warn", 6000);
+        }
+        remember(fallback.text);
         return;
       }
       const message = error?.message || "MacRunner could not read the clipboard from the Mac.";
@@ -232,11 +390,10 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   function onDisplayClipboard(event) {
     const text = event?.detail?.text;
     clipboard.displayText = typeof text === "string" ? text : "";
-    const panel = document.getElementById("vnc-clipboard-panel");
-    if (panel) panel.dataset.displayClipboardLength = String(clipboard.displayText.length);
+    syncClipboardCacheDataset();
   }
 
-  function handleAction(action) {
+  function handleAction(action, actionEl = null) {
     if (action === "toggle-vnc-clipboard") {
       toggle();
       return true;
@@ -257,7 +414,35 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       sendToMac();
       return true;
     }
+    if (action === "clear-clipboard-history") {
+      clipboard.history = [];
+      setStatus("Cleared the clipboard history.", "info");
+      return true;
+    }
+    if (action === "use-clipboard-history") {
+      const index = Number(actionEl?.dataset.index);
+      const text = Number.isInteger(index) ? clipboard.history[index] : undefined;
+      if (typeof text === "string") {
+        const area = document.getElementById("vnc-clipboard-text");
+        if (area) {
+          area.value = text;
+          area.focus();
+          area.setSelectionRange(text.length, text.length);
+        }
+        setStatus("Put a recent entry in the box.", "info");
+      }
+      return true;
+    }
     return false;
+  }
+
+  function handleChange(target) {
+    if (target?.id !== "vnc-clipboard-history-enabled") return false;
+    clipboard.historyEnabled = Boolean(target.checked);
+    saveHistoryPreference(clipboard.historyEnabled);
+    if (!clipboard.historyEnabled) clipboard.history = [];
+    renderHistory();
+    return true;
   }
 
   function handleInput(target) {
@@ -273,6 +458,20 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       sendToMac();
       return true;
     }
+    if (
+      !hasModal() &&
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === OPEN_SHORTCUT_KEY
+    ) {
+      if (getConnection().status === "connected" && document.getElementById("vnc-clipboard-panel")) {
+        event.preventDefault();
+        toggle(true);
+        return true;
+      }
+      return false;
+    }
     if (event.key === "Escape" && !hasModal() && clipboard.open) {
       event.preventDefault();
       toggle(false);
@@ -282,12 +481,25 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   }
 
   function reset() {
+    stopRefresh();
     clipboard.open = false;
     clipboard.busy = "";
     clipboard.status = "";
     clipboard.tone = "";
     clipboard.displayText = null;
+    clipboard.refreshedText = null;
+    clipboard.history = [];
   }
 
-  return { toolbarButtonHtml, panelHtml, handleAction, handleInput, handleKeydown, onDisplayClipboard, reset };
+  return {
+    toolbarButtonHtml,
+    panelHtml,
+    handleAction,
+    handleChange,
+    handleInput,
+    handleKeydown,
+    onDisplayClipboard,
+    startRefresh,
+    reset,
+  };
 }
