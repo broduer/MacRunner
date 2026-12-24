@@ -889,7 +889,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 app_id = body.get("app_id")
                 if app_id is not None and not isinstance(app_id, str):
                     raise AppError("app_id must be text.", code="bad_request")
-                result = app.preflight.run(app_id if app_id else None)
+                all_apps = body.get("all_apps", False)
+                if not isinstance(all_apps, bool):
+                    raise AppError("all_apps must be true or false.", code="bad_request")
+                if all_apps and app_id:
+                    raise AppError("Choose one app or all apps, not both.", code="bad_request")
+                result = app.preflight.run(app_id if app_id else None, all_apps=all_apps)
                 self._send_json(
                     200,
                     {

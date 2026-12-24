@@ -46,13 +46,21 @@ def format_preflight_report(result: dict[str, Any]) -> str:
     passed = int(summary.get("passed") or 0)
     failed = int(summary.get("failed") or 0)
     ok = bool(result.get("ok"))
-    lines = [
-        "## MacRunner readiness report",
-        "",
-        f"- Date: {result.get('generated_at') or 'unknown'}",
-        f"- Target: {target_text}",
-        f"- Result: {'PASS' if ok else 'FAIL'} ({passed} passed, {failed} failed)",
-    ]
+    app_summary = result.get("app_summary") if isinstance(result.get("app_summary"), dict) else None
+    lines = ["## MacRunner readiness report", ""]
+    if app_summary is not None:
+        lines.append(
+            f"- Apps: {int(app_summary.get('total') or 0)} checked, "
+            f"{int(app_summary.get('passed') or 0)} passed, "
+            f"{int(app_summary.get('failed') or 0)} failed"
+        )
+    lines.extend(
+        [
+            f"- Date: {result.get('generated_at') or 'unknown'}",
+            f"- Target: {target_text}",
+            f"- Result: {'PASS' if ok else 'FAIL'} ({passed} passed, {failed} failed)",
+        ]
+    )
     record = result.get("app") if isinstance(result.get("app"), dict) else None
     if record and (record.get("name") or record.get("id")):
         app_name = str(record.get("name") or "").strip()
@@ -84,6 +92,16 @@ def format_preflight_report(result: dict[str, Any]) -> str:
                 lines.append(f"- [{'x' if status == 'PASS' else ' '}] {status} {rest}")
             else:
                 lines.append(f"- {text}")
+    failures = app_summary.get("failures") if app_summary is not None else None
+    if isinstance(failures, list) and failures:
+        lines.append("")
+        lines.append("- Failed apps:")
+        for failure in failures:
+            if not isinstance(failure, dict):
+                continue
+            name = str(failure.get("name") or failure.get("id") or "App").strip()
+            reason = str(failure.get("reason") or " ".join(str(item) for item in failure.get("reasons") or [])).strip()
+            lines.append(f"  - {name}: {reason}" if reason else f"  - {name}")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -142,6 +160,97 @@ class PreflightManager:
             raise AppError("That app is not in the library.", code="app_not_found", status=404)
         return record
 
+    def _all_app_records(self) -> list[dict[str, Any]]:
+        if self.library is None:
+            return []
+        raw_records: list[Any] = []
+        if hasattr(self.library, "list_apps"):
+            try:
+                raw_records = list(self.library.list_apps() or [])
+            except Exception:
+                raw_records = []
+        if not raw_records and isinstance(getattr(self.library, "records", None), dict):
+            raw_records = list(self.library.records.values())
+        records = [
+            dict(record)
+            for record in raw_records
+            if isinstance(record, dict) and str(record.get("id") or "").strip()
+        ]
+
+        def sort_name(record: dict[str, Any]) -> str:
+            return str(record.get("name") or record.get("bundle_name") or record.get("id") or "").casefold()
+
+        records.sort(key=lambda record: (sort_name(record), str(record.get("id") or "")))
+        return records
+
+    @staticmethod
+    def _evaluate_app(
+        record: dict[str, Any], probe: dict[str, str], unavailable_reason: str = ""
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        app_id = str(record.get("id") or "").strip()
+        name = str(record.get("name") or record.get("bundle_name") or app_id or "App").strip()
+        reasons: list[str] = []
+        warnings: list[str] = []
+        if unavailable_reason:
+            reasons.append(unavailable_reason)
+        else:
+            macos_version = probe.get("VERSION", "").strip()
+            minimum = str(record.get("min_macos") or "").strip()
+            if minimum:
+                if not macos_version:
+                    reasons.append("MacRunner could not read the macOS version.")
+                else:
+                    compatibility = app_macos_compatibility(minimum, macos_version)
+                    if not compatibility["compatible"]:
+                        reasons.append(str(compatibility.get("message") or f"This app needs macOS {minimum} or newer."))
+            free_kb_text = probe.get("FREE_KB", "").strip()
+            try:
+                free_bytes = max(0, int(free_kb_text) * 1024)
+            except (TypeError, ValueError):
+                free_bytes = -1
+            try:
+                app_size = max(0, int(record.get("size_bytes") or 0))
+            except (TypeError, ValueError):
+                app_size = 0
+            if app_size > 0:
+                if free_bytes < 0:
+                    reasons.append("MacRunner could not read free disk space.")
+                elif app_size > free_bytes:
+                    reasons.append(
+                        f"This app needs {format_bytes(app_size)} free. The Mac has {format_bytes(free_bytes)} free."
+                    )
+            arch = probe.get("ARCH", "").strip()
+            architectures = record.get("architectures") or []
+            if architectures:
+                if not arch:
+                    reasons.append("MacRunner could not read the CPU type.")
+                else:
+                    compatibility = app_arch_compatibility(architectures, arch)
+                    if not compatibility["compatible"]:
+                        reasons.append(str(compatibility.get("message") or "The CPU type does not fit this app."))
+                    elif compatibility.get("message"):
+                        warnings.append(str(compatibility["message"]))
+        ok = not reasons
+        if ok:
+            message = "fits this Mac."
+            if warnings:
+                message = f"fits this Mac. {warnings[0]}"
+        else:
+            message = " ".join(reasons)
+        check = {
+            "id": f"app_{app_id}",
+            "app_id": app_id,
+            "label": name,
+            "ok": ok,
+            "status": "pass" if ok else "fail",
+            "message": message,
+            "line": f"{'PASS' if ok else 'FAIL'} {name}: {message}",
+        }
+        failure = None
+        if not ok:
+            failure = {"id": app_id, "name": name, "reason": message, "reasons": list(reasons)}
+        return check, failure
+
     @staticmethod
     def _probe_script(app_id: str = "") -> str:
         app_subpath = f"/{app_id}" if is_valid_app_id(app_id) else ""
@@ -194,8 +303,11 @@ echo "{PREFLIGHT_END}"
                 data[key.strip()] = value.strip()
         return data if ended else None
 
-    def run(self, app_id: str | None = None) -> dict[str, Any]:
-        record = self._resolve_app(app_id)
+    def run(self, app_id: str | None = None, *, all_apps: bool = False) -> dict[str, Any]:
+        if all_apps and app_id not in (None, ""):
+            raise AppError("Choose one app or all apps, not both.", code="bad_request", status=400)
+        all_records = self._all_app_records() if all_apps else []
+        record = None if all_apps else self._resolve_app(app_id)
         target_app_id = str(record.get("id") or "") if record else ""
         app_name = str(record.get("name") or record.get("bundle_name") or "the app") if record else ""
         cfg = self.runtime.config_store.load()
@@ -218,6 +330,28 @@ echo "{PREFLIGHT_END}"
                     "line": f"{status.upper()} {label}: {message}",
                 }
             )
+
+        probe: dict[str, str] | None = None
+
+        def finish(unavailable_reason: str = "") -> dict[str, Any]:
+            app_summary: dict[str, Any] | None = None
+            if all_apps:
+                failures: list[dict[str, Any]] = []
+                passed_apps = 0
+                for app_record in all_records:
+                    check, failure = self._evaluate_app(app_record, probe or {}, unavailable_reason)
+                    checks.append(check)
+                    if failure is not None:
+                        failures.append(failure)
+                    else:
+                        passed_apps += 1
+                app_summary = {
+                    "total": len(all_records),
+                    "passed": passed_apps,
+                    "failed": len(failures),
+                    "failures": failures,
+                }
+            return self._save_result(checks, target, record, all_apps=all_apps, app_summary=app_summary)
 
         reachable = False
         reach_error = ""
@@ -250,11 +384,10 @@ echo "{PREFLIGHT_END}"
         if not reachable:
             for check_id, label in CHECK_LABELS[1:]:
                 add(check_id, label, False, "The host is not reachable, so this check did not run.")
-            return self._save_result(checks, target, record)
+            return finish("The Mac could not be checked, so this app did not run.")
 
         host = self.runtime.get_host(cfg)
         skip_reason = "SSH login failed, so this check did not run."
-        probe: dict[str, str] | None = None
         try:
             result = host.run(self._probe_script(target_app_id), timeout=30)
             ok = bool(getattr(result, "ok", getattr(result, "returncode", 1) == 0))
@@ -287,7 +420,7 @@ echo "{PREFLIGHT_END}"
         if probe is None or not checks[-1]["ok"]:
             for check_id, label in CHECK_LABELS[2:]:
                 add(check_id, label, False, skip_reason)
-            return self._save_result(checks, target, record)
+            return finish("The Mac could not be checked, so this app did not run.")
 
         macos_version = probe.get("VERSION", "").strip()
         if not macos_version:
@@ -387,13 +520,16 @@ echo "{PREFLIGHT_END}"
             )
         else:
             add("clipboard_paste", "Clipboard paste (pbpaste)", False, "pbpaste is not available on the Mac.")
-        return self._save_result(checks, target, record)
+        return finish()
 
     def _save_result(
         self,
         checks: list[dict[str, Any]],
         target: dict[str, Any],
         record: dict[str, Any] | None,
+        *,
+        all_apps: bool = False,
+        app_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         passed = sum(1 for check in checks if check.get("ok"))
         failed = len(checks) - passed
@@ -412,6 +548,10 @@ echo "{PREFLIGHT_END}"
         }
         if record:
             result["app"] = {"id": record.get("id") or "", "name": record.get("name") or ""}
+        if all_apps:
+            result["all_apps"] = True
+        if app_summary is not None:
+            result["app_summary"] = app_summary
         result["report"] = format_preflight_report(result)
         with self._history_lock:
             existing = self.history()

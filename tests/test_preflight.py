@@ -90,8 +90,10 @@ class FakeHost:
         self.error = error
         self.script = ""
         self.timeout = None
+        self.calls = 0
 
     def run(self, script: str, timeout: int = 120) -> CommandResult:
+        self.calls += 1
         self.script = script
         self.timeout = timeout
         if self.error is not None:
@@ -218,6 +220,223 @@ class PreflightManagerTests(unittest.TestCase):
             "- [x] PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.\n"
         )
         self.assertEqual(result["report"], expected)
+
+    def test_all_apps_checks_every_library_app_once_and_saves_one_report(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Alpha",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Beta",
+                "min_macos": "12.0",
+                "architectures": ["arm64", "x86_64"],
+                "size_bytes": 20 * 1024 * 1024,
+            },
+            "cccccccccccc": {
+                "id": "cccccccccccc",
+                "name": "Gamma",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 30 * 1024 * 1024,
+            },
+        }
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+
+        result = self.manager.run(all_apps=True)
+        self.assertEqual(host.calls, 1)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["all_apps"])
+        self.assertNotIn("app", result)
+        self.assertEqual(result["summary"], {"passed": 11, "failed": 0})
+        self.assertEqual(result["app_summary"], {"total": 3, "passed": 3, "failed": 0, "failures": []})
+        self.assertEqual(
+            result["lines"][8:],
+            [
+                "PASS Alpha: fits this Mac.",
+                "PASS Beta: fits this Mac.",
+                "PASS Gamma: fits this Mac.",
+            ],
+        )
+        self.assertEqual([check["id"] for check in result["checks"][8:]], [
+            "app_aaaaaaaaaaaa",
+            "app_bbbbbbbbbbbb",
+            "app_cccccccccccc",
+        ])
+        report = result["report"]
+        self.assertTrue(report.startswith("## MacRunner readiness report\n\n- Apps: 3 checked, 3 passed, 0 failed\n"))
+        self.assertIn("- Result: PASS (11 passed, 0 failed)", report)
+        self.assertIn("- [x] PASS Alpha: fits this Mac.", report)
+        self.assertIn("- [x] PASS Beta: fits this Mac.", report)
+        self.assertIn("- [x] PASS Gamma: fits this Mac.", report)
+        self.assertNotIn("- Failed apps:", report)
+        self.assertNotIn("- [ ]", report)
+        history = self.manager.history()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0], result)
+        self.assertEqual(self.manager.last_result(), result)
+
+    def test_all_apps_report_lists_one_failing_app_and_reason(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Good App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Old App",
+                "min_macos": "15.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+        }
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+
+        result = self.manager.run(all_apps=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"], {"passed": 9, "failed": 1})
+        self.assertEqual(result["app_summary"]["total"], 2)
+        self.assertEqual(result["app_summary"]["passed"], 1)
+        self.assertEqual(result["app_summary"]["failed"], 1)
+        reason = "This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5."
+        self.assertEqual(
+            result["app_summary"]["failures"],
+            [
+                {
+                    "id": "bbbbbbbbbbbb",
+                    "name": "Old App",
+                    "reason": reason,
+                    "reasons": [reason],
+                }
+            ],
+        )
+        self.assertEqual(
+            result["lines"][8:],
+            [
+                "PASS Good App: fits this Mac.",
+                f"FAIL Old App: {reason}",
+            ],
+        )
+        report = result["report"]
+        self.assertTrue(report.startswith("## MacRunner readiness report\n\n- Apps: 2 checked, 1 passed, 1 failed\n"))
+        self.assertIn("- Result: FAIL (9 passed, 1 failed)", report)
+        self.assertIn("- [x] PASS Good App: fits this Mac.", report)
+        self.assertIn(f"- [ ] FAIL Old App: {reason}", report)
+        self.assertIn(f"- Failed apps:\n  - Old App: {reason}", report)
+        history = self.manager.history()
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]["ok"])
+        self.assertEqual(history[0]["app_summary"]["failed"], 1)
+
+    def test_all_apps_report_lists_three_failing_apps_with_reasons(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Big Disk",
+                "min_macos": "13.0",
+                "architectures": ["x86_64"],
+                "size_bytes": 500 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Future App",
+                "min_macos": "15.0",
+                "architectures": ["x86_64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "cccccccccccc": {
+                "id": "cccccccccccc",
+                "name": "Silicon App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+        }
+        self.runtime.host = FakeHost(
+            result=CommandResult(
+                0,
+                probe_stdout(version="14.5", arch="x86_64", cpu="Intel(R) Core(TM) i7", free_kb=204800),
+                "",
+            )
+        )
+
+        result = self.manager.run(all_apps=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"], {"passed": 8, "failed": 3})
+        self.assertEqual(result["app_summary"]["total"], 3)
+        self.assertEqual(result["app_summary"]["passed"], 0)
+        self.assertEqual(result["app_summary"]["failed"], 3)
+        disk_reason = "This app needs 500.0 MB free. The Mac has 200.0 MB free."
+        macos_reason = "This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5."
+        cpu_reason = "This app is built for Apple Silicon only. The connected Mac has an Intel CPU."
+        self.assertEqual(
+            result["lines"][8:],
+            [
+                f"FAIL Big Disk: {disk_reason}",
+                f"FAIL Future App: {macos_reason}",
+                f"FAIL Silicon App: {cpu_reason}",
+            ],
+        )
+        self.assertEqual(
+            [(item["name"], item["reason"]) for item in result["app_summary"]["failures"]],
+            [
+                ("Big Disk", disk_reason),
+                ("Future App", macos_reason),
+                ("Silicon App", cpu_reason),
+            ],
+        )
+        report = result["report"]
+        self.assertTrue(report.startswith("## MacRunner readiness report\n\n- Apps: 3 checked, 0 passed, 3 failed\n"))
+        self.assertIn("- Result: FAIL (8 passed, 3 failed)", report)
+        failed_block = report.split("- Failed apps:\n", 1)[1]
+        self.assertEqual(
+            failed_block.splitlines(),
+            [
+                f"  - Big Disk: {disk_reason}",
+                f"  - Future App: {macos_reason}",
+                f"  - Silicon App: {cpu_reason}",
+            ],
+        )
+        history = self.manager.history()
+        self.assertEqual(len(history), 1)
+        self.assertEqual([item["name"] for item in history[0]["app_summary"]["failures"]], [
+            "Big Disk",
+            "Future App",
+            "Silicon App",
+        ])
+
+    def test_all_apps_requires_a_mac_target_and_counts_apps_unchecked_when_offline(self):
+        self.library.records = {
+            "aaaaaaaaaaaa": {
+                "id": "aaaaaaaaaaaa",
+                "name": "Alpha",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            }
+        }
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.socket.side_effect = OSError("offline")
+        result = self.manager.run(all_apps=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["app_summary"]["total"], 1)
+        self.assertEqual(result["app_summary"]["passed"], 0)
+        self.assertEqual(result["app_summary"]["failed"], 1)
+        self.assertEqual(
+            result["lines"][-1],
+            "FAIL Alpha: The Mac could not be checked, so this app did not run.",
+        )
+        self.assertIn("- Failed apps:\n  - Alpha: The Mac could not be checked, so this app did not run.", result["report"])
 
     def test_history_keeps_last_five_newest_first(self):
         host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
@@ -515,6 +734,23 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["summary"]["failed"], 7)
         self.assertTrue(payload["lines"][1].startswith("FAIL SSH login:"))
+
+    def test_cli_preflight_all_prints_app_lines_total_and_app_summary(self):
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["preflight", "--all"])
+        self.assertEqual(parsed.func.__name__, "cmd_preflight")
+        self.assertTrue(parsed.all)
+
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        context = FakeContext(self.library, self.manager)
+        out = io.StringIO()
+        with mock.patch("macrunner.cli._context", return_value=context), redirect_stdout(out):
+            code = cli.main(["preflight", "--all"])
+        self.assertEqual(code, 0)
+        output = out.getvalue()
+        self.assertIn("PASS Test App: fits this Mac.\n", output)
+        self.assertIn("9 checks passed, 0 failed.\n", output)
+        self.assertIn("Apps: 1 checked, 1 passed, 0 failed.\n", output)
 
     def test_cli_preflight_rejects_unknown_app(self):
         context = FakeContext(self.library, self.manager)

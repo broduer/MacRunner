@@ -537,6 +537,9 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
 def cmd_preflight(args: argparse.Namespace) -> int:
     context = _context()
     try:
+        check_all = bool(getattr(args, "all", False))
+        if check_all and getattr(args, "app", None):
+            raise AppError("Choose one app or --all, not both.", code="bad_request", status=400)
         app_id = None
         if getattr(args, "app", None):
             record = context.library.find_app(args.app)
@@ -547,7 +550,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     status=404,
                 )
             app_id = str(record.get("id") or "")
-        result = context.preflight.run(app_id)
+        result = context.preflight.run(app_id, all_apps=check_all)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
@@ -555,6 +558,12 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 print(line)
             summary = result.get("summary") or {}
             print(f"{summary.get('passed', 0)} checks passed, {summary.get('failed', 0)} failed.")
+            app_summary = result.get("app_summary")
+            if isinstance(app_summary, dict):
+                print(
+                    f"Apps: {app_summary.get('total', 0)} checked, "
+                    f"{app_summary.get('passed', 0)} passed, {app_summary.get('failed', 0)} failed."
+                )
         return 0 if result.get("ok") else 1
     finally:
         context.close()
@@ -1186,6 +1195,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     preflight = sub.add_parser("preflight", help="Check the Mac connection before installing an app")
     preflight.add_argument("app", nargs="?", help="Optional app id, name, or bundle id to check against the Mac")
+    preflight.add_argument("--all", action="store_true", help="Check every library app with one Mac target")
     preflight.add_argument("--json", action="store_true", help="Print the preflight result as JSON")
     preflight.set_defaults(func=cmd_preflight)
 
