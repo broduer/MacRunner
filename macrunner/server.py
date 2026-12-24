@@ -181,7 +181,7 @@ class AppContext:
         ensure_dir(self.data_dir)
         ensure_dir(self.data_dir / "tmp")
         self.config_store = ConfigStore(self.data_dir)
-        self.tray_sync: Callable[[bool], None] | None = None
+        self.tray_sync: Callable[[bool, int], None] | None = None
         self.library = Library(self.data_dir)
         self.install_logs = InstallLogStore(self.data_dir)
         self.installer = Installer(self.library, self.data_dir, log_store=self.install_logs)
@@ -328,6 +328,7 @@ class AppContext:
             preflight=self.preflight.last_result(),
             preflight_history=self.preflight.history(),
             all_apps_history=self.preflight.all_apps_history(),
+            all_apps_comparison=self.preflight.all_apps_comparison(),
             clipboard_status=clipboard_status_for_bundle(self.data_dir),
             config=cfg,
             extra_secrets=tuple(secrets),
@@ -365,6 +366,7 @@ class AppContext:
         extractor = dmg_tool_label(data_dir=self.data_dir)
         first_boot = self.first_boot_payload(setup_state=setup_state, status=status)
         all_apps_history = self.preflight.all_apps_history()
+        comparison = self.preflight.all_apps_comparison()
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -382,17 +384,31 @@ class AppContext:
             "dmg_reader_ready": bool(extractor),
             "preflight": {
                 "latest_all_apps": all_apps_history[0] if all_apps_history else None,
+                "comparison": comparison,
             },
         }
+
+    def latest_preflight_failed_count(self) -> int:
+        runs = self.preflight.all_apps_history()
+        latest = runs[0] if runs else None
+        summary = latest.get("app_summary") if isinstance(latest, dict) else None
+        try:
+            return max(0, int(summary.get("failed") or 0)) if isinstance(summary, dict) else 0
+        except (TypeError, ValueError):
+            return 0
 
     def sync_tray(self, enabled: bool) -> None:
         callback = self.tray_sync
         if callback is None:
             return
         try:
-            callback(bool(enabled))
+            callback(bool(enabled), self.latest_preflight_failed_count())
         except Exception:
             LOG.warning("MacRunner could not update the tray icon.", exc_info=True)
+
+    def refresh_tray(self) -> None:
+        cfg = self.config_store.load()
+        self.sync_tray(bool(cfg.get("runtime", {}).get("start_at_sign_in")))
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -867,6 +883,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "result": app.preflight.last_result(),
                         "history": app.preflight.history(),
                         "all_apps_history": app.preflight.all_apps_history(),
+                        "comparison": app.preflight.all_apps_comparison(),
                         "apps": _preflight_app_options(app.library),
                     },
                 )
@@ -953,6 +970,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     app_ids=app_ids,
                     recheck_failed=recheck_failed,
                 )
+                app.refresh_tray()
                 self._send_json(
                     200,
                     {
@@ -960,6 +978,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "result": result,
                         "history": app.preflight.history(),
                         "all_apps_history": app.preflight.all_apps_history(),
+                        "comparison": app.preflight.all_apps_comparison(),
                         "apps": _preflight_app_options(app.library),
                     },
                 )

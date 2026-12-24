@@ -152,6 +152,7 @@ img, svg { display: block; }
   background: rgba(255, 255, 255, 0.11); color: #dbe9f8;
   font-size: 11.5px; font-weight: 650; display: inline-grid; place-items: center;
 }
+.nav-badge-alert { background: #d94a30; color: #fff; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16); }
 .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 14px; }
 .runtime-mini {
   display: flex; flex-direction: column; gap: 4px; padding: 13px 14px;
@@ -346,6 +347,13 @@ img, svg { display: block; }
 .overview-allapps-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .overview-allapps-actions .btn { min-height: 30px; font-size: 11.5px; }
 .overview-allapps-link { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.overview-allapps-compare { flex: 1 1 100%; min-width: 0; padding-top: 9px; border-top: 1px solid rgba(15, 27, 45, 0.09); display: flex; flex-direction: column; gap: 5px; }
+.overview-allapps-compare-note { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.overview-allapps-changes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.overview-allapps-change { display: flex; align-items: flex-start; gap: 6px; min-width: 0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.overview-allapps-change .icon { width: 14px; height: 14px; margin-top: 2px; }
+.overview-allapps-change.is-new-failure { color: #8a3b18; }
+.overview-allapps-change.is-fixed { color: #0a6c51; }
 .runtime-card { padding: 21px 22px 20px; min-width: 0; }
 .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .card-head h2 { font-family: var(--font-display); font-size: 1.22rem; font-weight: 720; letter-spacing: -0.014em; }

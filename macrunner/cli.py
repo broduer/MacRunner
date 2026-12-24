@@ -300,7 +300,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     try:
         if want_tray and tray_controller is not None:
             try:
-                tray_controller.sync(sign_in_enabled)
+                tray_controller.sync(sign_in_enabled, context.latest_preflight_failed_count())
                 print("MacRunner is in the tray. Open it from the tray icon or press Ctrl+C to stop.", flush=True)
             except AppError as exc:
                 if tray_requested:
