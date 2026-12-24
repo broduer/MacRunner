@@ -58,9 +58,30 @@ Before you start, install MacRunner with `install.cmd`. Open MacRunner and go to
 
    Confirm the value points to `pythonw.exe` and the `MacRunner.pyw` file in the install folder, and ends with `serve --tray --no-browser`.
 
-4. Failure check. In MacRunner, turn off **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `macrunner verify-windows` again. Confirm the exit code is 1, the Run key line starts with `FAIL Run key:`, and the tray flag line starts with `FAIL Tray start flag:`. Turn the setting back on, save, and confirm the command exits 0 again.
+4. Failure check. In MacRunner, turn off **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `macrunner verify-windows` again. Confirm the exit code is 1, the Run key line starts with `FAIL Run key:`, and the tray flag line starts with `FAIL Tray start flag:`. Run `macrunner verify-windows --fix`. Confirm the output has `FIXED Tray start flag: Turned on Start MacRunner at Windows sign-in.`, the tray flag line starts with `PASS`, and the exit code is 0. Confirm the setting is on in MacRunner and the tray icon is back.
 
-5. Paste this block into the result record:
+5. Repair check for a stale Run key. Save the current value first with `reg query` above, then run this in PowerShell to replace it with a stale value:
+
+   ```powershell
+   Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name MacRunner -Value '"C:\Old\MacRunner.pyw" --old'
+   macrunner verify-windows --fix
+   Write-Output "Exit code: $LASTEXITCODE"
+   ```
+
+   Confirm the output starts with `FIXED Run key:`, has three `PASS` lines, and the exit code is 0. Run `reg query` again and confirm the value is correct.
+
+6. No-change check for a real failure. Run with a missing install folder:
+
+   ```powershell
+   macrunner verify-windows --fix --install-dir "$env:TEMP\MissingMacRunner"
+   Write-Output "Exit code: $LASTEXITCODE"
+   ```
+
+   Confirm the output says `No changes made because another check still fails.`, has no `FIXED` line, shows `FAIL Install folder:`, and the exit code is 1. Confirm the Run key value did not change.
+
+7. JSON check. Run `macrunner verify-windows --json` and paste the output. Confirm it is valid JSON with `ok`, `install_dir`, `checks` (three items, each with `id`, `label`, `ok`, `status`, `code`, `message`, and `line`), `changes`, `changed`, and `error`. Confirm the exit code matches `ok`.
+
+8. Paste this block into the result record:
 
    ```
    Command: macrunner verify-windows
@@ -70,6 +91,18 @@ Before you start, install MacRunner with `install.cmd`. Open MacRunner and go to
    Failure check output:
    <paste the three lines here>
    Failure check exit code: 1
+   Tray fix output:
+   <paste the fix output and PASS lines here>
+   Tray fix exit code: 0
+   Stale Run key fix output:
+   <paste the fix output and PASS lines here>
+   Stale Run key fix exit code: 0
+   Missing folder fix output:
+   <paste the no-change output here>
+   Missing folder fix exit code: 1
+   JSON output:
+   <paste the JSON here>
+   JSON exit code: 0
    reg query:
    <paste the reg query output here>
    Date:
@@ -88,13 +121,15 @@ Before you start, install MacRunner with `install.cmd`. Open MacRunner and go to
 
 These checks cover the Readiness panel, the copied readiness report, and the clipboard panel controls. The automated browser tests use a fake VNC server and fake Mac host. Run these checks in a real browser against a real Mac.
 
-- [ ] **Readiness panel:** open Runtime and find the **Readiness** panel. With **All apps (Mac connection checks)** selected, click **Check Mac connection**. Confirm each check has a `PASS` or `FAIL` badge and one short line. Confirm the summary and check lines match `macrunner preflight`.
-- [ ] **App selector:** pick one installed app in **Check for** and click **Check app**. Confirm the macOS version, CPU type, and free disk space lines include the app limits, and the report has an `- App:` line. Pick **All apps** again and confirm the result has no app limit.
-- [ ] **Report history:** run checks for All apps and for at least two apps. Confirm **Recent reports** lists them newest first, up to five, and each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Run six checks and confirm only the last five stay. Click **Copy** on an older row and paste it here. Confirm the copied text matches that row's date, app, target, result, and pass count. Restart MacRunner and confirm the last five rows still show.
+- [ ] **Readiness panel:** open Runtime and find the **Readiness** panel. With **All apps** selected, click **Check all apps**. Confirm each base check has a `PASS` or `FAIL` badge and one short line. Confirm the summary and check lines match `macrunner preflight --all`.
+- [ ] **All apps combined report:** with at least two library apps (one that fits and one that fails a limit, such as a higher minimum macOS version), click **Check all apps**. Confirm the result shows a total at the top (`All apps: N checked, P passed, F failed`), one `PASS` or `FAIL` line for each app, and a **Failed apps** list with the reason. Click **Copy report** and confirm it has `- Apps:` at the top, one checklist line per app, and a `- Failed apps:` list. Confirm the run adds one row to **Recent reports**.
+- [ ] **App selector:** pick one installed app in **Check for** and click **Check app**. Confirm the macOS version, CPU type, and free disk space lines include the app limits, and the report has an `- App:` line. Pick **All apps** again and confirm the report has `- Apps:` and no `- App:` line.
+- [ ] **Report history and narrow layout:** run checks for All apps and for at least two apps. Confirm **Recent reports** lists them newest first, up to five, and each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Run six checks and confirm only the last five stay. Click **Copy** on an older row and paste it here. Confirm the copied text matches that row's date, app, target, result, and pass count. Restart MacRunner and confirm the last five rows still show. Check the Runtime page at 1440px and 390px width. Confirm each row stays inside the card, the pass count and **Copy** button are easy to tap, and the page does not scroll sideways.
 - [ ] **Copied report:** click **Copy report** and paste the text into this file. Confirm it includes the date, target, result, and one checklist line for each check. `PASS` checks use `- [x]` and `FAIL` checks use `- [ ]`.
-- [ ] **Failed check:** with the Mac offline or SSH unavailable, run **Check Mac connection** again. Confirm failed checks show `FAIL` with a reason and **Copy report** includes the failed checks as `- [ ] FAIL`.
+- [ ] **Failed check:** with the Mac offline or SSH unavailable, run **Check all apps** again. Confirm failed checks show `FAIL` with a reason and **Copy report** includes the failed checks as `- [ ] FAIL`.
+- [ ] **Support bundle:** on Runtime, confirm the **Support bundle preview** lists `manifest.json`, `preflight_history.json`, and `clipboard_status.json` with sizes. Click **Open support folder**. Confirm the folder opens on this PC and has one `macrunner-support-*.zip` file. Open the ZIP and confirm `manifest.json` lists every file in the archive with its size, `preflight_history.json` has the recent reports, and `clipboard_status.json` has the last clipboard panel read or send result. On a new data folder with no readiness reports yet, confirm `preflight_history.json` is `[]` and `clipboard_status.json` has the note that no status was saved yet. Check the card at 1440px and 390px width: confirm the buttons wrap and the page does not scroll sideways.
 - [ ] **Refresh status:** connect the display and open **Clipboard**. Confirm the status line says **Mac clipboard refreshed** with the time. Make SSH fail and wait for the next refresh. Confirm the line says **Refresh failed** and gives the reason. Restore SSH and confirm it returns to a fresh message. To see the stale state, make one refresh take more than 9 seconds (for example, use a network delay or a slow SSH path) and confirm the line shows the stale message with the last refresh time until the slow refresh finishes.
-- [ ] **Pause, resume, and Refresh now:** in **Clipboard**, click **Pause refresh**. Confirm the status line shows **Refresh paused** and the button says **Resume refresh**. Change the Mac clipboard and wait more than 3 seconds. Confirm the status line does not get a new refresh time. Close and open the panel on the same display connection and confirm it stays paused. Click **Refresh now** and confirm the cached text and status line update at once while paused. Click **Resume refresh** and confirm the button says **Pause refresh** and the 3-second refresh runs again. Make SSH fail, click **Refresh now**, and confirm the status line shows **Refresh failed** with the reason.
+- [ ] **Pause, resume, and Refresh now:** in **Clipboard**, click **Pause refresh**. Confirm the status line shows **Refresh paused** and the button says **Resume refresh**. Change the Mac clipboard and wait more than 3 seconds. Confirm the status line does not get a new refresh time. Close and open the panel on the same display connection and confirm it stays paused. Click **Refresh now** and confirm the cached text and status line update at once while paused. Click **Resume refresh** and confirm the button says **Pause refresh** and the 3-second refresh runs again. Make SSH fail, click **Refresh now**, and confirm the status line shows **Refresh failed** with the reason. Check the panel at 1440px and 390px width: at 1440px confirm the status line and both buttons share one row; at 390px confirm the status line is on its own line, **Resume refresh** and **Refresh now** sit side by side and fill the row, and the page does not scroll sideways.
 - [ ] **History delete and keyboard:** turn on **Keep recent clipboard history** and add at least three entries. Click an entry's delete button and confirm only that entry is removed. Focus a history entry, press Up and Down to move the selection, Tab to its delete button, press Enter to load the entry, and press Delete to remove the selected entry. Confirm a visible outline stays around the focused entry and its delete button during keyboard navigation.
 
 ### Readiness panel and clipboard UI result record

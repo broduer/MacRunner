@@ -121,7 +121,7 @@ The Daily use options apply only to the local macOS VM mode. Auto-start runs onl
 
 The Windows sign-in option is available on Windows only, in local VM mode and Remote Mac mode. With **Start the VM when MacRunner opens** also on, the VM starts at sign-in. MacRunner does not open the browser at sign-in; the tray keeps the server and VM ready. Click the tray icon, or right-click it and choose **Open MacRunner**, to open the page. Right-click and choose **Exit MacRunner** for a clean stop. Turn on **Stop the VM when MacRunner exits** to stop the VM with that exit. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner. If the install folder moves, save the setting again to repair the sign-in command. The uninstaller removes the sign-in value. `macrunner serve --tray` shows the tray icon from a console and skips the browser. On other systems the setting is disabled and `--tray` reports an error.
 
-Run `macrunner verify-windows` on the Windows PC to check the sign-in setup. It reads the Run key, the install folder, and the tray start flag. It prints three plain lines, one for each check, and changes nothing. It exits with code 0 when all three checks pass and with code 1 when one fails. Add `--install-dir PATH` if MacRunner is installed in another folder. The real-PC steps are in `docs/VERIFICATION.md`.
+Run `macrunner verify-windows` on the Windows PC to check the sign-in setup. It reads the Run key, the install folder, and the tray start flag. It prints three plain lines, one for each check, and changes nothing. It exits with code 0 when all three checks pass and with code 1 when one fails. Add `--install-dir PATH` if MacRunner is installed in another folder. Add `--fix` to repair a stale Run key or tray start flag. `--fix` prints one `FIXED` line for each change it makes, and it makes no changes when another check still fails, such as a missing install folder. Add `--json` to print the checks and changes as JSON for support. The real-PC steps are in `docs/VERIFICATION.md`.
 
 ## VM disk backups
 
@@ -172,7 +172,7 @@ The API serves `GET /api/display/clipboard` to read the Mac clipboard. The respo
 
 ## Readiness panel and Mac connection preflight
 
-In the **Readiness** panel on the Runtime page, use **Check for** to pick **All apps (Mac connection checks)** or one app. Pick one app to include its macOS version, CPU type, and disk space limits. Click **Check Mac connection** for all apps, or **Check app** for one app. The panel runs the same checks as `macrunner preflight [app] [--json]`. Each check shows a `PASS` or `FAIL` badge with one short line and a clear reason. Click **Copy report** to copy plain Markdown text with the date, target, result, and one checklist line per check. You can paste that report into `docs/VERIFICATION.md`. The command prints the same checks as one plain line each:
+In the **Readiness** panel on the Runtime page, use **Check for** to pick **All apps** or one app. Pick one app to include its macOS version, CPU type, and disk space limits. Click **Check all apps** for All apps, or **Check app** for one app. The panel runs the same checks as `macrunner preflight [app] [--json]` and `macrunner preflight --all [--json]`. Each check shows a `PASS` or `FAIL` badge with one short line and a clear reason. Click **Copy report** to copy plain Markdown text with the date, target, result, and one checklist line per check. You can paste that report into `docs/VERIFICATION.md`. The command prints the same checks as one plain line each:
 
 - **Host reachable:** the Mac host and SSH port answer.
 - **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
@@ -183,9 +183,11 @@ In the **Readiness** panel on the Runtime page, use **Check for** to pick **All 
 - **Clipboard copy (pbcopy):** checks that `pbcopy` is available over SSH. It does not change the Mac clipboard.
 - **Clipboard paste (pbpaste):** checks that `pbpaste` is available and can read the Mac clipboard over SSH.
 
+**All apps** runs one probe against the Mac target and checks every library app against its minimum macOS version, CPU architectures, and app size. The result has a total at the top (`- Apps: 3 checked, 2 passed, 1 failed`), one PASS or FAIL line per app, and a short **Failed apps** list with the reason for each failure. The panel shows the same total and failed list. One All apps run is saved as one entry in the report history.
+
 The panel keeps the last five reports, newest first. Each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Click **Copy** on any row to copy that report with one click.
 
-The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and includes a `report` field with the same Markdown report text. It is included in the support bundle as `preflight.json`. The last five results are saved to `<data folder>/preflight_history.json`, newest first. `GET /api/runtime/preflight` returns the last `result`, the `history` list, and the `apps` list for the selector. `POST /api/runtime/preflight` runs a new check and returns the same fields with the new result. The JSON body is optional: `{"app_id": "..."}`. No `app_id` runs the All apps connection checks.
+The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and includes a `report` field with the same Markdown report text. It is included in the support bundle as `preflight.json`. The last five results are saved to `<data folder>/preflight_history.json`, newest first. `GET /api/runtime/preflight` returns the last `result`, the `history` list, and the `apps` list for the selector. `POST /api/runtime/preflight` runs a new check and returns the same fields with the new result. The JSON body can be `{"app_id": "..."}` to check one app, `{"all_apps": true}` to check every library app with one Mac target, or empty for the Mac connection checks alone.
 
 ## Install queue
 
@@ -209,9 +211,9 @@ The **Data folder** card on the Runtime page scans safe, disposable locations: s
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
 
-The **Support bundle preview** card on the Runtime page shows the bundle contents before download. It lists each file path and size. It notes that secrets are hidden. Click **Download support bundle** in that card or in the Runtime header to save the ZIP in one click. The preview API is `GET /api/support/bundle/preview`.
+The **Support bundle preview** card on the Runtime page shows the bundle contents before download. It lists each file path and size. It notes that secrets are hidden. Click **Download support bundle** in that card or in the Runtime header to save the ZIP in one click. Click **Open support folder** to save the bundle in `<data folder>/support/` and open that folder on this PC. The preview API is `GET /api/support/bundle/preview`. The open-folder API is `POST /api/support/bundle/open-folder`.
 
-Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The preview and download use `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
+Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `manifest.json`, `diagnostics.json`, `preflight.json`, `preflight_history.json`, `clipboard_status.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. `preflight_history.json` keeps the last five Readiness reports, newest first, and is `[]` when no report exists yet. `clipboard_status.json` keeps the last clipboard panel read or send result, with a note when no status exists yet. `manifest.json` lists every file in the bundle, including itself, with its size in bytes. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The preview and download use `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 
 ## Install sources
 
@@ -264,8 +266,8 @@ python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
-python -m macrunner preflight [app] [--json]
-python -m macrunner verify-windows [--install-dir PATH]
+python -m macrunner preflight [app | --all] [--json]
+python -m macrunner verify-windows [--install-dir PATH] [--fix] [--json]
 python -m macrunner support-bundle [-o FILE]
 python -m macrunner runtime status | test | ssh-key [--json]
 python -m macrunner send <file> [--folder NAME] [--json]
@@ -303,6 +305,8 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
 | Latest Mac connection preflight result | `%LOCALAPPDATA%\MacRunner\preflight.json` |
 | Last five readiness reports (newest first) | `%LOCALAPPDATA%\MacRunner\preflight_history.json` |
+| Last clipboard panel status | `%LOCALAPPDATA%\MacRunner\clipboard_status.json` |
+| Saved support bundles (Open support folder) | `%LOCALAPPDATA%\MacRunner\support` |
 | Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
@@ -344,7 +348,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh and its fresh, stale, and failed status line, pause and resume, manual refresh success and failure, its VNC fallback, clipboard shortcuts, opt-in history with per-entry delete, keyboard navigation, and a visible focus outline, the Readiness panel, app selector, last-five report history, and copied reports, the Windows Run key, install folder, and tray start flag checks with a fake registry, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh and its fresh, stale, and failed status line, pause and resume, manual refresh success and failure, its VNC fallback, clipboard shortcuts, opt-in history with per-entry delete, keyboard navigation, and a visible focus outline, the Readiness panel, app selector, All apps combined reports for all pass, one fail, and three failing apps, last-five report history, and copied reports, the Windows Run key, install folder, and tray start flag checks with a fake registry, `verify-windows --fix` and `--json`, the support bundle manifest, history, clipboard status, and open-folder button, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
