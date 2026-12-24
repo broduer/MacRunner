@@ -187,6 +187,7 @@ def build_support_bundle(
     install_logs: Iterable[tuple[str, str]],
     preflight: dict[str, Any] | None = None,
     preflight_history: list[dict[str, Any]] | None = None,
+    all_apps_history: list[dict[str, Any]] | None = None,
     clipboard_status: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
@@ -219,6 +220,18 @@ def build_support_bundle(
     history_payload = preflight_history if isinstance(preflight_history, list) else []
     safe_history = _redact_json_value(history_payload, config=config, secrets=secrets)
     history_text = json.dumps(safe_history, indent=2, ensure_ascii=False) + "\n"
+    all_apps_payload = all_apps_history if isinstance(all_apps_history, list) else []
+    labeled_all_apps: list[Any] = []
+    for raw in all_apps_payload:
+        if isinstance(raw, dict):
+            entry = dict(raw)
+            entry["label"] = "Recheck" if entry.get("recheck_failed") else "All apps"
+        else:
+            entry = raw
+        labeled_all_apps.append(entry)
+    all_apps_entry_count = len(labeled_all_apps)
+    safe_all_apps = _redact_json_value(labeled_all_apps, config=config, secrets=secrets)
+    all_apps_text = json.dumps(safe_all_apps, indent=2, ensure_ascii=False) + "\n"
     clipboard_payload = (
         clipboard_status if isinstance(clipboard_status, dict) and clipboard_status else empty_clipboard_status()
     )
@@ -238,6 +251,7 @@ def build_support_bundle(
         "  diagnostics.json - redacted diagnostic report\n"
         "  preflight.json - latest Mac connection preflight result\n"
         "  preflight_history.json - recent Readiness reports, newest first (up to 5; [] when none yet)\n"
+        "  all_apps_history.json - recent All apps runs, newest first (up to 3; [] when none yet), with a label on each run\n"
         "  clipboard_status.json - every clipboard panel state and change time, with the panel line at bundle time\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
@@ -256,6 +270,7 @@ def build_support_bundle(
         ("diagnostics.json", diagnostic_text),
         ("preflight.json", preflight_text),
         ("preflight_history.json", history_text),
+        ("all_apps_history.json", all_apps_text),
         ("clipboard_status.json", clipboard_text),
         ("logs/setup.log", setup_text),
         ("logs/vm.log", vm_text),
@@ -264,14 +279,15 @@ def build_support_bundle(
     ]
 
     def manifest_text(manifest_size: int) -> str:
-        entries = [
+        entries: list[dict[str, Any]] = [
             {"path": "README.txt", "size_bytes": len(readme.encode("utf-8"))},
             {"path": "manifest.json", "size_bytes": manifest_size},
         ]
-        entries.extend(
-            {"path": entry, "size_bytes": len(text.encode("utf-8"))}
-            for entry, text in payload_files
-        )
+        for entry, text in payload_files:
+            item: dict[str, Any] = {"path": entry, "size_bytes": len(text.encode("utf-8"))}
+            if entry == "all_apps_history.json":
+                item["entry_count"] = all_apps_entry_count
+            entries.append(item)
         payload = {
             "generated_at": created,
             "file_count": len(entries),

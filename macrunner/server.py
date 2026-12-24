@@ -327,6 +327,7 @@ class AppContext:
             install_logs=install_logs,
             preflight=self.preflight.last_result(),
             preflight_history=self.preflight.history(),
+            all_apps_history=self.preflight.all_apps_history(),
             clipboard_status=clipboard_status_for_bundle(self.data_dir),
             config=cfg,
             extra_secrets=tuple(secrets),
