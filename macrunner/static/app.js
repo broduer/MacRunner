@@ -97,7 +97,7 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
-  preflight: { result: null, history: [], apps: [], appId: "", loading: false, running: false, error: "" },
+  preflight: { result: null, history: [], allAppsHistory: [], apps: [], appId: "", loading: false, running: false, error: "" },
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
@@ -2231,6 +2231,48 @@ function preflightAppText(result) {
   return record ? String(record.name || record.id || "All apps") : "All apps";
 }
 
+function preflightResultKey(result) {
+  if (!result || typeof result !== "object") return "";
+  return [
+    result.generated_at || "",
+    result.all_apps ? "all" : preflightAppText(result),
+    Number(result.summary?.passed || 0),
+    Number(result.summary?.failed || 0),
+    Number(result.app_summary?.total || 0),
+    Number(result.app_summary?.passed || 0),
+    Number(result.app_summary?.failed || 0),
+  ].join("|");
+}
+
+function preflightAllAppsHistoryHtml() {
+  const history = Array.isArray(state.preflight?.allAppsHistory) ? state.preflight.allAppsHistory.slice(0, 3) : [];
+  if (!history.length) return "";
+  const activeKey = preflightResultKey(state.preflight?.result);
+  const rows = history.map((result, index) => {
+    const summary = result?.app_summary && typeof result.app_summary === "object" ? result.app_summary : {};
+    const checked = Number(summary.total || 0);
+    const passed = Number(summary.passed || 0);
+    const failed = Number(summary.failed || 0);
+    const when = fmtDateTime(result?.generated_at);
+    const active = Boolean(activeKey) && activeKey === preflightResultKey(result);
+    return `
+      <li class="preflight-allapps-row">
+        <button class="preflight-allapps-item${active ? " is-selected" : ""}" type="button" data-action="open-preflight-allapps" data-index="${index}" ${active ? 'aria-current="true"' : ""} aria-label="Open All apps report from ${esc(when)}: ${checked} checked, ${passed} passed, ${failed} failed">
+          <time class="preflight-allapps-time" datetime="${esc(result?.generated_at || "")}">${esc(when)}</time>
+          <span class="preflight-allapps-counts"><span class="preflight-allapps-checked" data-checked="${checked}">${checked} checked</span><span aria-hidden="true"> · </span><span class="preflight-allapps-passed" data-passed="${passed}">${passed} passed</span><span aria-hidden="true"> · </span><span class="preflight-allapps-failed${failed ? " is-error" : ""}" data-failed="${failed}">${failed} failed</span></span>
+        </button>
+      </li>`;
+  }).join("");
+  return `
+    <div class="preflight-allapps-history" aria-label="Recent All apps runs">
+      <div class="preflight-allapps-head">
+        <strong>All apps history</strong>
+        <span>Last 3 · newest first</span>
+      </div>
+      <ul class="preflight-allapps-list">${rows}</ul>
+    </div>`;
+}
+
 function preflightHistoryHtml() {
   const history = Array.isArray(state.preflight?.history) ? state.preflight.history : [];
   if (!history.length) return "";
@@ -2289,8 +2331,9 @@ function preflightCardHtml() {
       </div>
       ${preflight.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(preflight.error)}</span></div>` : ""}
       ${preflightResultHtml()}
+      ${preflightAllAppsHistoryHtml()}
       ${preflightHistoryHtml()}
-      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last five reports in <code>preflight_history.json</code>. The latest report, the history file, and the last clipboard status are saved in the support bundle.</p>
+      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last three All apps runs in <code>all_apps_history.json</code> and the last five reports in <code>preflight_history.json</code>. The latest report, the history files, and the last clipboard status are saved in the support bundle.</p>
     </section>`;
 }
 
@@ -2322,10 +2365,33 @@ async function copyPreflightHistory(index) {
   await copyReadinessReport(item);
 }
 
+function openPreflightHistoryResult(item) {
+  if (!item) {
+    toast("That readiness report is no longer in the list.", "warn");
+    return;
+  }
+  state.preflight.result = item;
+  state.preflight.error = "";
+  if (item.all_apps) state.preflight.appId = "";
+  else if (item.app?.id && (state.preflight.apps || []).some((app) => app.id === item.app.id)) {
+    state.preflight.appId = item.app.id;
+  }
+  refreshPreflightDom(true);
+  toast(`Opened readiness report from ${fmtDateTime(item.generated_at)}.`, "info", 3500);
+}
+
+function openPreflightAllAppsHistory(index) {
+  const item = Array.isArray(state.preflight?.allAppsHistory) ? state.preflight.allAppsHistory[index] : null;
+  openPreflightHistoryResult(item);
+}
+
 function applyPreflightMeta(data) {
   const preflight = state.preflight;
   if (Array.isArray(data?.history)) preflight.history = data.history;
   else if (data?.result) preflight.history = [data.result];
+  if (Array.isArray(data?.all_apps_history)) preflight.allAppsHistory = data.all_apps_history.slice(0, 3);
+  else if (Array.isArray(data?.history)) preflight.allAppsHistory = data.history.filter((item) => item?.all_apps).slice(0, 3);
+  else if (data?.result?.all_apps) preflight.allAppsHistory = [data.result];
   if (Array.isArray(data?.apps)) preflight.apps = data.apps;
   if (preflight.appId && !(preflight.apps || []).some((app) => app.id === preflight.appId)) {
     preflight.appId = "";
@@ -2337,7 +2403,7 @@ function refreshPreflightDom(force = false) {
   if (!host) return;
   const preflight = state.preflight;
   const sig = JSON.stringify([
-    preflight.result, preflight.history, preflight.apps, preflight.appId,
+    preflight.result, preflight.history, preflight.allAppsHistory, preflight.apps, preflight.appId,
     preflight.running, preflight.error,
     !preflight.result ? preflight.loading : false,
   ]);
@@ -5601,6 +5667,9 @@ async function handleDocumentClick(event) {
       break;
     case "copy-preflight-history":
       copyPreflightHistory(Number(actionEl.dataset.index));
+      break;
+    case "open-preflight-allapps":
+      openPreflightAllAppsHistory(Number(actionEl.dataset.index));
       break;
     case "refresh-bundle-preview":
       loadBundlePreview();

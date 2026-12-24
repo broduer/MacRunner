@@ -18,6 +18,7 @@ LOG = logging.getLogger("macrunner.preflight")
 PREFLIGHT_MARKER = "MACRUNNER_PREFLIGHT_V1"
 PREFLIGHT_END = "MACRUNNER_PREFLIGHT_END"
 PREFLIGHT_HISTORY_LIMIT = 5
+PREFLIGHT_ALL_APPS_HISTORY_LIMIT = 3
 
 CHECK_LABELS = (
     ("host_reachable", "Host reachable"),
@@ -221,6 +222,7 @@ class PreflightManager:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / "preflight.json"
         self.history_path = self.data_dir / "preflight_history.json"
+        self.all_apps_history_path = self.data_dir / "all_apps_history.json"
         self.runtime = runtime
         self.library = library if library is not None else getattr(runtime, "library", None)
         self.reach_timeout = float(reach_timeout)
@@ -254,6 +256,26 @@ class PreflightManager:
             if latest is not None:
                 items.append(latest)
         return items[:PREFLIGHT_HISTORY_LIMIT]
+
+    def all_apps_history(self) -> list[dict[str, Any]]:
+        """Return up to three saved All apps runs, newest first."""
+        items: list[dict[str, Any]] = []
+        data = read_json(self.all_apps_history_path, None)
+        if isinstance(data, list):
+            for raw in data:
+                normalized = self._normalize_result(raw)
+                if normalized is not None and normalized.get("all_apps"):
+                    items.append(normalized)
+                if len(items) >= PREFLIGHT_ALL_APPS_HISTORY_LIMIT:
+                    break
+        if not items:
+            for raw in self.history():
+                normalized = self._normalize_result(raw)
+                if normalized is not None and normalized.get("all_apps"):
+                    items.append(normalized)
+                if len(items) >= PREFLIGHT_ALL_APPS_HISTORY_LIMIT:
+                    break
+        return items[:PREFLIGHT_ALL_APPS_HISTORY_LIMIT]
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
         if app_id in (None, ""):
@@ -664,6 +686,7 @@ echo "{PREFLIGHT_END}"
         result["report"] = format_preflight_report(result)
         with self._history_lock:
             existing = self.history()
+            existing_all_apps = self.all_apps_history() if all_apps else []
             try:
                 atomic_write_json(self.path, result)
             except OSError:
@@ -672,4 +695,12 @@ echo "{PREFLIGHT_END}"
                 atomic_write_json(self.history_path, [result, *existing][:PREFLIGHT_HISTORY_LIMIT])
             except OSError:
                 LOG.warning("MacRunner could not save the preflight history.", exc_info=True)
+            if all_apps:
+                try:
+                    atomic_write_json(
+                        self.all_apps_history_path,
+                        [result, *existing_all_apps][:PREFLIGHT_ALL_APPS_HISTORY_LIMIT],
+                    )
+                except OSError:
+                    LOG.warning("MacRunner could not save the All apps history.", exc_info=True)
         return result

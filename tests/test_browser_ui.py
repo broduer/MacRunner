@@ -2582,6 +2582,106 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertIn("- [x] PASS Test App: fits this Mac.", all_report)
         self.assert_clean_console()
 
+    def test_all_apps_short_history_shows_last_three_and_reopens_one(self):
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+
+        def run_all(expected_total: str, history_count: int) -> None:
+            self.page.locator('button[data-action="run-preflight"]').click()
+            self.page.wait_for_function(
+                "(count) => document.querySelectorAll('#preflight-card .preflight-history-row').length === count",
+                arg=history_count,
+            )
+            self.page.wait_for_function(
+                "(expected) => document.querySelector('#preflight-card .preflight-app-total')?.textContent === expected",
+                arg=expected_total,
+            )
+
+        run_all("All apps: 2 checked · 2 passed · 0 failed", 1)
+        self.assertEqual(self.page.locator("#preflight-card .preflight-allapps-item").count(), 1)
+
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        run_all("All apps: 2 checked · 1 passed · 1 failed", 2)
+        self.app.library.update_app("abcdef012345", min_macos="15.0")
+        run_all("All apps: 2 checked · 0 passed · 2 failed", 3)
+        self.app.library.update_app("abcdef012346", min_macos="13.0")
+        self.app.library.update_app("abcdef012345", min_macos="13.0")
+        run_all("All apps: 2 checked · 2 passed · 0 failed", 4)
+
+        rows = self.page.locator("#preflight-card .preflight-allapps-item")
+        self.assertEqual(rows.count(), 3)
+        self.assertEqual(
+            [rows.nth(index).locator(".preflight-allapps-checked").inner_text() for index in range(3)],
+            ["2 checked", "2 checked", "2 checked"],
+        )
+        self.assertEqual(
+            [rows.nth(index).locator(".preflight-allapps-passed").inner_text() for index in range(3)],
+            ["2 passed", "0 passed", "1 passed"],
+        )
+        self.assertEqual(
+            [rows.nth(index).locator(".preflight-allapps-failed").inner_text() for index in range(3)],
+            ["0 failed", "2 failed", "1 failed"],
+        )
+        times = self.page.locator("#preflight-card .preflight-allapps-time")
+        self.assertEqual(times.count(), 3)
+        self.assertTrue(all(times.nth(index).inner_text().strip() for index in range(3)))
+        stored_all_apps = json.loads(
+            (self.data_dir / "all_apps_history.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(stored_all_apps), 3)
+        self.assertEqual(
+            [times.nth(index).get_attribute("datetime") for index in range(3)],
+            [item["generated_at"] for item in stored_all_apps],
+        )
+        self.assertIn("is-selected", rows.nth(0).get_attribute("class"))
+        self.assertEqual(rows.nth(0).get_attribute("aria-current"), "true")
+
+        rows.nth(1).click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 0 passed · 2 failed'"
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 2)
+        lines = self.page.locator("#preflight-card .preflight-allapps-item")
+        self.assertIn("is-selected", lines.nth(1).get_attribute("class"))
+        self.assertEqual(lines.nth(1).get_attribute("aria-current"), "true")
+        self.assertNotIn("is-selected", lines.nth(0).get_attribute("class") or "")
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Opened readiness report from')"
+        )
+        stored_history = json.loads(
+            (self.data_dir / "preflight_history.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(stored_history), 4)
+        self.assertEqual(stored_history[1]["app_summary"]["passed"], 0)
+        self.assertEqual(stored_history[1]["app_summary"]["failed"], 2)
+
+        self.page.locator('button[data-action="copy-preflight-report"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertEqual(report, stored_history[1]["report"])
+        self.assertIn("- Apps: 2 checked, 0 passed, 2 failed", report)
+
+        lines.nth(2).click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 1 passed · 1 failed'"
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 1)
+        self.assertIn("Second App", self.page.locator("#preflight-card .preflight-failures").inner_text())
+        self.assertIn("is-selected", lines.nth(2).get_attribute("class"))
+
+        lines.nth(0).click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 2 passed · 0 failed'"
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 0)
+        self.assertIn("is-selected", lines.nth(0).get_attribute("class"))
+        self.assert_clean_console()
+
     def test_all_apps_combined_report_shows_total_and_failure_list(self):
         self.app.library.update_app("abcdef012345", min_macos="15.0")
         self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)

@@ -2109,13 +2109,13 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             self.app.runtime, "get_host", return_value=host
         ), mock.patch("macrunner.preflight.now_iso", side_effect=stamps):
             bodies = [
-                {},
+                {"all_apps": True},
                 {"app_id": "abcdef012345"},
                 {"app_id": "abcdef012346"},
-                {},
+                {"all_apps": True},
                 {"app_id": "abcdef012345"},
                 {"app_id": "abcdef012346"},
-                {},
+                {"all_apps": True},
             ]
             last: dict = {}
             for body in bodies:
@@ -2141,6 +2141,15 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         self.assertNotIn(stamps[0], [item["generated_at"] for item in history])
         self.assertEqual(history[0], last["result"])
         self.assertTrue(all(item["report"].startswith("## MacRunner readiness report\n") for item in history))
+        all_apps_history = data["all_apps_history"]
+        self.assertEqual(
+            [item["generated_at"] for item in all_apps_history],
+            [stamps[6], stamps[3], stamps[0]],
+        )
+        self.assertTrue(all(item["all_apps"] for item in all_apps_history))
+        self.assertEqual(last["all_apps_history"], all_apps_history)
+        stored = json.loads((self.data_dir / "all_apps_history.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["generated_at"] for item in stored], [stamps[6], stamps[3], stamps[0]])
 
     def test_failed_preflight_api_returns_lines_not_an_http_error(self):
         host = SimpleNamespace(run=lambda script, timeout=30: CommandResult(255, "", "Permission denied (publickey)."))

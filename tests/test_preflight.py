@@ -609,6 +609,54 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertEqual(selected["app_summary"]["total"], 1)
         self.assertEqual(selected["lines"][8:], ["PASS Test App: fits this Mac."])
 
+    def test_all_apps_history_keeps_last_three_newest_first_and_backfills(self):
+        self.library.records = {
+            APP_ID: {
+                "id": APP_ID,
+                "name": "Test App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+        }
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        stamps = [f"2026-01-01T00:0{index}:00Z" for index in range(1, 7)]
+        with mock.patch("macrunner.preflight.now_iso", side_effect=stamps):
+            first = self.manager.run(all_apps=True)
+            self.manager.run(APP_ID)
+            second = self.manager.run(all_apps=True)
+            third = self.manager.run(all_apps=True)
+            fourth = self.manager.run(all_apps=True)
+            self.manager.run(APP_ID)
+
+        stored = json.loads(self.manager.all_apps_history_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(stored), 3)
+        self.assertEqual(
+            [item["generated_at"] for item in stored],
+            [fourth["generated_at"], third["generated_at"], second["generated_at"]],
+        )
+        self.assertTrue(all(item["all_apps"] for item in stored))
+        self.assertNotIn(first["generated_at"], [item["generated_at"] for item in stored])
+        self.assertEqual(
+            [item["generated_at"] for item in self.manager.all_apps_history()],
+            [fourth["generated_at"], third["generated_at"], second["generated_at"]],
+        )
+        self.assertEqual(
+            [item["generated_at"] for item in self.manager.history()],
+            list(reversed(stamps[1:])),
+        )
+
+        self.manager.all_apps_history_path.unlink()
+        self.assertEqual(
+            [item["generated_at"] for item in self.manager.all_apps_history()],
+            [fourth["generated_at"], third["generated_at"], second["generated_at"]],
+        )
+        self.manager.all_apps_history_path.write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            [item["generated_at"] for item in self.manager.all_apps_history()],
+            [fourth["generated_at"], third["generated_at"], second["generated_at"]],
+        )
+
     def test_all_apps_requires_a_mac_target_and_counts_apps_unchecked_when_offline(self):
         self.library.records = {
             "aaaaaaaaaaaa": {

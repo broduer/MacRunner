@@ -861,6 +861,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "result": app.preflight.last_result(),
                         "history": app.preflight.history(),
+                        "all_apps_history": app.preflight.all_apps_history(),
                         "apps": _preflight_app_options(app.library),
                     },
                 )
@@ -953,6 +954,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "result": result,
                         "history": app.preflight.history(),
+                        "all_apps_history": app.preflight.all_apps_history(),
                         "apps": _preflight_app_options(app.library),
                     },
                 )
