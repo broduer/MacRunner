@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 from socket import create_connection
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from .util import AppError, HOST_RE, atomic_write_json, format_bytes, is_valid_a
 LOG = logging.getLogger("macrunner.preflight")
 PREFLIGHT_MARKER = "MACRUNNER_PREFLIGHT_V1"
 PREFLIGHT_END = "MACRUNNER_PREFLIGHT_END"
+PREFLIGHT_HISTORY_LIMIT = 5
 
 CHECK_LABELS = (
     ("host_reachable", "Host reachable"),
@@ -91,17 +93,40 @@ class PreflightManager:
     def __init__(self, data_dir: Path, runtime: Any, library: Any = None, *, reach_timeout: float = 4.0):
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / "preflight.json"
+        self.history_path = self.data_dir / "preflight_history.json"
         self.runtime = runtime
         self.library = library if library is not None else getattr(runtime, "library", None)
         self.reach_timeout = float(reach_timeout)
+        self._history_lock = threading.RLock()
 
-    def last_result(self) -> dict[str, Any] | None:
-        data = read_json(self.path, None)
+    @staticmethod
+    def _normalize_result(data: Any) -> dict[str, Any] | None:
         if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
             return None
-        if not isinstance(data.get("report"), str) or not data["report"].strip():
-            data["report"] = format_preflight_report(data)
-        return data
+        result = dict(data)
+        if not isinstance(result.get("report"), str) or not result["report"].strip():
+            result["report"] = format_preflight_report(result)
+        return result
+
+    def last_result(self) -> dict[str, Any] | None:
+        return self._normalize_result(read_json(self.path, None))
+
+    def history(self) -> list[dict[str, Any]]:
+        """Return up to five saved reports, newest first."""
+        items: list[dict[str, Any]] = []
+        data = read_json(self.history_path, None)
+        if isinstance(data, list):
+            for raw in data:
+                normalized = self._normalize_result(raw)
+                if normalized is not None:
+                    items.append(normalized)
+                if len(items) >= PREFLIGHT_HISTORY_LIMIT:
+                    break
+        if not items:
+            latest = self.last_result()
+            if latest is not None:
+                items.append(latest)
+        return items[:PREFLIGHT_HISTORY_LIMIT]
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
         if app_id in (None, ""):
@@ -388,8 +413,14 @@ echo "{PREFLIGHT_END}"
         if record:
             result["app"] = {"id": record.get("id") or "", "name": record.get("name") or ""}
         result["report"] = format_preflight_report(result)
-        try:
-            atomic_write_json(self.path, result)
-        except OSError:
-            LOG.warning("MacRunner could not save the preflight result.", exc_info=True)
+        with self._history_lock:
+            existing = self.history()
+            try:
+                atomic_write_json(self.path, result)
+            except OSError:
+                LOG.warning("MacRunner could not save the preflight result.", exc_info=True)
+            try:
+                atomic_write_json(self.history_path, [result, *existing][:PREFLIGHT_HISTORY_LIMIT])
+            except OSError:
+                LOG.warning("MacRunner could not save the preflight history.", exc_info=True)
         return result

@@ -97,7 +97,7 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
-  preflight: { result: null, loading: false, running: false, error: "" },
+  preflight: { result: null, history: [], apps: [], appId: "", loading: false, running: false, error: "" },
   bundlePreview: { data: null, loading: false, error: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
@@ -2177,34 +2177,95 @@ function preflightResultHtml() {
     </div>`;
 }
 
+function preflightSelectedApp() {
+  const preflight = state.preflight;
+  if (!preflight?.appId) return null;
+  return (preflight.apps || []).find((app) => app.id === preflight.appId) || null;
+}
+
+function preflightTargetText(result) {
+  const target = result?.target && typeof result.target === "object" ? result.target : {};
+  const parts = [];
+  const mode = String(target.mode || "").trim();
+  if (mode) parts.push(mode);
+  const user = String(target.user || "").trim();
+  const host = String(target.host || "").trim();
+  let endpoint = user && host ? `${user}@${host}` : host;
+  if (endpoint && target.port) endpoint += `:${target.port}`;
+  if (endpoint) parts.push(endpoint);
+  return parts.join(" ") || "Not set";
+}
+
+function preflightAppText(result) {
+  const record = result?.app && typeof result.app === "object" ? result.app : null;
+  return record ? String(record.name || record.id || "All apps") : "All apps";
+}
+
+function preflightHistoryHtml() {
+  const history = Array.isArray(state.preflight?.history) ? state.preflight.history : [];
+  if (!history.length) return "";
+  const rows = history.map((result, index) => {
+    const summary = result?.summary && typeof result.summary === "object" ? result.summary : {};
+    const passed = Number(summary.passed || 0);
+    const failed = Number(summary.failed || 0);
+    const target = preflightAppText(result);
+    const meta = preflightTargetText(result);
+    const when = fmtDateTime(result?.generated_at);
+    const count = failed ? `${passed} passed, ${failed} failed` : `${passed} passed`;
+    return `
+      <li class="preflight-history-row" data-history-index="${index}">
+        <div class="preflight-history-main">
+          <strong class="preflight-history-target">${esc(target)}</strong>
+          <span><time class="preflight-history-date" datetime="${esc(result?.generated_at || "")}">${esc(when)}</time> · ${esc(meta)}</span>
+        </div>
+        <span class="preflight-history-count ${failed ? "is-error" : "is-ok"}" data-passed="${passed}" data-failed="${failed}">${esc(count)}</span>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="copy-preflight-history" data-index="${index}" aria-label="Copy readiness report for ${esc(target)} from ${esc(when)}">${icon("copy")}Copy</button>
+      </li>`;
+  }).join("");
+  return `
+    <div class="preflight-history" aria-label="Recent readiness reports">
+      <div class="preflight-history-head">
+        <strong>Recent reports</strong>
+        <span>${history.length} of 5 · newest first</span>
+      </div>
+      <ul class="preflight-history-list">${rows}</ul>
+    </div>`;
+}
+
 function preflightCardHtml() {
   const preflight = state.preflight;
   const busy = preflight.running || preflight.loading;
+  const apps = Array.isArray(preflight.apps) ? preflight.apps : [];
+  const selected = preflightSelectedApp();
+  const options = apps.map((app) => `<option value="${esc(app.id)}" ${app.id === preflight.appId ? "selected" : ""}>${esc(app.name || app.id)}</option>`).join("");
   return `
     <section class="form-card backup-card" id="preflight-card" aria-labelledby="readiness-title">
       <div class="backup-card-head">
         <div>
           <h2 id="readiness-title">Readiness</h2>
-          <p>Run the same Mac connection checks as <code>macrunner preflight</code>. Each check shows PASS or FAIL with one short line.</p>
+          <p>Run the same Mac connection checks as <code>macrunner preflight</code>. Pick one app to include its limits, or check all apps with the Mac connection checks. Each check shows PASS or FAIL with one short line.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-sm" type="button" data-action="copy-preflight-report" ${!preflight.result ? "disabled" : ""}>${icon("copy")}Copy report</button>
-          <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}Check Mac connection`}</button>
+          <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}${selected ? "Check app" : "Check Mac connection"}`}</button>
         </div>
+      </div>
+      <div class="preflight-target-row">
+        <label for="preflight-app">Check for</label>
+        <select class="input preflight-app-select" id="preflight-app" aria-label="App to check" ${busy ? "disabled" : ""}>
+          <option value="" ${preflight.appId ? "" : "selected"}>All apps (Mac connection checks)</option>
+          ${options}
+        </select>
       </div>
       ${preflight.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(preflight.error)}</span></div>` : ""}
       ${preflightResultHtml()}
-      <p class="hint">Use <strong>Copy report</strong> to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
+      ${preflightHistoryHtml()}
+      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last five reports in <code>preflight_history.json</code>. The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
     </section>`;
 }
 
-async function copyPreflightReport() {
-  const result = state.preflight?.result;
-  if (!result) {
-    toast("Run a readiness check first.", "warn");
-    return;
-  }
-  const report = typeof result.report === "string" ? result.report : "";
+async function copyReadinessReport(result) {
+  const report = typeof result?.report === "string" ? result.report : "";
   if (!report.trim()) {
     toast("Run a readiness check again to create the report.", "warn");
     return;
@@ -2213,12 +2274,41 @@ async function copyPreflightReport() {
   toast(ok ? "Readiness report copied. Paste it into docs/VERIFICATION.md." : "Copy failed. Run the check again and use Copy report, or open preflight.json.", ok ? "success" : "warn", 5000);
 }
 
+async function copyPreflightReport() {
+  const result = state.preflight?.result;
+  if (!result) {
+    toast("Run a readiness check first.", "warn");
+    return;
+  }
+  await copyReadinessReport(result);
+}
+
+async function copyPreflightHistory(index) {
+  const item = Array.isArray(state.preflight?.history) ? state.preflight.history[index] : null;
+  if (!item) {
+    toast("That readiness report is no longer in the list.", "warn");
+    return;
+  }
+  await copyReadinessReport(item);
+}
+
+function applyPreflightMeta(data) {
+  const preflight = state.preflight;
+  if (Array.isArray(data?.history)) preflight.history = data.history;
+  else if (data?.result) preflight.history = [data.result];
+  if (Array.isArray(data?.apps)) preflight.apps = data.apps;
+  if (preflight.appId && !(preflight.apps || []).some((app) => app.id === preflight.appId)) {
+    preflight.appId = "";
+  }
+}
+
 function refreshPreflightDom(force = false) {
   const host = document.getElementById("runtime-preflight-host");
   if (!host) return;
   const preflight = state.preflight;
   const sig = JSON.stringify([
-    preflight.result, preflight.running, preflight.error,
+    preflight.result, preflight.history, preflight.apps, preflight.appId,
+    preflight.running, preflight.error,
     !preflight.result ? preflight.loading : false,
   ]);
   if (!force && host.dataset.sig === sig) return;
@@ -2231,7 +2321,8 @@ async function loadPreflight({ silent = false } = {}) {
   state.preflight.loading = true;
   try {
     const data = await api("/api/runtime/preflight");
-    if (data.result) state.preflight.result = data.result;
+    if (!state.preflight.running) state.preflight.result = data.result || null;
+    applyPreflightMeta(data);
     state.preflight.error = "";
   } catch (error) {
     if (!silent) state.preflight.error = error.message || "Could not load the last Mac connection check.";
@@ -2244,14 +2335,18 @@ async function loadPreflight({ silent = false } = {}) {
 
 async function runPreflight() {
   if (state.preflight.running) return;
+  const app = preflightSelectedApp();
+  const payload = app ? { app_id: app.id } : {};
   state.preflight.running = true;
   state.preflight.error = "";
   refreshPreflightDom(true);
   try {
-    const data = await api("/api/runtime/preflight", { method: "POST", json: {} });
+    const data = await api("/api/runtime/preflight", { method: "POST", json: payload });
     state.preflight.result = data.result || null;
+    applyPreflightMeta(data);
     const ok = Boolean(state.preflight.result?.ok);
-    toast(ok ? "Mac connection preflight passed." : "Mac connection preflight found a problem.", ok ? "success" : "warn", 4500);
+    const label = app ? ` for ${app.name}` : "";
+    toast(ok ? (app ? `Readiness check passed${label}.` : "Mac connection preflight passed.") : (app ? `Readiness check found a problem${label}.` : "Mac connection preflight found a problem."), ok ? "success" : "warn", 4500);
     loadBundlePreview({ silent: true });
   } catch (error) {
     state.preflight.error = error.message || "MacRunner could not check the Mac connection.";
@@ -5429,6 +5524,9 @@ async function handleDocumentClick(event) {
     case "copy-preflight-report":
       copyPreflightReport();
       break;
+    case "copy-preflight-history":
+      copyPreflightHistory(Number(actionEl.dataset.index));
+      break;
     case "refresh-bundle-preview":
       loadBundlePreview();
       break;
@@ -5589,6 +5687,12 @@ function handleDocumentChange(event) {
   const target = event.target;
   if (!target) return;
   if (clipboard.handleChange(target)) return;
+  if (target.id === "preflight-app") {
+    state.preflight.appId = target.value || "";
+    refreshPreflightDom(true);
+    document.getElementById("preflight-app")?.focus();
+    return;
+  }
   if (target.id === "library-sort") {
     state.library.sort = target.value;
     renderLibraryGrid();

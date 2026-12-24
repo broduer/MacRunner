@@ -1881,6 +1881,8 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         status, _headers, data = self.json_request("GET", "/api/runtime/preflight")
         self.assertEqual(status, 200)
         self.assertIsNone(data["result"])
+        self.assertEqual(data["history"], [])
+        self.assertEqual(data["apps"], [{"id": "abcdef012345", "name": "Test App"}])
 
         host = SimpleNamespace(run=lambda script, timeout=30: CommandResult(0, self._probe(), ""))
         with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
@@ -1902,10 +1904,13 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
                 "PASS macOS version: macOS 14.5 meets the app requirement (macOS 13.0 or newer).",
             )
             self.assertEqual(result["app"], {"id": "abcdef012345", "name": "Test App"})
+            self.assertEqual(data["history"], [result])
+            self.assertEqual(data["apps"], [{"id": "abcdef012345", "name": "Test App"}])
 
             status, _headers, data = self.json_request("GET", "/api/runtime/preflight")
             self.assertEqual(status, 200)
             self.assertEqual(data["result"], result)
+            self.assertEqual(data["history"], [result])
 
         status, _headers, preview = self.json_request("GET", "/api/support/bundle/preview")
         self.assertEqual(status, 200)
@@ -1923,6 +1928,54 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         self.assertEqual(status, 400)
         status, _headers, data = self.json_request("GET", "/api/runtime/preflight", auth=False)
         self.assertEqual(status, 401)
+
+    def test_preflight_history_api_is_newest_first_limited_to_five_and_lists_apps(self):
+        self._seed_app("abcdef012345", "Test App")
+        self._seed_app("abcdef012346", "Second App")
+        host = SimpleNamespace(
+            run=lambda script, timeout=30: CommandResult(
+                0,
+                self._probe(),
+                "",
+            )
+        )
+        stamps = [f"2026-01-01T00:0{index}:00Z" for index in range(1, 8)]
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ), mock.patch("macrunner.preflight.now_iso", side_effect=stamps):
+            bodies = [
+                {},
+                {"app_id": "abcdef012345"},
+                {"app_id": "abcdef012346"},
+                {},
+                {"app_id": "abcdef012345"},
+                {"app_id": "abcdef012346"},
+                {},
+            ]
+            last: dict = {}
+            for body in bodies:
+                status, _headers, last = self.json_request("POST", "/api/runtime/preflight", body)
+                self.assertEqual(status, 200)
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/preflight")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            data["apps"],
+            [
+                {"id": "abcdef012346", "name": "Second App"},
+                {"id": "abcdef012345", "name": "Test App"},
+            ],
+        )
+        history = data["history"]
+        self.assertEqual(len(history), 5)
+        self.assertEqual([item["generated_at"] for item in history], list(reversed(stamps[2:])))
+        self.assertEqual(history[0], data["result"])
+        self.assertEqual(history[1]["app"], {"id": "abcdef012346", "name": "Second App"})
+        self.assertEqual(history[2]["app"], {"id": "abcdef012345", "name": "Test App"})
+        self.assertEqual(history[3]["generated_at"], stamps[3])
+        self.assertNotIn(stamps[0], [item["generated_at"] for item in history])
+        self.assertEqual(history[0], last["result"])
+        self.assertTrue(all(item["report"].startswith("## MacRunner readiness report\n") for item in history))
 
     def test_failed_preflight_api_returns_lines_not_an_http_error(self):
         host = SimpleNamespace(run=lambda script, timeout=30: CommandResult(255, "", "Permission denied (publickey)."))

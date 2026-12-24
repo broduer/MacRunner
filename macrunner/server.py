@@ -154,6 +154,17 @@ MIME_TYPES = {
 }
 
 
+def _preflight_app_options(library: Any) -> list[dict[str, str]]:
+    apps: list[dict[str, str]] = []
+    for item in library.list_apps():
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        name = str(item.get("name") or item.get("bundle_name") or item.get("id") or "").strip()
+        apps.append({"id": str(item["id"]), "name": name or str(item["id"])})
+    apps.sort(key=lambda item: item["name"].casefold())
+    return apps
+
+
 class AppContext:
     def __init__(self, data_dir: Path | None = None, max_upload_bytes: int | None = None):
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
@@ -824,7 +835,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
             if path == "/api/runtime/preflight":
-                self._send_json(200, {"ok": True, "result": app.preflight.last_result()})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "result": app.preflight.last_result(),
+                        "history": app.preflight.history(),
+                        "apps": _preflight_app_options(app.library),
+                    },
+                )
                 return
             if path == "/api/install/queue":
                 self._send_json(200, {"ok": True, **app.install_queue.snapshot()})
@@ -871,7 +890,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if app_id is not None and not isinstance(app_id, str):
                     raise AppError("app_id must be text.", code="bad_request")
                 result = app.preflight.run(app_id if app_id else None)
-                self._send_json(200, {"ok": True, "result": result})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "result": result,
+                        "history": app.preflight.history(),
+                        "apps": _preflight_app_options(app.library),
+                    },
+                )
                 return
             if path == "/api/install/queue":
                 body = self._read_json()

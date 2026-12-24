@@ -197,6 +197,52 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertEqual(sum(1 for line in report.splitlines() if line.startswith("- [")), 8)
         self.assertNotIn("- [ ]", report)
 
+    def test_report_copy_text_has_exact_markdown_for_verification(self):
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        result = self._run(host)
+        expected = (
+            "## MacRunner readiness report\n"
+            "\n"
+            f"- Date: {result['generated_at']}\n"
+            f"- Target: remote tester@{HOST}:22\n"
+            "- Result: PASS (8 passed, 0 failed)\n"
+            f"- App: Test App ({APP_ID})\n"
+            "\n"
+            f"- [x] PASS Host reachable: {HOST}:22 answered.\n"
+            f"- [x] PASS SSH login: Logged in as tester@{HOST}.\n"
+            "- [x] PASS macOS version: macOS 14.5 meets the app requirement (macOS 13.0 or newer).\n"
+            "- [x] PASS Free disk space: 200.0 MB free. Test App needs 50.0 MB.\n"
+            "- [x] PASS CPU type: arm64 (Apple M2).\n"
+            "- [x] PASS Applications folder: The app can be saved to ~/Applications/MacRunner.\n"
+            "- [x] PASS Clipboard copy (pbcopy): pbcopy is available over SSH.\n"
+            "- [x] PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.\n"
+        )
+        self.assertEqual(result["report"], expected)
+
+    def test_history_keeps_last_five_newest_first(self):
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+        stamps = [f"2026-01-01T00:0{index}:00Z" for index in range(1, 7)]
+        with mock.patch("macrunner.preflight.now_iso", side_effect=stamps):
+            results = [self.manager.run(None) for _ in range(6)]
+
+        history = self.manager.history()
+        self.assertEqual([item["generated_at"] for item in history], list(reversed(stamps[1:])))
+        self.assertEqual(history[0], results[-1])
+        self.assertNotIn(stamps[0], [item["generated_at"] for item in history])
+        self.assertEqual(history[0]["report"], results[-1]["report"])
+        self.assertEqual(history[0]["report"].splitlines()[2], f"- Date: {stamps[5]}")
+        saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, history)
+        self.assertEqual(self.manager.last_result(), results[-1])
+
+    def test_history_backfills_the_latest_result_when_no_history_file_exists(self):
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        result = self._run(host, None)
+        (self.data_dir / "preflight_history.json").unlink()
+        history = self.manager.history()
+        self.assertEqual(history, [result])
+
     def test_report_text_lists_failed_checks_for_verification(self):
         host = FakeHost(result=CommandResult(0, probe_stdout(pbcopy="missing", pbpaste="missing"), ""))
         result = self._run(host, None)
@@ -240,6 +286,7 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertIn(f"- Target: remote tester@{HOST}:22", loaded["report"])
         self.assertIn("- Result: FAIL (0 passed, 1 failed)", loaded["report"])
         self.assertIn("- [ ] FAIL Host reachable: Could not reach the Mac.", loaded["report"])
+        self.assertEqual(self.manager.history(), [loaded])
 
     def test_missing_app_runs_generic_checks_without_app_limits(self):
         host = FakeHost(result=CommandResult(0, probe_stdout(version="15.1", free_kb=1024 * 1024), ""))

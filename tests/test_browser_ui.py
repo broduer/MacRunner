@@ -2194,6 +2194,94 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertIn("- [ ] FAIL Host reachable: Could not reach the old Mac.", report)
         self.assert_clean_console()
 
+    def test_readiness_selector_runs_one_app_and_history_copies_each_report(self):
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+        selector = self.page.locator("#preflight-app")
+        self.assertEqual(
+            selector.locator("option").all_inner_texts(),
+            ["All apps (Mac connection checks)", "Second App", "Test App"],
+        )
+        self.assertEqual(
+            selector.locator("option").evaluate_all("(options) => options.map((option) => option.value)"),
+            ["", "abcdef012346", "abcdef012345"],
+        )
+
+        self.page.select_option("#preflight-app", "abcdef012345")
+        self.page.wait_for_function("() => document.querySelector('#preflight-card [data-action=\"run-preflight\"]')?.textContent.includes('Check app')")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 8")
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 1")
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertIn("PASS Free disk space: 200.0 MB free. Test App needs 1.0 MB.", lines)
+        row = self.page.locator("#preflight-card .preflight-history-row").nth(0)
+        self.assertEqual(row.locator(".preflight-history-target").inner_text(), "Test App")
+        self.assertEqual(row.locator(".preflight-history-count").inner_text(), "8 passed")
+        self.assertEqual(row.locator(".preflight-history-count").get_attribute("data-passed"), "8")
+        self.assertIn(f"remote tester@{self.HOST}:22", row.inner_text())
+        self.assertTrue(row.locator(".preflight-history-date").inner_text().strip())
+
+        self.page.select_option("#preflight-app", "abcdef012346")
+        self.page.wait_for_function("() => document.querySelector('#preflight-app')?.value === 'abcdef012346'")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 2")
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertIn("PASS Free disk space: 200.0 MB free. Second App needs 1.0 MB.", lines)
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-history-target").all_inner_texts(),
+            ["Second App", "Test App"],
+        )
+
+        self.page.select_option("#preflight-app", "")
+        self.page.wait_for_function("() => document.querySelector('#preflight-card [data-action=\"run-preflight\"]')?.textContent.includes('Check Mac connection')")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 3")
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertIn("PASS Free disk space: 200.0 MB free.", lines)
+        targets = self.page.locator("#preflight-card .preflight-history-target").all_inner_texts()
+        self.assertEqual(targets, ["All apps", "Second App", "Test App"])
+        counts = self.page.locator("#preflight-card .preflight-history-count").all_inner_texts()
+        self.assertEqual(counts, ["8 passed", "8 passed", "8 passed"])
+        dates = self.page.locator("#preflight-card .preflight-history-date").all_inner_texts()
+        self.assertTrue(all(date.strip() for date in dates))
+        self.assertEqual(
+            self.page.locator('#preflight-card button[data-action="copy-preflight-history"]').count(),
+            3,
+        )
+        saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-history-date").evaluate_all(
+                "(nodes) => nodes.map((node) => node.getAttribute('datetime'))"
+            ),
+            [item["generated_at"] for item in saved],
+        )
+
+        self.page.locator('#preflight-card button[data-action="copy-preflight-history"][data-index="2"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertEqual(report, saved[2]["report"])
+        self.assertIn("- App: Test App (abcdef012345)", report)
+        self.assertIn("- Target: remote tester@mac.example.test:22", report)
+        self.assertIn("- Result: PASS (8 passed, 0 failed)", report)
+        self.assertIn("- [x] PASS Free disk space: 200.0 MB free. Test App needs 1.0 MB.", report)
+
+        self.page.locator('#preflight-card button[data-action="copy-preflight-history"][data-index="0"]').click()
+        _wait_until(
+            lambda: self.page.evaluate("() => navigator.clipboard.readText()") == saved[0]["report"],
+            label="all apps readiness report",
+        )
+        all_report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertEqual(all_report, saved[0]["report"])
+        self.assertNotIn("- App:", all_report)
+        self.assertIn("- Result: PASS (8 passed, 0 failed)", all_report)
+        self.assertIn("- [x] PASS Free disk space: 200.0 MB free.", all_report)
+        self.assert_clean_console()
+
     def test_library_queue_ui_runs_in_order_with_reasons(self):
         self.open_app()
         self.page.locator('a.nav-item[href="#/library"]').click()
