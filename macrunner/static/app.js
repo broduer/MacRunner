@@ -2310,7 +2310,7 @@ function installQueueHtml() {
       <div class="backup-card-head">
         <div>
           <h2>Mac install queue</h2>
-          <p>Apps install on the Mac one at a time. Each item shows waiting, running, done, or failed with its reason, and the queue stays after MacRunner restarts.</p>
+          <p>Apps install on the Mac one at a time. Each item shows waiting, running, done, or failed with its reason. The queue stays after MacRunner restarts.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-queue" aria-label="Refresh the Mac install queue" title="Refresh queue">${icon("refresh")}</button>

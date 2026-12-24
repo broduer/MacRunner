@@ -147,7 +147,7 @@ Launch waits up to 180 seconds for SSH after the VM starts. It stops early when 
 
 ## Mac connection preflight
 
-Click **Check Mac connection** in the **Mac connection preflight** card on the Runtime page, or run `macrunner preflight [app] [--json]`, to check the Mac before an install starts. Each check prints one plain line with `PASS` or `FAIL` and a clear reason:
+Click **Check Mac connection** in the **Mac connection preflight** card on the Runtime page. You can also run `macrunner preflight [app] [--json]`. Each check prints one plain line with `PASS` or `FAIL` and a clear reason:
 
 - **Host reachable:** the Mac host and SSH port answer.
 - **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
@@ -156,13 +156,15 @@ Click **Check Mac connection** in the **Mac connection preflight** card on the R
 - **CPU type:** shows the CPU architecture and model. With an app argument, it checks the app's supported architectures.
 - **Applications folder:** checks that MacRunner can write to `~/Applications/MacRunner`, where it saves installed apps.
 
-The command exits with code 0 when every check passes and 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and is included in the support bundle as `preflight.json`. The API serves `GET /api/runtime/preflight` for the last result and `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` to run a new check.
+The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json`. It is included in the support bundle as `preflight.json`. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` runs a new check. The JSON body is optional: `{"app_id": "..."}`.
 
 ## Install queue
 
-Open **Library** and click **Install on Mac** on an app card to add more than one app to the **Mac install queue** on the same Mac. The queue card is on the Library and Runtime pages. It shows each item in order with **Waiting**, **Running**, **Done**, or **Failed** and its reason. Only one install runs at a time, and MacRunner runs the Mac connection preflight before each app starts. If preflight fails, the item shows **Failed** with the failed check reason.
+Open **Library** and click **Install on Mac** on an app card. This adds the app to the **Mac install queue** for the same Mac. The queue card is on the Library and Runtime pages. It shows each item in order with **Waiting**, **Running**, **Done**, or **Failed** and its reason.
 
-The queue is saved to `<data folder>/install_queue.json`. It survives a MacRunner restart: finished items stay, waiting items resume, and an item that was running goes back to **Waiting** so it can run again. You can remove waiting, done, or failed items. A running item cannot be removed. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
+Only one install runs at a time. MacRunner runs the Mac connection preflight before each app starts. If preflight fails, the item shows **Failed** with the failed check reason.
+
+The queue is saved to `<data folder>/install_queue.json`. It survives a MacRunner restart. Finished items stay. Waiting items resume. An item that was running goes back to **Waiting** and runs again. You can remove waiting, done, or failed items. You cannot remove the item that is running now. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
 
 ## File transfer with the Mac
 
@@ -178,7 +180,7 @@ The **Data folder** card on the Runtime page scans safe, disposable locations: s
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
 
-The **Support bundle preview** card on the Runtime page shows the bundle contents before download: each file path with its size, and a note that secrets are hidden. Click **Download support bundle** in that card (or the Runtime header) to save the ZIP in one click. The preview API is `GET /api/support/bundle/preview`.
+The **Support bundle preview** card on the Runtime page shows the bundle contents before download. It lists each file path and size. It notes that secrets are hidden. Click **Download support bundle** in that card or in the Runtime header to save the ZIP in one click. The preview API is `GET /api/support/bundle/preview`.
 
 Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The preview and download use `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 

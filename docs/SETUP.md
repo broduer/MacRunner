@@ -23,7 +23,11 @@ Test the PC at any time with:
 macrunner doctor
 ```
 
-The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. To check the Mac connection before an install, click **Check Mac connection** on the Runtime page or run `macrunner preflight [app]`: each check prints one `PASS` or `FAIL` line with a clear reason, and the latest result is saved in `preflight.json`. The **Support bundle preview** card shows the bundle file list and sizes before download and notes that secrets are hidden; click **Download support bundle** in that card, or run `macrunner support-bundle`, to save the ZIP with the redacted diagnostics, `preflight.json`, setup log, VM log, launch log, and recent install logs.
+The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files.
+
+To check the Mac connection before an install, click **Check Mac connection** on the Runtime page. You can also run `macrunner preflight [app]`. Each check prints one `PASS` or `FAIL` line with a clear reason. MacRunner saves the latest result to `preflight.json`.
+
+The **Support bundle preview** card shows the bundle file list and sizes before download. It notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle`, to save the ZIP. The ZIP has the redacted diagnostics, `preflight.json`, setup log, VM log, launch log, and recent install logs.
 
 For a quick pass/fail check, run the smoke test from the MacRunner folder (or `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` after install):
 
@@ -240,15 +244,24 @@ Each install attempt writes a persistent plain-text log to `<data folder>/logs/i
 - `macrunner logs [--limit N] [--json]` lists saved logs, newest first.
 - `macrunner logs --export <id|latest> [-o FILE|-]` writes one log to `FILE`, or to the current folder if `-o` is omitted. Use `-o -` to print it.
 - The API serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`; the export response is a `.log` download.
-- **Support bundle preview** on the Runtime page lists each file in the bundle with its size and notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle [-o FILE]`, to save one redacted ZIP with `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs. The API serves `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
+- **Support bundle preview** on the Runtime page lists each file in the bundle with its size. It notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle [-o FILE]`, to save one redacted ZIP. The ZIP has `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs. The API serves `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 
 ### Mac connection preflight and install queue
 
-Use **Check Mac connection** in the **Mac connection preflight** card on the Runtime page, or run `macrunner preflight [app] [--json]`, before an install starts. MacRunner checks six things and prints one plain result line for each: **Host reachable**, **SSH login**, **macOS version**, **Free disk space**, **CPU type**, and **Applications folder** (write access to `~/Applications/MacRunner`). A failed line gives a clear reason and the other checks that need SSH say that they did not run. When you give an app id, name, or bundle id, the check also compares the app's minimum macOS version, supported CPU architectures, and size with the Mac. The command exits with code 0 when all checks pass and 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. The API serves `GET /api/runtime/preflight` for the last result and `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` to run the check again.
+Use **Check Mac connection** in the **Mac connection preflight** card on the Runtime page. You can also run `macrunner preflight [app] [--json]`. MacRunner checks six things and prints one plain result line for each:
 
-In **Library**, click **Install on Mac** on an app card to add apps to the **Mac install queue**. The queue card appears on the Library and Runtime pages. Each item shows its order, app name, status (**Waiting**, **Running**, **Done**, or **Failed**), and reason. MacRunner installs one app at a time and runs the Mac connection preflight with the app before each install starts. If preflight fails, the item becomes **Failed** and shows the failed check reason. You can remove waiting, done, or failed items, but not the item that is installing now.
+- **Host reachable:** the Mac host and SSH port answer.
+- **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
+- **macOS version:** shows the macOS version.
+- **Free disk space:** shows free space in the Mac user's home folder.
+- **CPU type:** shows the CPU architecture and model.
+- **Applications folder:** checks write access to `~/Applications/MacRunner`.
 
-The queue is saved to `<data folder>/install_queue.json` and survives a MacRunner restart. Done and failed items stay; waiting items start again; an item that was running goes back to **Waiting** with a restart note and runs again. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
+A failed line gives a clear reason. Checks that need SSH say that they did not run when SSH fails. If you give an app id, name, or bundle id, MacRunner also compares the app with the Mac. It checks the minimum macOS version, supported CPU architectures, and app size. The command exits with code 0 when all checks pass. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` runs the check again.
+
+Open **Library** and click **Install on Mac** on an app card to add apps to the **Mac install queue**. The queue card is on the Library and Runtime pages. Each item shows its order, app name, status (**Waiting**, **Running**, **Done**, or **Failed**), and reason. MacRunner installs one app at a time. It runs the Mac connection preflight with the app before each install starts. If preflight fails, the item becomes **Failed** and shows the failed check reason. You can remove waiting, done, or failed items. You cannot remove the item that is installing now.
+
+The queue is saved to `<data folder>/install_queue.json` and survives a MacRunner restart. Done and failed items stay. Waiting items start again. An item that was running goes back to **Waiting** and runs again. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
 
 ## 6. VM disk backups
 
@@ -315,7 +328,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Launch says the VM stopped before SSH became ready | Start the VM again from Runtime or the display, then click **Launch** again. Check the QEMU log if the VM keeps stopping. |
 | The VM did not stop when MacRunner exited | Stop-on-exit runs on a normal server stop, such as Ctrl+C or a stop signal. A forced kill cannot run cleanup. Stop the VM with **Stop VM** or `macrunner vm stop` instead. |
 
-The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files. The **Support bundle preview** on the Runtime page shows the files and sizes before download and notes that secrets are hidden. For one file that includes all logs and the latest `preflight.json`, click **Download support bundle** or run `macrunner support-bundle`. The ZIP hides these secrets, the access key, and URL key values.
+The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files. The **Support bundle preview** on the Runtime page shows the files and sizes before download. It notes that secrets are hidden. For one file with all logs and the latest `preflight.json`, click **Download support bundle** or run `macrunner support-bundle`. The ZIP hides these secrets, the access key, and URL key values.
 
 ## 8. Uninstall
 
