@@ -41,6 +41,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   let refreshStatusTimer = 0;
   let refreshGeneration = 0;
   let readSequence = 0;
+  let panelGeneration = 0;
   let lastStatusKey = "";
   let statusPost = Promise.resolve();
 
@@ -473,6 +474,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   function toggle(open = null) {
     clipboard.open = open === null ? !clipboard.open : Boolean(open);
     if (!clipboard.open) {
+      panelGeneration += 1;
       stopRefreshStatusTimer();
       const area = document.getElementById("vnc-clipboard-text");
       if (area) area.value = "";
@@ -523,12 +525,16 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     clipboard.busy = "send";
     setStatus("Sending to the Mac…", "info");
     const connection = getConnection().rfb;
+    const panelSession = panelGeneration;
     const isActive = () => getConnection().rfb === connection;
+    const isPanelLive = () => isActive() && panelGeneration === panelSession;
     try {
       await api("/api/display/clipboard", { method: "POST", json: { text } });
       if (isActive()) {
-        if (area && area.value === text) area.value = "";
-        setStatus("Copied to the Mac clipboard. Press Command+V in macOS.", "success");
+        if (isPanelLive()) {
+          if (area && area.value === text) area.value = "";
+          setStatus("Copied to the Mac clipboard. Press Command+V in macOS.", "success");
+        }
         remember(text);
       }
       toast("Text copied to the Mac clipboard. Press Command+V in macOS.", "success", 4500);
@@ -545,13 +551,15 @@ export function createClipboardController({ api, icon, toast, showError, getConn
         }
       }
       if (sentOverDisplay) {
-        const special = /[^\u0000-\u00ff]/.test(text) ? " Some special characters may arrive as '?'." : "";
-        setStatus(`MacRunner could not copy through SSH. It sent the text through the display instead.${special} Try Command+V in macOS. If it does not paste, check SSH and try again.`, "warn");
+        if (isPanelLive()) {
+          const special = /[^\u0000-\u00ff]/.test(text) ? " Some special characters may arrive as '?'." : "";
+          setStatus(`MacRunner could not copy through SSH. It sent the text through the display instead.${special} Try Command+V in macOS. If it does not paste, check SSH and try again.`, "warn");
+        }
         toast("Sent the text through the display instead of SSH.", "warn", 6000);
         remember(text);
       } else {
         const message = error?.message || "MacRunner could not copy the text to the Mac clipboard.";
-        if (isActive()) setStatus(message, "error");
+        if (isPanelLive()) setStatus(message, "error");
         showError(error, "MacRunner could not copy the text to the Mac clipboard.");
       }
     } finally {
@@ -768,6 +776,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   function reset() {
     stopRefresh();
     stopRefreshStatusTimer();
+    panelGeneration += 1;
     lastStatusKey = "";
     clipboard.open = false;
     clipboard.busy = "";
