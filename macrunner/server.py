@@ -28,15 +28,17 @@ from .firstboot import build_first_boot_state
 from .installer import Installer
 from .installjobs import InstallJobManager
 from .installlogs import InstallLogStore
+from .installqueue import InstallQueueManager
 from .launchjobs import LaunchJobManager
 from .library import Library, LibraryError
+from .preflight import PreflightManager
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
-from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle
+from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle, support_bundle_entries
 from .transfer import TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
@@ -171,6 +173,8 @@ class AppContext:
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         self.launch_jobs = LaunchJobManager(self.runtime)
+        self.preflight = PreflightManager(self.data_dir, self.runtime, self.library)
+        self.install_queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
@@ -297,9 +301,23 @@ class AppContext:
             vm_log=self.qemu.export_log(),
             launch_log=self.runtime.launch_log_text(),
             install_logs=install_logs,
+            preflight=self.preflight.last_result(),
             config=cfg,
             extra_secrets=tuple(secrets),
         )
+
+    def support_bundle_preview(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Return the file list and sizes shown before the support bundle download."""
+        data, filename = self.support_bundle(extra_secrets=extra_secrets)
+        files = support_bundle_entries(data)
+        return {
+            "filename": filename,
+            "download_url": "/api/support/bundle",
+            "note": "Secrets are hidden. The Apple OSK, proxy password, private keys, access key, and URL key values are masked.",
+            "files": files,
+            "file_count": len(files),
+            "total_bytes": sum(item["size_bytes"] for item in files),
+        }
 
     def overview(self, refresh: bool = False) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -354,6 +372,10 @@ class AppContext:
 
     def close(self) -> None:
         """Stop background helpers started by this context."""
+        try:
+            self.install_queue.close()
+        except Exception:
+            pass
         try:
             self.runtime.close()
         except Exception:
@@ -766,6 +788,18 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/ssh-key":
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
+            if path == "/api/runtime/preflight":
+                self._send_json(200, {"ok": True, "result": app.preflight.last_result()})
+                return
+            if path == "/api/install/queue":
+                self._send_json(200, {"ok": True, **app.install_queue.snapshot()})
+                return
+            if path == "/api/support/bundle/preview":
+                self._send_json(
+                    200,
+                    {"ok": True, **app.support_bundle_preview(extra_secrets=(self.server.access_key,))},
+                )
+                return
             if path == "/api/diagnostics":
                 self._send_json(200, app.diagnostics())
                 return
@@ -795,6 +829,22 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/install/commit":
                 self._handle_install_commit()
+                return
+            if path == "/api/runtime/preflight":
+                body = self._read_optional_json()
+                app_id = body.get("app_id")
+                if app_id is not None and not isinstance(app_id, str):
+                    raise AppError("app_id must be text.", code="bad_request")
+                result = app.preflight.run(app_id if app_id else None)
+                self._send_json(200, {"ok": True, "result": result})
+                return
+            if path == "/api/install/queue":
+                body = self._read_json()
+                app_id = body.get("app_id")
+                if not isinstance(app_id, str) or not app_id.strip():
+                    raise AppError("app_id is required.", code="bad_request")
+                item = app.install_queue.add(app_id)
+                self._send_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
                 return
             if path == "/api/install/pkg-guide":
                 body = self._read_json()
@@ -1000,6 +1050,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if match:
                 app.uploads.discard(match.group(1))
                 self._send_json(200, {"ok": True, "canceled": True})
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})", path)
+            if match:
+                removed = app.install_queue.remove(match.group(1))
+                self._send_json(200, {"ok": True, "removed": removed["id"], **app.install_queue.snapshot()})
                 return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})", path)
             if match:
@@ -1271,7 +1326,7 @@ def make_server(
     context = app_context or AppContext(data_dir)
     server_class = MacRunnerHTTPServerV6 if ":" in bind_host else MacRunnerHTTPServer
     address: tuple[Any, ...] = (bind_host, int(port), 0, 0) if ":" in bind_host else (bind_host, int(port))
-    return server_class(
+    server = server_class(
         address,
         MacRunnerHandler,
         context,
@@ -1279,3 +1334,5 @@ def make_server(
         allow_remote=allow_remote,
         bind_host=bind_host,
     )
+    context.install_queue.start()
+    return server

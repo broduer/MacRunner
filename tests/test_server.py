@@ -14,13 +14,17 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli, provision
 from macrunner.backups import FREE_SPACE_MARGIN, VMBackupManager
+from macrunner.installqueue import InstallQueueManager
+from macrunner.preflight import PREFLIGHT_END, PREFLIGHT_MARKER
 from macrunner.provision import SetupCanceled, VmProvisioner
+from macrunner.remote import CommandResult
 from macrunner.server import ACCESS_COOKIE, ACCESS_KEY_HEADER, AppContext, host_is_allowed, make_server
-from macrunner.util import AppError
+from macrunner.util import AppError, now_iso
 
 
 class ServerTestBase(unittest.TestCase):
@@ -108,6 +112,13 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"f-stop-vm-on-exit", body)
         self.assertIn(b"/api/support/bundle", body)
         self.assertIn(b"Download support bundle", body)
+        self.assertIn(b"/api/support/bundle/preview", body)
+        self.assertIn(b"Support bundle preview", body)
+        self.assertIn(b"/api/runtime/preflight", body)
+        self.assertIn(b"Check Mac connection", body)
+        self.assertIn(b"/api/install/queue", body)
+        self.assertIn(b"Install on Mac", body)
+        self.assertIn(b"Mac install queue", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1694,6 +1705,281 @@ class NewFeatureApiTests(ServerTestBase):
         self.assertEqual(data["error"]["code"], "preflight_failed")
         self.assertIn("Free at least 6 GB", data["error"]["message"])
         self.assertEqual(self.app.provisioner.status()["status"], "idle")
+
+
+
+class PreflightQueuePreviewApiTests(ServerTestBase):
+    HOST = "mac.example.test"
+
+    def setUp(self):
+        super().setUp()
+        self.app.config_store.update(
+            {
+                "runtime": {
+                    "mode": "remote",
+                    "ssh": {"host": self.HOST, "port": 22, "user": "tester", "key_path": ""},
+                }
+            }
+        )
+
+    def _seed_app(self, app_id: str, name: str, **overrides) -> dict:
+        record = {
+            "id": app_id,
+            "name": name,
+            "bundle_id": f"com.example.{app_id}",
+            "bundle_name": f"{name}.app",
+            "executable": name.replace(" ", ""),
+            "fingerprint": "a" * 64,
+            "architectures": ["arm64"],
+            "min_macos": "13.0",
+            "size_bytes": 10 * 1024 * 1024,
+            "version": "1.0",
+            "added_at": now_iso(),
+            "app_dir": "app",
+        }
+        record.update(overrides)
+        staging = self.data_dir / "tmp" / f"seed-{app_id}"
+        (staging / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+        (staging / "Contents" / "Info.plist").write_text("<plist version=\"1.0\"/>", encoding="utf-8")
+        (staging / "Contents" / "MacOS" / record["executable"]).write_text("#!/bin/sh\n", encoding="utf-8")
+        return self.app.library.finalize_install(app_id, staging, record)
+
+    @staticmethod
+    def _probe(version: str = "14.5", arch: str = "arm64") -> str:
+        return (
+            f"{PREFLIGHT_MARKER}\n"
+            "OS=Darwin\n"
+            f"VERSION={version}\n"
+            f"ARCH={arch}\n"
+            "CPU=Apple M2\n"
+            "FREE_KB=1048576\n"
+            "APPS=ok\n"
+            f"{PREFLIGHT_END}\n"
+        )
+
+    def test_support_bundle_preview_lists_files_sizes_and_secret_note(self):
+        self._seed_app("abcdef012345", "Test App")
+        status, _headers, data = self.json_request("GET", "/api/support/bundle/preview")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertRegex(data["filename"], r"^macrunner-support-\d{8}-\d{6}\.zip$")
+        self.assertEqual(data["download_url"], "/api/support/bundle")
+        self.assertIn("Secrets are hidden", data["note"])
+        files = data["files"]
+        paths = [item["path"] for item in files]
+        for path in ("README.txt", "diagnostics.json", "preflight.json", "logs/setup.log", "logs/vm.log", "logs/launch.log"):
+            self.assertIn(path, paths)
+        self.assertTrue(all(isinstance(item["size_bytes"], int) and item["size_bytes"] > 0 for item in files))
+        self.assertEqual(data["file_count"], len(files))
+        self.assertEqual(data["total_bytes"], sum(item["size_bytes"] for item in files))
+
+        status, _headers, raw = self.request("GET", "/api/support/bundle")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            archive_files = [
+                {"path": info.filename, "size_bytes": int(info.file_size)}
+                for info in archive.infolist()
+            ]
+        self.assertEqual(files, archive_files)
+
+        status, _headers, data = self.json_request("GET", "/api/support/bundle/preview", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"]["code"], "access_key_required")
+
+    def test_preflight_api_runs_checks_and_writes_support_bundle(self):
+        self._seed_app("abcdef012345", "Test App")
+        status, _headers, data = self.json_request("GET", "/api/runtime/preflight")
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["result"])
+
+        host = SimpleNamespace(run=lambda script, timeout=30: CommandResult(0, self._probe(), ""))
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"app_id": "abcdef012345"}
+            )
+            self.assertEqual(status, 200)
+            result = data["result"]
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["summary"], {"passed": 6, "failed": 0})
+            self.assertEqual(len(result["lines"]), 6)
+            self.assertEqual(result["lines"][0], f"PASS Host reachable: {self.HOST}:22 answered.")
+            self.assertEqual(
+                result["lines"][2],
+                "PASS macOS version: macOS 14.5 meets the app requirement (macOS 13.0 or newer).",
+            )
+            self.assertEqual(result["app"], {"id": "abcdef012345", "name": "Test App"})
+
+            status, _headers, data = self.json_request("GET", "/api/runtime/preflight")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["result"], result)
+
+        status, _headers, preview = self.json_request("GET", "/api/support/bundle/preview")
+        self.assertEqual(status, 200)
+        self.assertIn("preflight.json", [item["path"] for item in preview["files"]])
+        status, _headers, raw = self.request("GET", "/api/support/bundle")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            saved = json.loads(archive.read("preflight.json").decode("utf-8"))
+        self.assertEqual(saved, result)
+
+        status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"app_id": "deadbeefcafe"})
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"]["code"], "app_not_found")
+        status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"app_id": 12})
+        self.assertEqual(status, 400)
+        status, _headers, data = self.json_request("GET", "/api/runtime/preflight", auth=False)
+        self.assertEqual(status, 401)
+
+    def test_failed_preflight_api_returns_lines_not_an_http_error(self):
+        host = SimpleNamespace(run=lambda script, timeout=30: CommandResult(255, "", "Permission denied (publickey)."))
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight")
+        self.assertEqual(status, 200)
+        result = data["result"]
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"], {"passed": 1, "failed": 5})
+        self.assertTrue(result["lines"][1].startswith("FAIL SSH login: SSH login was rejected."))
+        self.assertEqual(len(result["lines"]), 6)
+
+    def test_install_queue_api_serial_order_reasons_remove_and_persistence(self):
+        self._seed_app("aaaaaaaaaaaa", "App One")
+        self._seed_app("bbbbbbbbbbbb", "App Two")
+        gate = threading.Event()
+        reached = threading.Event()
+        calls: list[str] = []
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        class Host:
+            def run(self, script: str, timeout: int = 30) -> CommandResult:
+                return CommandResult(0, PreflightQueuePreviewApiTests._probe(), "")
+
+            def ensure_installed(self, record, library, progress=None) -> bool:
+                nonlocal active, max_active
+                app_id = str(record["id"])
+                with lock:
+                    calls.append(app_id)
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    if progress:
+                        progress(
+                            {
+                                "phase": "copying",
+                                "message": f"Copying {record['name']} to the Mac…",
+                                "bytes_done": 5,
+                                "bytes_total": 10,
+                            }
+                        )
+                    if app_id == "aaaaaaaaaaaa":
+                        reached.set()
+                        gate.wait(5)
+                    return True
+                finally:
+                    with lock:
+                        active -= 1
+
+        try:
+            with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+                self.app.runtime, "get_host", return_value=Host()
+            ):
+                status, _headers, data = self.json_request(
+                    "POST", "/api/install/queue", {"app_id": "aaaaaaaaaaaa"}
+                )
+                self.assertEqual(status, 202)
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["item"]["app_id"], "aaaaaaaaaaaa")
+                self.assertTrue(reached.wait(5))
+
+                status, _headers, data = self.json_request(
+                    "POST", "/api/install/queue", {"app_id": "bbbbbbbbbbbb"}
+                )
+                self.assertEqual(status, 202)
+                self.assertEqual(data["item"]["status"], "waiting")
+                second_id = data["item"]["id"]
+
+                status, _headers, data = self.json_request(
+                    "POST", "/api/install/queue", {"app_id": "bbbbbbbbbbbb"}
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(data["error"]["code"], "already_queued")
+
+                deadline = time.monotonic() + 5
+                snapshot = {}
+                while time.monotonic() < deadline:
+                    status, _headers, snapshot = self.json_request("GET", "/api/install/queue")
+                    statuses = [item["status"] for item in snapshot["items"]]
+                    if statuses == ["running", "waiting"] and "50%" in snapshot["items"][0]["reason"]:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual([item["app_id"] for item in snapshot["items"]], ["aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+                self.assertEqual([item["position"] for item in snapshot["items"]], [1, 2])
+                self.assertEqual([item["status"] for item in snapshot["items"]], ["running", "waiting"])
+                self.assertIn("Copying App One to the Mac… 50%", snapshot["items"][0]["reason"])
+                self.assertEqual(snapshot["items"][1]["reason"], "Waiting for an earlier install.")
+                self.assertTrue(snapshot["active"])
+                self.assertEqual(calls, ["aaaaaaaaaaaa"])
+                running_id = snapshot["items"][0]["id"]
+
+                status, _headers, data = self.json_request("DELETE", f"/api/install/queue/{running_id}")
+                self.assertEqual(status, 409)
+                self.assertEqual(data["error"]["code"], "queue_item_running")
+                status, _headers, data = self.json_request("DELETE", "/api/install/queue/0123456789abcdef")
+                self.assertEqual(status, 404)
+                self.assertEqual(data["error"]["code"], "queue_item_not_found")
+
+                gate.set()
+                deadline = time.monotonic() + 10
+                snapshot = {}
+                while time.monotonic() < deadline:
+                    status, _headers, snapshot = self.json_request("GET", "/api/install/queue")
+                    if not snapshot["active"] and len(snapshot["items"]) == 2:
+                        break
+                    time.sleep(0.02)
+                self.assertFalse(snapshot["active"])
+                self.assertEqual([item["status"] for item in snapshot["items"]], ["done", "done"])
+                self.assertEqual([item["reason"] for item in snapshot["items"]], ["Installed on the Mac.", "Installed on the Mac."])
+                self.assertEqual(calls, ["aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+                self.assertEqual(max_active, 1)
+
+                status, _headers, data = self.json_request("DELETE", f"/api/install/queue/{running_id}")
+                self.assertEqual(status, 200)
+                self.assertEqual(data["removed"], running_id)
+                self.assertEqual([item["app_id"] for item in data["items"]], ["bbbbbbbbbbbb"])
+                self.assertEqual(data["items"][0]["id"], second_id)
+
+                saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+                self.assertEqual([item["app_id"] for item in saved["items"]], ["bbbbbbbbbbbb"])
+                restarted = InstallQueueManager(
+                    self.data_dir, self.app.library, self.app.runtime, self.app.preflight
+                )
+                try:
+                    loaded = restarted.snapshot()
+                    self.assertEqual([item["app_id"] for item in loaded["items"]], ["bbbbbbbbbbbb"])
+                    self.assertEqual(loaded["items"][0]["status"], "done")
+                    self.assertEqual(loaded["items"][0]["reason"], "Installed on the Mac.")
+                    self.assertFalse(loaded["active"])
+                finally:
+                    restarted.close()
+        finally:
+            gate.set()
+            self.app.install_queue.wait(5)
+
+        for method, path, payload in (
+            ("POST", "/api/install/queue", {"app_id": "deadbeefcafe"}),
+            ("POST", "/api/install/queue", {"app_id": ""}),
+        ):
+            with self.subTest(method=method, path=path, payload=payload):
+                status, _headers, data = self.json_request(method, path, payload)
+                self.assertIn(status, (400, 404))
+                self.assertIn("code", data["error"])
+        status, _headers, data = self.json_request("GET", "/api/install/queue", auth=False)
+        self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":

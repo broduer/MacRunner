@@ -1,0 +1,304 @@
+"""Mac connection preflight checks before an app is installed on the Mac."""
+
+from __future__ import annotations
+
+import logging
+import socket
+from socket import create_connection
+from pathlib import Path
+from typing import Any
+
+from .archive import app_arch_compatibility
+from .remote import friendly_ssh_error
+from .runtime import RuntimeManager, app_macos_compatibility
+from .util import AppError, HOST_RE, atomic_write_json, format_bytes, is_valid_app_id, now_iso, read_json, truncate
+
+LOG = logging.getLogger("macrunner.preflight")
+PREFLIGHT_MARKER = "MACRUNNER_PREFLIGHT_V1"
+PREFLIGHT_END = "MACRUNNER_PREFLIGHT_END"
+
+CHECK_LABELS = (
+    ("host_reachable", "Host reachable"),
+    ("ssh_login", "SSH login"),
+    ("macos_version", "macOS version"),
+    ("free_disk", "Free disk space"),
+    ("cpu_type", "CPU type"),
+    ("applications_folder", "Applications folder"),
+)
+
+
+class PreflightManager:
+    """Run connection and install readiness checks, then keep the latest result."""
+
+    def __init__(self, data_dir: Path, runtime: Any, library: Any = None, *, reach_timeout: float = 4.0):
+        self.data_dir = Path(data_dir)
+        self.path = self.data_dir / "preflight.json"
+        self.runtime = runtime
+        self.library = library if library is not None else getattr(runtime, "library", None)
+        self.reach_timeout = float(reach_timeout)
+
+    def last_result(self) -> dict[str, Any] | None:
+        data = read_json(self.path, None)
+        if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+            return None
+        return data
+
+    def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
+        if app_id in (None, ""):
+            return None
+        if not isinstance(app_id, str) or not app_id.strip():
+            raise AppError("The app id is not valid.", code="bad_request", status=400)
+        if self.library is None:
+            raise AppError("That app is not in the library.", code="app_not_found", status=404)
+        record = self.library.get_app(app_id)
+        if record is None and hasattr(self.library, "find_app"):
+            record = self.library.find_app(app_id)
+        if record is None:
+            raise AppError("That app is not in the library.", code="app_not_found", status=404)
+        return record
+
+    @staticmethod
+    def _probe_script(app_id: str = "") -> str:
+        app_subpath = f"/{app_id}" if is_valid_app_id(app_id) else ""
+        return f"""set -u
+echo "{PREFLIGHT_MARKER}"
+printf 'OS=%s\\n' "$(uname -s 2>/dev/null || true)"
+printf 'VERSION=%s\\n' "$(sw_vers -productVersion 2>/dev/null || true)"
+printf 'ARCH=%s\\n' "$(uname -m 2>/dev/null || true)"
+printf 'CPU=%s\\n' "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model 2>/dev/null || true)"
+printf 'FREE_KB=%s\\n' "$(df -k "$HOME" 2>/dev/null | awk 'NR==2 {{print $4}}' || true)"
+APP_ROOT="$HOME/Applications/MacRunner{app_subpath}"
+if mkdir -p "$APP_ROOT" 2>/dev/null && PREFLIGHT_TMP=$(mktemp "$APP_ROOT/.macrunner-preflight.XXXXXX" 2>/dev/null); then
+  rm -f "$PREFLIGHT_TMP"
+  echo "APPS=ok"
+else
+  echo "APPS=fail"
+fi
+echo "{PREFLIGHT_END}"
+"""
+
+    @staticmethod
+    def _parse_probe(stdout: str) -> dict[str, str] | None:
+        text = (stdout or "").replace("\r\n", "\n")
+        lines = text.split("\n")
+        try:
+            start = next(index for index, line in enumerate(lines) if line.strip() == PREFLIGHT_MARKER)
+        except StopIteration:
+            return None
+        data: dict[str, str] = {}
+        ended = False
+        for line in lines[start + 1 :]:
+            stripped = line.strip()
+            if stripped == PREFLIGHT_END:
+                ended = True
+                break
+            if "=" in stripped:
+                key, value = stripped.split("=", 1)
+                data[key.strip()] = value.strip()
+        return data if ended else None
+
+    def run(self, app_id: str | None = None) -> dict[str, Any]:
+        record = self._resolve_app(app_id)
+        target_app_id = str(record.get("id") or "") if record else ""
+        app_name = str(record.get("name") or record.get("bundle_name") or "the app") if record else ""
+        cfg = self.runtime.config_store.load()
+        target = RuntimeManager._target(cfg)
+        mode = str(target.get("mode") or "remote")
+        hostname = str(target.get("host") or "").strip()
+        port = int(target.get("port") or 22)
+        user = str(target.get("user") or "").strip()
+        checks: list[dict[str, Any]] = []
+
+        def add(check_id: str, label: str, ok: bool, message: str) -> None:
+            status = "pass" if ok else "fail"
+            checks.append(
+                {
+                    "id": check_id,
+                    "label": label,
+                    "ok": bool(ok),
+                    "status": status,
+                    "message": message,
+                    "line": f"{status.upper()} {label}: {message}",
+                }
+            )
+
+        reachable = False
+        reach_error = ""
+        if not hostname or not HOST_RE.fullmatch(hostname):
+            reach_error = "Set a valid Mac host name or IP address in Runtime settings."
+        elif not (1 <= port <= 65535):
+            reach_error = "The SSH port must be between 1 and 65535."
+        else:
+            try:
+                with create_connection((hostname, port), timeout=self.reach_timeout):
+                    reachable = True
+            except socket.gaierror:
+                reach_error = f"The Mac address “{hostname}” could not be resolved. Check the hostname or IP address."
+            except OSError as exc:
+                reason = truncate(str(getattr(exc, "strerror", "") or exc or "Connection failed"), 140)
+                if mode == "qemu":
+                    reach_error = (
+                        f"Could not reach {hostname}:{port} ({reason}). Start the macOS VM and check that Remote Login is on."
+                    )
+                else:
+                    reach_error = (
+                        f"Could not reach {hostname}:{port} ({reason}). Check that the Mac is on, Remote Login is on, "
+                        "and the network and port are correct."
+                    )
+        if reachable:
+            add("host_reachable", "Host reachable", True, f"{hostname}:{port} answered.")
+        else:
+            add("host_reachable", "Host reachable", False, reach_error)
+
+        if not reachable:
+            for check_id, label in CHECK_LABELS[1:]:
+                add(check_id, label, False, "The host is not reachable, so this check did not run.")
+            return self._save_result(checks, target, record)
+
+        host = self.runtime.get_host(cfg)
+        skip_reason = "SSH login failed, so this check did not run."
+        probe: dict[str, str] | None = None
+        try:
+            result = host.run(self._probe_script(target_app_id), timeout=30)
+            ok = bool(getattr(result, "ok", getattr(result, "returncode", 1) == 0))
+            if not ok:
+                reason = friendly_ssh_error(
+                    f"{getattr(result, 'stderr', '') or ''}\n{getattr(result, 'stdout', '') or ''}", hostname, port
+                )
+                add("ssh_login", "SSH login", False, reason)
+            else:
+                probe = self._parse_probe(getattr(result, "stdout", "") or "")
+                if probe is None:
+                    add(
+                        "ssh_login",
+                        "SSH login",
+                        False,
+                        "SSH connected, but the check did not return a response. Check that the remote shell can run sh.",
+                    )
+                elif probe.get("OS", "").strip() != "Darwin":
+                    reported = probe.get("OS", "").strip() or "nothing"
+                    add("ssh_login", "SSH login", False, f"The SSH target is not a Mac (uname reported {reported}).")
+                    skip_reason = "The SSH target is not a Mac, so this check did not run."
+                else:
+                    login = f"Logged in as {user}@{hostname}." if user else f"Logged in to {hostname}."
+                    add("ssh_login", "SSH login", True, login)
+        except Exception as exc:
+            message = exc.message if isinstance(exc, AppError) else truncate(str(exc), 500)
+            add("ssh_login", "SSH login", False, message or "SSH login failed.")
+            probe = None
+
+        if probe is None or not checks[-1]["ok"]:
+            for check_id, label in CHECK_LABELS[2:]:
+                add(check_id, label, False, skip_reason)
+            return self._save_result(checks, target, record)
+
+        macos_version = probe.get("VERSION", "").strip()
+        if not macos_version:
+            add("macos_version", "macOS version", False, "Could not read the macOS version.")
+        elif record:
+            minimum = str(record.get("min_macos") or "").strip()
+            compatibility = app_macos_compatibility(minimum, macos_version)
+            if not compatibility["compatible"]:
+                add("macos_version", "macOS version", False, compatibility["message"])
+            elif minimum:
+                add(
+                    "macos_version",
+                    "macOS version",
+                    True,
+                    f"macOS {macos_version} meets the app requirement (macOS {minimum} or newer).",
+                )
+            else:
+                add("macos_version", "macOS version", True, f"macOS {macos_version}.")
+        else:
+            add("macos_version", "macOS version", True, f"macOS {macos_version}.")
+
+        free_kb_text = probe.get("FREE_KB", "").strip()
+        try:
+            free_bytes = max(0, int(free_kb_text) * 1024)
+        except (TypeError, ValueError):
+            free_bytes = -1
+        if free_bytes < 0:
+            add("free_disk", "Free disk space", False, "Could not read free disk space on the Mac.")
+        else:
+            free_text = format_bytes(free_bytes)
+            app_size = 0
+            if record:
+                try:
+                    app_size = max(0, int(record.get("size_bytes") or 0))
+                except (TypeError, ValueError):
+                    app_size = 0
+            if record and app_size > free_bytes:
+                add(
+                    "free_disk",
+                    "Free disk space",
+                    False,
+                    f"{free_text} free, but {app_name} needs {format_bytes(app_size)}.",
+                )
+            elif record and app_size > 0:
+                add(
+                    "free_disk",
+                    "Free disk space",
+                    True,
+                    f"{free_text} free. {app_name} needs {format_bytes(app_size)}.",
+                )
+            else:
+                add("free_disk", "Free disk space", True, f"{free_text} free.")
+
+        arch = probe.get("ARCH", "").strip()
+        brand = probe.get("CPU", "").strip()
+        cpu_desc = arch + (f" ({brand})" if brand else "")
+        if not arch:
+            add("cpu_type", "CPU type", False, "Could not read the CPU type.")
+        elif record:
+            compatibility = app_arch_compatibility(record.get("architectures") or [], arch)
+            if not compatibility["compatible"]:
+                add("cpu_type", "CPU type", False, f"{cpu_desc}. {compatibility['message']}")
+            elif compatibility.get("message"):
+                add("cpu_type", "CPU type", True, f"{cpu_desc}. {compatibility['message']}")
+            else:
+                add("cpu_type", "CPU type", True, f"{cpu_desc}.")
+        else:
+            add("cpu_type", "CPU type", True, f"{cpu_desc}.")
+
+        if probe.get("APPS", "").strip() == "ok":
+            if record:
+                add("applications_folder", "Applications folder", True, "The app can be saved to ~/Applications/MacRunner.")
+            else:
+                add("applications_folder", "Applications folder", True, "~/Applications/MacRunner is writable.")
+        else:
+            add(
+                "applications_folder",
+                "Applications folder",
+                False,
+                "Could not write to ~/Applications/MacRunner. Check folder permissions and free space.",
+            )
+        return self._save_result(checks, target, record)
+
+    def _save_result(
+        self,
+        checks: list[dict[str, Any]],
+        target: dict[str, Any],
+        record: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        passed = sum(1 for check in checks if check.get("ok"))
+        failed = len(checks) - passed
+        result: dict[str, Any] = {
+            "generated_at": now_iso(),
+            "ok": failed == 0,
+            "summary": {"passed": passed, "failed": failed},
+            "lines": [check["line"] for check in checks],
+            "checks": checks,
+            "target": {
+                "mode": target.get("mode") or "",
+                "host": target.get("host") or "",
+                "port": target.get("port") or 0,
+                "user": target.get("user") or "",
+            },
+        }
+        if record:
+            result["app"] = {"id": record.get("id") or "", "name": record.get("name") or ""}
+        try:
+            atomic_write_json(self.path, result)
+        except OSError:
+            LOG.warning("MacRunner could not save the preflight result.", exc_info=True)
+        return result

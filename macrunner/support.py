@@ -184,6 +184,7 @@ def build_support_bundle(
     vm_log: str,
     launch_log: str,
     install_logs: Iterable[tuple[str, str]],
+    preflight: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
     generated_at: str | None = None,
@@ -199,6 +200,19 @@ def build_support_bundle(
 
     safe_diagnostics = _redact_json_value(diagnostics, config=config, secrets=secrets)
     diagnostic_text = json.dumps(safe_diagnostics, indent=2, ensure_ascii=False) + "\n"
+    preflight_payload = (
+        preflight
+        if isinstance(preflight, dict) and preflight
+        else {
+            "ok": None,
+            "generated_at": "",
+            "checks": [],
+            "lines": [],
+            "note": "No Mac connection preflight has run yet.",
+        }
+    )
+    safe_preflight = _redact_json_value(preflight_payload, config=config, secrets=secrets)
+    preflight_text = json.dumps(safe_preflight, indent=2, ensure_ascii=False) + "\n"
     setup_text = clean(setup_log) or EMPTY_LOG_TEXT
     vm_text = clean(vm_log) or EMPTY_LOG_TEXT
     launch_text = clean(launch_log) or EMPTY_LOG_TEXT
@@ -210,6 +224,7 @@ def build_support_bundle(
         "Redacted: yes\n\n"
         "Contents:\n"
         "  diagnostics.json - redacted diagnostic report\n"
+        "  preflight.json - latest Mac connection preflight result\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
         "  logs/launch.log - app launch log\n"
@@ -233,9 +248,19 @@ def build_support_bundle(
 
         add("README.txt", readme)
         add("diagnostics.json", diagnostic_text)
+        add("preflight.json", preflight_text)
         add("logs/setup.log", setup_text)
         add("logs/vm.log", vm_text)
         add("logs/launch.log", launch_text)
         for entry, text in install_entries:
             add(entry, text)
     return buffer.getvalue(), archive_name
+
+
+def support_bundle_entries(archive_bytes: bytes) -> list[dict[str, Any]]:
+    """List each file path and uncompressed size in a support bundle ZIP."""
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        return [
+            {"path": info.filename, "size_bytes": int(info.file_size)}
+            for info in archive.infolist()
+        ]

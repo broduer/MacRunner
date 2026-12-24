@@ -40,6 +40,7 @@ COMMANDS = (
     "remove",
     "doctor",
     "diagnostics",
+    "preflight",
     "support-bundle",
     "runtime",
     "vm",
@@ -480,6 +481,32 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
     try:
         print(json.dumps(context.diagnostics(), indent=2, ensure_ascii=False))
         return 0
+    finally:
+        context.close()
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    context = _context()
+    try:
+        app_id = None
+        if getattr(args, "app", None):
+            record = context.library.find_app(args.app)
+            if record is None:
+                raise AppError(
+                    f"No installed app matches “{args.app}”. Run `macrunner list` to see installed apps.",
+                    code="app_not_found",
+                    status=404,
+                )
+            app_id = str(record.get("id") or "")
+        result = context.preflight.run(app_id)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            for line in result.get("lines") or []:
+                print(line)
+            summary = result.get("summary") or {}
+            print(f"{summary.get('passed', 0)} checks passed, {summary.get('failed', 0)} failed.")
+        return 0 if result.get("ok") else 1
     finally:
         context.close()
 
@@ -1084,6 +1111,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON")
     diagnostics.set_defaults(func=cmd_diagnostics)
+
+    preflight = sub.add_parser("preflight", help="Check the Mac connection before installing an app")
+    preflight.add_argument("app", nargs="?", help="Optional app id, name, or bundle id to check against the Mac")
+    preflight.add_argument("--json", action="store_true", help="Print the preflight result as JSON")
+    preflight.set_defaults(func=cmd_preflight)
 
     support_bundle = sub.add_parser(
         "support-bundle", help="Save one redacted ZIP with diagnostics, setup, VM, launch, and install logs"

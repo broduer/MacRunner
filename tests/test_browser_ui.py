@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 import tarfile
 import tempfile
 import threading
@@ -18,8 +19,11 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from macrunner.installer import InstallError
+from macrunner.preflight import PREFLIGHT_END, PREFLIGHT_MARKER
+from macrunner.remote import CommandResult
 from macrunner.provision import (
     DEFAULT_DISK_GB,
     DEFAULT_MACOS_VERSION,
@@ -406,7 +410,8 @@ class BrowserUiTests(BrowserTestBase):
         self.open_app()
         self.page.locator('a.nav-item[href="#/runtime"]').click()
         self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
-        link = self.page.locator('a[href="/api/support/bundle"][download]')
+        self.page.wait_for_selector('#bundle-preview-card a[href="/api/support/bundle"][download]')
+        link = self.page.locator('#bundle-preview-card a[href="/api/support/bundle"][download]')
         self.assertEqual(link.inner_text().strip(), "Download support bundle")
         with self.page.expect_download() as event:
             link.click()
@@ -416,12 +421,13 @@ class BrowserUiTests(BrowserTestBase):
         self.assertIsNotNone(path)
         with zipfile.ZipFile(path) as archive:
             names = set(archive.namelist())
-        self.assertIn("README.txt", names)
-        self.assertIn("diagnostics.json", names)
-        self.assertIn("logs/setup.log", names)
-        self.assertIn("logs/vm.log", names)
-        self.assertIn("logs/launch.log", names)
-        self.assert_clean_console()
+            self.assertIn("README.txt", names)
+            self.assertIn("diagnostics.json", names)
+            self.assertIn("preflight.json", names)
+            self.assertIn("logs/setup.log", names)
+            self.assertIn("logs/vm.log", names)
+            self.assertIn("logs/launch.log", names)
+            self.assert_clean_console()
 
     def test_daily_use_settings_ui(self):
         self.open_app()
@@ -1049,6 +1055,224 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.locator('a[href="#/library"]').click()
         self.page.wait_for_function("() => document.querySelector('#page')?.textContent.includes('Demo')")
         self.assert_clean_console()
+
+
+
+class BrowserPreflightPreviewQueueTests(BrowserTestBase):
+    HOST = "mac.example.test"
+    PREFLIGHT_OUTPUT = (
+        f"{PREFLIGHT_MARKER}\n"
+        "OS=Darwin\n"
+        "VERSION=14.5\n"
+        "ARCH=arm64\n"
+        "CPU=Apple M2\n"
+        "FREE_KB=204800\n"
+        "APPS=ok\n"
+        f"{PREFLIGHT_END}\n"
+    )
+
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+        self.app.config_store.update(
+            {
+                "runtime": {
+                    "mode": "remote",
+                    "ssh": {"host": self.HOST, "port": 22, "user": "tester", "key_path": ""},
+                }
+            }
+        )
+        self.install_host = _BrowserQueueHost(self.PREFLIGHT_OUTPUT)
+        self.app.runtime.get_host = lambda cfg=None: self.install_host
+        self._sock_patch = mock.patch("macrunner.preflight.create_connection")
+        self._sock_patch.start()
+        self.records = []
+        for app_id, name in (("abcdef012345", "Test App"), ("abcdef012346", "Second App")):
+            record = {
+                "id": app_id,
+                "name": name,
+                "bundle_id": f"com.example.{app_id}",
+                "bundle_name": f"{name}.app",
+                "executable": name.replace(" ", ""),
+                "fingerprint": "a" * 64,
+                "architectures": ["arm64"],
+                "min_macos": "13.0",
+                "size_bytes": 1024 * 1024,
+                "version": "1.0",
+                "added_at": now_iso(),
+                "app_dir": "app",
+            }
+            staging = self.app.data_dir / "tmp" / f"seed-{app_id}"
+            (staging / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+            (staging / "Contents" / "Info.plist").write_text("<plist version=\"1.0\"/>", encoding="utf-8")
+            (staging / "Contents" / "MacOS" / record["executable"]).write_text("#!/bin/sh\n", encoding="utf-8")
+            self.records.append(self.app.library.finalize_install(app_id, staging, record))
+
+    def tearDown(self):
+        self.install_host.release.set()
+        try:
+            super().tearDown()
+        finally:
+            self._sock_patch.stop()
+
+    def test_runtime_preflight_and_bundle_preview_list_lines_files_and_sizes(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+        self.page.wait_for_selector("#bundle-preview-card .bundle-file-row")
+        self.assertIn("Secrets are hidden", self.page.locator("#bundle-preview-card").inner_text())
+
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 6"
+        )
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertEqual(
+            lines,
+            [
+                f"PASS Host reachable: {self.HOST}:22 answered.",
+                f"PASS SSH login: Logged in as tester@{self.HOST}.",
+                "PASS macOS version: macOS 14.5.",
+                "PASS Free disk space: 200.0 MB free.",
+                "PASS CPU type: arm64 (Apple M2).",
+                "PASS Applications folder: ~/Applications/MacRunner is writable.",
+            ],
+        )
+        self.assertTrue((self.data_dir / "preflight.json").is_file())
+
+        rows = self.page.locator("#bundle-preview-card .bundle-file-row")
+        paths = [rows.nth(index).locator(".bundle-file-path").inner_text() for index in range(rows.count())]
+        sizes = [rows.nth(index).locator(".bundle-file-size").inner_text() for index in range(rows.count())]
+        for path in ("README.txt", "diagnostics.json", "preflight.json", "logs/setup.log", "logs/vm.log", "logs/launch.log"):
+            self.assertIn(path, paths)
+        self.assertEqual(len(sizes), len(paths))
+        for size in sizes:
+            self.assertRegex(size, r"^\d+(\.\d+)? (B|KB|MB)$")
+
+        download = self.page.locator('#bundle-preview-card a[href="/api/support/bundle"][download]')
+        self.assertEqual(download.count(), 1)
+        self.assertEqual(download.inner_text().strip(), "Download support bundle")
+        with self.page.expect_download() as event:
+            download.click()
+        path = event.value.path()
+        self.assertIsNotNone(path)
+        with zipfile.ZipFile(path) as archive:
+            saved = json.loads(archive.read("preflight.json").decode("utf-8"))
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["lines"], lines)
+        self.assert_clean_console()
+
+    def test_library_queue_ui_runs_in_order_with_reasons(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector("#install-queue-card")
+        self.assertIn("No apps in the Mac install queue.", self.page.locator("#install-queue-card").inner_text())
+
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'running'",
+            timeout=10000,
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id] .queue-reason')?.textContent.includes('Copying Test App to the Mac… 50%')",
+            timeout=10000,
+        )
+        self.assertTrue(self.install_host.started.wait(5))
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012346"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('[data-queue-id]').length === 2"
+        )
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows[0].dataset.queueStatus === 'running' && rows[1].dataset.queueStatus === 'waiting'; }"
+        )
+        names = self.page.locator("[data-queue-id] .queue-main strong").all_inner_texts()
+        self.assertEqual([name.split("\n")[0].strip() for name in names], ["Test App", "Second App"])
+        statuses = self.page.locator("[data-queue-id] .queue-status").all_inner_texts()
+        self.assertEqual(statuses, ["Running", "Waiting"])
+        reasons = self.page.locator("[data-queue-id] .queue-reason").all_inner_texts()
+        self.assertIn("Copying Test App to the Mac… 50%", reasons[0])
+        self.assertEqual(reasons[1], "Waiting for an earlier install.")
+        self.assertTrue(self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012346"]').is_disabled())
+        self.assertEqual(self.install_host.calls, ["abcdef012345"])
+
+        self.install_host.release.set()
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows.every((row) => row.dataset.queueStatus === 'done'); }",
+            timeout=15000,
+        )
+        statuses = self.page.locator("[data-queue-id] .queue-status").all_inner_texts()
+        self.assertEqual(statuses, ["Done", "Done"])
+        reasons = self.page.locator("[data-queue-id] .queue-reason").all_inner_texts()
+        self.assertEqual(reasons, ["Installed on the Mac.", "Installed on the Mac."])
+        self.assertEqual(self.install_host.calls, ["abcdef012345", "abcdef012346"])
+        self.assertEqual(self.install_host.max_active, 1)
+        self.assert_clean_console()
+
+    def test_runtime_queue_card_shows_same_queue(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector("button[data-action=\"queue-install\"][data-app-id=\"abcdef012345\"]")
+        self.assertTrue(self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').is_enabled())
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#page [data-queue-host="runtime"] #install-queue-card')
+        self.assertIn("Mac install queue", self.page.locator('#page [data-queue-host="runtime"] #install-queue-card').inner_text())
+        self.assert_clean_console()
+
+
+class _BrowserQueueHost:
+    def __init__(self, preflight_output: str):
+        self.preflight_output = preflight_output
+        self.calls: list[str] = []
+        self.active = 0
+        self.max_active = 0
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+
+    def run(self, script: str, timeout: int = 30) -> CommandResult:
+        return CommandResult(0, self.preflight_output, "")
+
+    def probe(self) -> dict[str, Any]:
+        return {
+            "online": False,
+            "macos_version": "",
+            "arch": "",
+            "hostname": "",
+            "home": "",
+            "running_ids": [],
+            "error": "The Mac is offline in this test.",
+        }
+
+    def ensure_installed(self, record, library, progress=None) -> bool:
+        app_id = str(record["id"])
+        with self._lock:
+            self.calls.append(app_id)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            if progress:
+                progress(
+                    {
+                        "phase": "copying",
+                        "message": f"Copying {record['name']} to the Mac…",
+                        "bytes_done": 5,
+                        "bytes_total": 10,
+                    }
+                )
+            if app_id == "abcdef012345":
+                self.started.set()
+                self.release.wait(5)
+            return True
+        finally:
+            with self._lock:
+                self.active -= 1
 
 
 if __name__ == "__main__":

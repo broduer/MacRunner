@@ -96,6 +96,9 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
+  preflight: { result: null, loading: false, running: false, error: "" },
+  bundlePreview: { data: null, loading: false, error: "" },
+  installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
   modal: null,
   lastFocus: null,
@@ -2130,6 +2133,277 @@ async function cleanStorage() {
   }
 }
 
+/* ---------- Preflight, support bundle preview, and install queue ---------- */
+
+function preflightResultHtml() {
+  const result = state.preflight?.result;
+  if (!result) {
+    return `<p class="backup-note">${icon("info", "icon-sm")}<span>Run a check before an install starts. MacRunner tests the host, SSH login, macOS, disk space, CPU type, and the Applications folder.</span></p>`;
+  }
+  const lines = Array.isArray(result.lines) ? result.lines : (result.checks || []).map((check) => check.line || "");
+  return `
+    <div class="preflight-result ${result.ok ? "is-ok" : "is-error"}">
+      <div class="preflight-summary"><strong>${result.ok ? "Mac connection is ready." : "The Mac connection needs attention."}</strong><span>${esc(fmtDateTime(result.generated_at))}</span></div>
+      <ul class="preflight-lines">${lines.map((line) => `<li class="preflight-line ${String(line).startsWith("PASS") ? "is-pass" : "is-fail"}">${esc(line)}</li>`).join("")}</ul>
+    </div>`;
+}
+
+function preflightCardHtml() {
+  const preflight = state.preflight;
+  const busy = preflight.running || preflight.loading;
+  return `
+    <section class="form-card backup-card" id="preflight-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Mac connection preflight</h2>
+          <p>Check the Mac before an install starts. One result line shows each check and the reason when a check fails.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}Check Mac connection`}</button>
+        </div>
+      </div>
+      ${preflight.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(preflight.error)}</span></div>` : ""}
+      ${preflightResultHtml()}
+      <p class="hint">The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
+    </section>`;
+}
+
+function refreshPreflightDom(force = false) {
+  const host = document.getElementById("runtime-preflight-host");
+  if (!host) return;
+  const preflight = state.preflight;
+  const sig = JSON.stringify([
+    preflight.result, preflight.running, preflight.error,
+    !preflight.result ? preflight.loading : false,
+  ]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = preflightCardHtml();
+}
+
+async function loadPreflight({ silent = false } = {}) {
+  if (state.preflight.loading) return;
+  state.preflight.loading = true;
+  try {
+    const data = await api("/api/runtime/preflight");
+    if (data.result) state.preflight.result = data.result;
+    state.preflight.error = "";
+  } catch (error) {
+    if (!silent) state.preflight.error = error.message || "Could not load the last Mac connection check.";
+    if (!silent) showError(error, "Could not load the last Mac connection check.");
+  } finally {
+    state.preflight.loading = false;
+    refreshPreflightDom();
+  }
+}
+
+async function runPreflight() {
+  if (state.preflight.running) return;
+  state.preflight.running = true;
+  state.preflight.error = "";
+  refreshPreflightDom(true);
+  try {
+    const data = await api("/api/runtime/preflight", { method: "POST", json: {} });
+    state.preflight.result = data.result || null;
+    const ok = Boolean(state.preflight.result?.ok);
+    toast(ok ? "Mac connection preflight passed." : "Mac connection preflight found a problem.", ok ? "success" : "warn", 4500);
+    loadBundlePreview({ silent: true });
+  } catch (error) {
+    state.preflight.error = error.message || "MacRunner could not check the Mac connection.";
+    showError(error, "MacRunner could not check the Mac connection.");
+  } finally {
+    state.preflight.running = false;
+    refreshPreflightDom(true);
+  }
+}
+
+function bundlePreviewCardHtml() {
+  const preview = state.bundlePreview;
+  if (preview.loading && !preview.data) {
+    return `<section class="form-card backup-card" id="bundle-preview-card"><div class="doctor-loading"><span class="spinner"></span>Reading the support bundle contents…</div></section>`;
+  }
+  if (preview.error && !preview.data) {
+    return `
+      <section class="form-card backup-card" id="bundle-preview-card">
+        <div class="backup-card-head">
+          <div><h2>Support bundle preview</h2><p>Secrets are hidden before the ZIP is built.</p></div>
+          <div class="backup-card-actions"><button class="btn btn-primary btn-sm" type="button" data-action="refresh-bundle-preview">${icon("refresh")}Try again</button></div>
+        </div>
+        <div class="form-error" role="alert">${icon("alert")}<span>${esc(preview.error)}</span></div>
+      </section>`;
+  }
+  const data = preview.data;
+  if (!data) return `<div id="bundle-preview-card"></div>`;
+  const files = Array.isArray(data.files) ? data.files : [];
+  const note = data.note || "Secrets are hidden.";
+  return `
+    <section class="form-card backup-card" id="bundle-preview-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Support bundle preview</h2>
+          <p>${esc(note)}</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-bundle-preview" aria-label="Refresh support bundle preview" title="Refresh file list" ${preview.loading ? "disabled" : ""}>${preview.loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+          <a class="btn btn-primary btn-sm" href="${esc(data.download_url || "/api/support/bundle")}" download>${icon("download")}Download support bundle</a>
+        </div>
+      </div>
+      <ul class="bundle-file-list">${files.map((file) => `<li class="bundle-file-row" data-bundle-file="${esc(file.path)}"><span class="bundle-file-path mono">${esc(file.path)}</span><span class="bundle-file-size">${esc(fmtBytes(file.size_bytes))}</span></li>`).join("")}</ul>
+      <p class="hint">${files.length} file${files.length === 1 ? "" : "s"}. Secrets are hidden before download.</p>
+    </section>`;
+}
+
+function refreshBundlePreviewDom(force = false) {
+  const host = document.getElementById("runtime-bundle-host");
+  if (!host) return;
+  const preview = state.bundlePreview;
+  const sig = JSON.stringify([preview.data, preview.loading, preview.error]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = bundlePreviewCardHtml();
+}
+
+async function loadBundlePreview({ silent = false } = {}) {
+  if (state.bundlePreview.loading) return;
+  state.bundlePreview.loading = true;
+  refreshBundlePreviewDom(true);
+  try {
+    const data = await api("/api/support/bundle/preview");
+    state.bundlePreview.data = data;
+    state.bundlePreview.error = "";
+  } catch (error) {
+    state.bundlePreview.error = error.message || "Could not preview the support bundle.";
+    if (!silent) showError(error, "Could not preview the support bundle.");
+  } finally {
+    state.bundlePreview.loading = false;
+    refreshBundlePreviewDom(true);
+  }
+}
+
+function queueStatusLabel(status) {
+  return { waiting: "Waiting", running: "Running", done: "Done", failed: "Failed" }[status] || titleCase(status);
+}
+
+function installQueueHtml() {
+  const queue = state.installQueue || { items: [], error: "" };
+  const items = Array.isArray(queue.items) ? queue.items : [];
+  const body = !items.length
+    ? `<div class="backup-empty">${icon("install")}<div><strong>No apps in the Mac install queue.</strong><span>Open Library and click Install on Mac to add an app. One app installs at a time.</span></div></div>`
+    : `<ol class="backup-list queue-list">${items.map((item, index) => {
+        const status = item.status || "waiting";
+        const removable = status !== "running";
+        const busy = isBusy(`queue-remove:${item.id}`);
+        return `
+          <li class="backup-row queue-row is-${esc(status)}" data-queue-id="${esc(item.id)}" data-queue-status="${esc(status)}">
+            <span class="queue-order" aria-hidden="true">${index + 1}</span>
+            <div class="backup-main queue-main">
+              <strong>${esc(item.app_name || "App")}<span class="queue-status is-${esc(status)}">${esc(queueStatusLabel(status))}</span></strong>
+              <span class="queue-reason">${esc(item.reason || "")}</span>
+            </div>
+            <div class="backup-actions">
+              ${removable ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove-queue-item" data-item-id="${esc(item.id)}" aria-label="Remove ${esc(item.app_name || "app")} from the queue" title="Remove from queue" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>` : icon("x")}</button>` : ""}
+            </div>
+          </li>`;
+      }).join("")}</ol>`;
+  return `
+    <section class="form-card backup-card" id="install-queue-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Mac install queue</h2>
+          <p>Apps install on the Mac one at a time. Each item shows waiting, running, done, or failed with its reason, and the queue stays after MacRunner restarts.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-queue" aria-label="Refresh the Mac install queue" title="Refresh queue">${icon("refresh")}</button>
+        </div>
+      </div>
+      ${queue.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(queue.error)}</span></div>` : ""}
+      ${body}
+      <p class="hint">MacRunner runs the Mac connection preflight before each app starts.</p>
+    </section>`;
+}
+
+function refreshInstallQueueDom(force = false) {
+  const hosts = document.querySelectorAll("[data-queue-host]");
+  if (!hosts.length) return;
+  const queue = state.installQueue;
+  const sig = JSON.stringify([queue.items, queue.error, queue.loading && !queue.loaded]);
+  hosts.forEach((host) => {
+    if (!force && host.dataset.sig === sig) return;
+    host.dataset.sig = sig;
+    host.innerHTML = installQueueHtml();
+  });
+}
+
+async function loadInstallQueue({ silent = false } = {}) {
+  if (state.installQueue.loading) return;
+  state.installQueue.loading = true;
+  refreshInstallQueueDom();
+  try {
+    const data = await api("/api/install/queue");
+    state.installQueue.items = Array.isArray(data.items) ? data.items : [];
+    state.installQueue.active = Boolean(data.active);
+    state.installQueue.loaded = true;
+    state.installQueue.error = "";
+  } catch (error) {
+    state.installQueue.error = error.message || "Could not load the Mac install queue.";
+    if (!silent) showError(error, "Could not load the Mac install queue.");
+  } finally {
+    state.installQueue.loading = false;
+    refreshInstallQueueDom();
+    syncAppCards(document);
+  }
+}
+
+async function queueInstallApp(appId) {
+  if (!appId || isBusy(`queue:${appId}`)) return;
+  const app = findApp(appId);
+  setBusy(`queue:${appId}`, true);
+  syncAppCards(document);
+  try {
+    const data = await api("/api/install/queue", { method: "POST", json: { app_id: appId } });
+    if (Array.isArray(data.items)) {
+      state.installQueue.items = data.items;
+      state.installQueue.active = Boolean(data.active);
+      state.installQueue.loaded = true;
+      state.installQueue.error = "";
+      refreshInstallQueueDom(true);
+    } else {
+      await loadInstallQueue({ silent: true });
+    }
+    toast(`${app?.name || "The app"} is in the Mac install queue.`, "success", 4000);
+  } catch (error) {
+    showError(error, "MacRunner could not add the app to the Mac install queue.");
+    if (error.code === "already_queued") await loadInstallQueue({ silent: true });
+  } finally {
+    setBusy(`queue:${appId}`, false);
+    refreshInstallQueueDom();
+    syncAppCards(document);
+  }
+}
+
+async function removeQueueItem(itemId) {
+  if (!itemId || isBusy(`queue-remove:${itemId}`)) return;
+  setBusy(`queue-remove:${itemId}`, true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}`, { method: "DELETE" });
+    if (Array.isArray(data.items)) {
+      state.installQueue.items = data.items;
+      state.installQueue.active = Boolean(data.active);
+      refreshInstallQueueDom(true);
+      syncAppCards(document);
+    } else {
+      await loadInstallQueue({ silent: true });
+    }
+    toast("Removed the app from the Mac install queue.", "info", 3000);
+  } catch (error) {
+    showError(error, "MacRunner could not remove the queue item.");
+  } finally {
+    setBusy(`queue-remove:${itemId}`, false);
+    refreshInstallQueueDom(true);
+  }
+}
+
 /* ---------- App cards ---------- */
 
 function renderAppActions(app) {
@@ -2137,6 +2411,17 @@ function renderAppActions(app) {
   const launching = isBusy(`launch:${app.id}`);
   const quitting = isBusy(`quit:${app.id}`);
   const removing = isBusy(`remove:${app.id}`);
+  const queueBusy = isBusy(`queue:${app.id}`);
+  const queueItems = state.installQueue?.items || [];
+  const queued = queueItems.find((item) => item.app_id === app.id && (item.status === "waiting" || item.status === "running"));
+  const queueDisabled = queueBusy || Boolean(queued) || compat.blocked;
+  const queueLabel = queueBusy
+    ? `<span class="spinner"></span>Adding…`
+    : queued
+      ? `${icon(queued.status === "running" ? "refresh" : "check")}${queued.status === "running" ? "Installing…" : "Queued"}`
+      : `${icon("install")}Install on Mac`;
+  const queueTitle = compat.blocked ? compat.message : queued ? "This app is already in the Mac install queue" : "Add this app to the Mac install queue";
+  const queueButton = `<button class="btn btn-ghost btn-sm" type="button" data-action="queue-install" data-app-id="${esc(app.id)}" ${queueDisabled ? "disabled" : ""} title="${esc(queueTitle)}">${queueLabel}</button>`;
   const details = `<button class="btn btn-ghost btn-sm" type="button" data-action="detail" data-app-id="${esc(app.id)}">Details</button>`;
   const trash = `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove" data-app-id="${esc(app.id)}" aria-label="Remove ${esc(app.name)}" title="Remove from library" ${removing ? "disabled" : ""}>${removing ? `<span class="spinner"></span>` : icon("trash")}</button>`;
   if (app.running) {
@@ -2145,14 +2430,16 @@ function renderAppActions(app) {
   const disabled = launching || compat.blocked;
   const label = launching ? `<span class="spinner"></span>Opening…` : compat.blocked ? esc(compat.short || "Not compatible") : `${icon("play")}Launch`;
   const title = compat.blocked ? compat.message : app.running ? "Quit the app on the Mac" : "Copy to the Mac if needed, then open";
-  return `<button class="btn btn-primary btn-sm" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${label}</button>${details}${trash}`;
+  return `<button class="btn btn-primary btn-sm" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${label}</button>${queueButton}${details}${trash}`;
 }
 
 function appCardSignature(app) {
   const runtime = state.overview?.runtime;
+  const queued = (state.installQueue?.items || []).find((item) => item.app_id === app.id && (item.status === "waiting" || item.status === "running"));
   return JSON.stringify([
     app.running, app.version, app.category, app.architectures, app.size_bytes, app.min_macos, app.updated_at, app.icon_file,
     runtime?.online, runtime?.macos?.arch, runtime?.macos?.version, isBusy(`launch:${app.id}`), isBusy(`quit:${app.id}`), isBusy(`remove:${app.id}`),
+    isBusy(`queue:${app.id}`), queued?.id, queued?.status,
   ]);
 }
 
@@ -2396,6 +2683,7 @@ function libraryPageHtml() {
       </select>
       <span class="toolbar-count" id="library-count">${total ? `${apps.length} of ${total} app${total === 1 ? "" : "s"}` : "No apps yet"}</span>
     </div>
+    <div class="library-queue" data-queue-host="library"></div>
     <div id="library-grid-wrap">${libraryGridHtml()}</div>`;
 }
 
@@ -2871,10 +3159,13 @@ function runtimePageHtml() {
     <div class="runtime-layout">
       <div class="runtime-main-col">
         <div id="runtime-setup-host"></div>
+        <div id="runtime-preflight-host"></div>
+        <div data-queue-host="runtime"></div>
         <div id="runtime-backups-host"></div>
         <div id="runtime-disk-host"></div>
         <div id="runtime-transfer-host"></div>
         <div id="runtime-storage-host"></div>
+        <div id="runtime-bundle-host"></div>
         <div id="runtime-form-host">${runtimeFormHtml()}</div>
       </div>
       <aside class="runtime-side" aria-label="Runtime status">
@@ -3094,18 +3385,26 @@ function renderRoute({ preserveFocus = false } = {}) {
     refreshOverviewChecks();
   } else if (state.route === "library") {
     page.innerHTML = libraryPageHtml();
+    refreshInstallQueueDom(true);
+    loadInstallQueue({ silent: true });
   } else if (state.route === "runtime") {
     page.innerHTML = runtimePageHtml();
     refreshRuntimeSetupCard(true);
+    refreshPreflightDom(true);
+    refreshInstallQueueDom(true);
     refreshBackupsDom(true);
     refreshDiskDom(true);
     refreshTransferDom(true);
     refreshStorageDom(true);
+    refreshBundlePreviewDom(true);
     refreshRuntimeLivePanel(true);
+    loadPreflight({ silent: true });
+    loadInstallQueue({ silent: true });
     loadSshKey();
     loadBackups({ silent: true });
     loadDisk({ silent: true });
     loadStorage({ silent: true });
+    loadBundlePreview({ silent: true });
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -3127,6 +3426,7 @@ function syncLive() {
     refreshOverviewChecks();
     syncAppCards(document.getElementById("overview-apps") || document);
   } else if (state.route === "library") {
+    refreshInstallQueueDom();
     syncAppCards(document.getElementById("library-grid-wrap") || document);
     const count = document.getElementById("library-count");
     if (count) {
@@ -3136,11 +3436,14 @@ function syncLive() {
     }
   } else if (state.route === "runtime") {
     refreshRuntimeSetupCard(false);
+    refreshPreflightDom();
+    refreshInstallQueueDom();
     refreshRuntimeLivePanel(false);
     refreshBackupsDom();
     refreshDiskDom();
     refreshTransferDom();
     refreshStorageDom();
+    refreshBundlePreviewDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -5050,6 +5353,21 @@ async function handleDocumentClick(event) {
     case "copy-diagnostics":
       copyDiagnostics();
       break;
+    case "run-preflight":
+      runPreflight();
+      break;
+    case "refresh-bundle-preview":
+      loadBundlePreview();
+      break;
+    case "queue-install":
+      queueInstallApp(appId);
+      break;
+    case "refresh-queue":
+      loadInstallQueue();
+      break;
+    case "remove-queue-item":
+      removeQueueItem(actionEl.dataset.itemId);
+      break;
     case "create-ssh-key":
       createSshKey();
       break;
@@ -5354,6 +5672,16 @@ function handleHashChange() {
 
 /* ---------- Polling and boot ---------- */
 
+async function pollQueue() {
+  if (document.hidden) return;
+  if (state.route === "runtime" || state.route === "library" || state.installQueue.active) {
+    await loadInstallQueue({ silent: true });
+  }
+  if (state.route === "runtime" && state.installQueue.active) {
+    await loadPreflight({ silent: true });
+  }
+}
+
 let pollInFlight = false;
 
 async function poll() {
@@ -5384,8 +5712,10 @@ async function boot() {
   await loadVmSetup({ silent: true });
   state.loading = false;
   renderRoute();
+  await loadInstallQueue({ silent: true });
   await maybeAutoConnectDisplay();
   window.setInterval(poll, 6000);
+  window.setInterval(pollQueue, 1200);
   window.setTimeout(() => loadDoctor({ quiet: true }), 200);
 }
 

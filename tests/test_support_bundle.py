@@ -18,6 +18,7 @@ from macrunner.support import (
     build_setup_log,
     build_support_bundle,
     redact_text,
+    support_bundle_entries,
     trim_log_text,
 )
 
@@ -164,6 +165,7 @@ class SupportBundleTests(unittest.TestCase):
             names = set(archive.namelist())
             self.assertIn("README.txt", names)
             self.assertIn("diagnostics.json", names)
+            self.assertIn("preflight.json", names)
             self.assertIn("logs/setup.log", names)
             self.assertIn("logs/vm.log", names)
             self.assertIn("logs/launch.log", names)
@@ -267,7 +269,31 @@ class SupportBundleTests(unittest.TestCase):
             readme = archive.read("README.txt").decode("utf-8")
             self.assertIn("2026-12-24T00:00:00Z", readme)
             self.assertIn("Redacted: yes", readme)
+            self.assertIn("preflight.json", readme)
             self.assertRegex(readme, re.compile(r"logs/installs/"))
+            placeholder = json.loads(archive.read("preflight.json").decode("utf-8"))
+            self.assertIsNone(placeholder["ok"])
+            self.assertIn("No Mac connection preflight has run yet.", placeholder["note"])
+
+    def test_support_bundle_entries_lists_paths_and_sizes(self):
+        raw, _filename = build_support_bundle(
+            diagnostics={"vm_setup": {}},
+            setup_log="setup text",
+            vm_log="vm text",
+            launch_log="launch text",
+            install_logs=[("install.log", "install text")],
+        )
+        entries = support_bundle_entries(raw)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            expected = [
+                {"path": info.filename, "size_bytes": int(info.file_size)}
+                for info in archive.infolist()
+            ]
+        self.assertEqual(entries, expected)
+        paths = [entry["path"] for entry in entries]
+        for path in ("README.txt", "diagnostics.json", "preflight.json", "logs/setup.log", "logs/vm.log", "logs/launch.log", "logs/installs/install.log"):
+            self.assertIn(path, paths)
+        self.assertTrue(all(isinstance(entry["size_bytes"], int) and entry["size_bytes"] > 0 for entry in entries))
 
 
 if __name__ == "__main__":
