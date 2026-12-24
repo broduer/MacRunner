@@ -2885,7 +2885,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
           <li><strong>DMG with an .app bundle</strong> is best. The original DMG is kept and installed on the Mac, preserving signatures, icons, and symbolic links.</li>
           <li><strong>ZIP with an .app bundle</strong> works for simple apps. Symbolic links may not survive extraction on Windows; the original DMG is safer for complex apps.</li>
           <li><strong>.app folders</strong> can be uploaded from this PC. Executable bits are restored from Mach-O headers during upload, but browser folder uploads cannot carry every macOS metadata detail.</li>
-          <li><strong>DMGs that contain only a .pkg installer</strong> are not supported. Use the app's DMG or ZIP build instead.</li>
+          <li><strong>DMGs that contain only a .pkg installer</strong> show a guided path. Use a ZIP or .app build, or copy the DMG to the Mac, run the .pkg inside macOS, then add the installed .app folder here.</li>
         </ul>
       </article>
     </section>
