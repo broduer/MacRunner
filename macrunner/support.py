@@ -238,7 +238,7 @@ def build_support_bundle(
         "  diagnostics.json - redacted diagnostic report\n"
         "  preflight.json - latest Mac connection preflight result\n"
         "  preflight_history.json - recent Readiness reports, newest first (up to 5; [] when none yet)\n"
-        "  clipboard_status.json - last clipboard panel result\n"
+        "  clipboard_status.json - every clipboard panel state and change time, with the panel line at bundle time\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
         "  logs/launch.log - app launch log\n"

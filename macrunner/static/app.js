@@ -2333,7 +2333,7 @@ function preflightCardHtml() {
       ${preflightResultHtml()}
       ${preflightAllAppsHistoryHtml()}
       ${preflightHistoryHtml()}
-      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last three All apps runs in <code>all_apps_history.json</code> and the last five reports in <code>preflight_history.json</code>. The latest report, the history files, and the last clipboard status are saved in the support bundle.</p>
+      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last three All apps runs in <code>all_apps_history.json</code> and the last five reports in <code>preflight_history.json</code>. The latest report, <code>preflight_history.json</code>, and <code>clipboard_status.json</code> are saved in the support bundle.</p>
     </section>`;
 }
 
