@@ -42,6 +42,7 @@ COMMANDS = (
     "doctor",
     "diagnostics",
     "preflight",
+    "verify-windows",
     "support-bundle",
     "runtime",
     "vm",
@@ -555,6 +556,28 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             summary = result.get("summary") or {}
             print(f"{summary.get('passed', 0)} checks passed, {summary.get('failed', 0)} failed.")
         return 0 if result.get("ok") else 1
+    finally:
+        context.close()
+
+
+def cmd_verify_windows(args: argparse.Namespace) -> int:
+    context = _context()
+    try:
+        config: dict[str, Any] | None = None
+        config_error = ""
+        try:
+            config = context.config_store.load()
+        except Exception as exc:
+            config_error = str(exc) or "MacRunner could not read its settings."
+        checks = startup.verify_windows_install(
+            registry=startup.default_registry(),
+            install_dir=getattr(args, "install_dir", None),
+            config=config,
+            config_error=config_error,
+        )
+        for check in checks:
+            print(check["line"])
+        return 0 if all(check.get("ok") for check in checks) else 1
     finally:
         context.close()
 
@@ -1165,6 +1188,14 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("app", nargs="?", help="Optional app id, name, or bundle id to check against the Mac")
     preflight.add_argument("--json", action="store_true", help="Print the preflight result as JSON")
     preflight.set_defaults(func=cmd_preflight)
+
+    verify_windows = sub.add_parser(
+        "verify-windows", help="Check the Windows Run key, install folder, and tray start flag"
+    )
+    verify_windows.add_argument(
+        "--install-dir", default=None, help="MacRunner install folder (default: this install folder)"
+    )
+    verify_windows.set_defaults(func=cmd_verify_windows)
 
     support_bundle = sub.add_parser(
         "support-bundle", help="Save one redacted ZIP with diagnostics, setup, VM, launch, and install logs"

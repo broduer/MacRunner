@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from macrunner import startup, tray
+from macrunner import cli, startup, tray
+from macrunner.config import ConfigStore
 from macrunner.util import AppError
 
 try:
@@ -336,6 +341,206 @@ class TrayHelperTests(unittest.TestCase):
         with self.assertRaises(AppError) as ctx:
             instance.start()
         self.assertEqual(ctx.exception.code, "tray_unsupported")
+
+
+class VerifyWindowsInstallTests(unittest.TestCase):
+    def _make_install(self, root: Path, *, python_exe: str | None = None) -> str:
+        (root / "bin").mkdir(parents=True)
+        (root / "macrunner").mkdir()
+        (root / "MacRunner.pyw").write_text("", encoding="utf-8")
+        (root / "bin" / "macrunner_cli.py").write_text("", encoding="utf-8")
+        (root / "bin" / "macrunner.cmd").write_text("@echo off\r\n", encoding="utf-8")
+        (root / "macrunner" / "__init__.py").write_text("", encoding="utf-8")
+        executable = python_exe or str(root / "python.exe")
+        marker = {
+            "install_dir": str(root),
+            "python_exe": executable,
+            "version": "1.0.0",
+        }
+        (root / ".macrunner-install").write_text(json.dumps(marker), encoding="utf-8")
+        return executable
+
+    def _run_cli(self, home: Path, root: Path, registry: FakeStartupRegistry) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"MACRUNNER_HOME": str(home)}), mock.patch(
+            "macrunner.startup.default_registry", return_value=registry
+        ), redirect_stdout(out):
+            code = cli.main(["verify-windows", "--install-dir", str(root)])
+        return code, out.getvalue()
+
+    def test_verify_windows_install_passes_all_checks_and_only_reads_the_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MacRunner"
+            executable = self._make_install(root)
+            command = startup.build_tray_command(install_dir=root, executable=executable)
+            registry = FakeStartupRegistry(value=command)
+
+            checks = startup.verify_windows_install(
+                registry=registry,
+                install_dir=root,
+                config={"runtime": {"start_at_sign_in": True}},
+            )
+
+            self.assertEqual([check["id"] for check in checks], ["run_key", "install_folder", "tray_start_flag"])
+            self.assertTrue(all(check["ok"] for check in checks))
+            self.assertEqual(registry.calls, ["read"])
+            self.assertEqual(checks[0]["line"], f"PASS Run key: MacRunner is set to start from {root}.")
+            self.assertEqual(checks[1]["line"], f"PASS Install folder: {root} has the MacRunner program files.")
+            self.assertIn("uses --tray --no-browser", checks[2]["line"])
+
+    def test_verify_windows_reports_a_missing_or_stale_run_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MacRunner"
+            executable = self._make_install(root)
+            command = startup.build_tray_command(install_dir=root, executable=executable)
+            config = {"runtime": {"start_at_sign_in": True}}
+
+            missing = startup.verify_windows_install(
+                registry=FakeStartupRegistry(), install_dir=root, config=config
+            )
+            self.assertFalse(missing[0]["ok"])
+            self.assertIn("missing from the Windows Run key", missing[0]["line"])
+            self.assertFalse(missing[2]["ok"])
+            self.assertTrue(missing[1]["ok"])
+
+            stale = startup.verify_windows_install(
+                registry=FakeStartupRegistry(value='"C:\\Old\\MacRunner.pyw" serve'),
+                install_dir=root,
+                config=config,
+            )
+            self.assertFalse(stale[0]["ok"])
+            self.assertIn("does not match this install folder", stale[0]["line"])
+            self.assertFalse(stale[2]["ok"])
+            self.assertIn("does not use --tray --no-browser", stale[2]["line"])
+
+            read_error = startup.verify_windows_install(
+                registry=FakeStartupRegistry(read_error=OSError("access denied")),
+                install_dir=root,
+                config=config,
+            )
+            self.assertFalse(read_error[0]["ok"])
+            self.assertIn("could not read the Windows Run key: access denied", read_error[0]["line"])
+            self.assertFalse(read_error[2]["ok"])
+
+            unsupported = FakeStartupRegistry(supported=False)
+            unsupported_checks = startup.verify_windows_install(
+                registry=unsupported, install_dir=root, config=config
+            )
+            self.assertFalse(unsupported_checks[0]["ok"])
+            self.assertFalse(unsupported_checks[2]["ok"])
+            self.assertIn("needs Windows", unsupported_checks[0]["line"])
+            self.assertEqual(unsupported.calls, [])
+            self.assertTrue(command.endswith(" serve --tray --no-browser"))
+
+    def test_verify_windows_reports_a_bad_install_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "MacRunner"
+            executable = self._make_install(root)
+            (root / "bin" / "macrunner_cli.py").unlink()
+            registry = FakeStartupRegistry(
+                value=startup.build_tray_command(install_dir=root, executable=executable)
+            )
+            checks = startup.verify_windows_install(
+                registry=registry,
+                install_dir=root,
+                config={"runtime": {"start_at_sign_in": True}},
+            )
+            self.assertTrue(checks[0]["ok"])
+            self.assertFalse(checks[1]["ok"])
+            self.assertIn("missing MacRunner files: bin/macrunner_cli.py", checks[1]["line"])
+            self.assertTrue(checks[2]["ok"])
+
+            missing = startup.verify_windows_install(
+                registry=registry,
+                install_dir=Path(tmp) / "missing",
+                config={"runtime": {"start_at_sign_in": True}},
+            )
+            self.assertFalse(missing[1]["ok"])
+            self.assertIn("does not exist", missing[1]["line"])
+
+            (root / "bin" / "macrunner_cli.py").write_text("", encoding="utf-8")
+            (root / ".macrunner-install").write_text("{bad json", encoding="utf-8")
+            bad_marker = startup.verify_windows_install(
+                registry=registry,
+                install_dir=root,
+                config={"runtime": {"start_at_sign_in": True}},
+            )
+            self.assertFalse(bad_marker[1]["ok"])
+            self.assertIn("install marker is not valid", bad_marker[1]["line"])
+
+    def test_verify_windows_accepts_a_relative_install_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            registry = FakeStartupRegistry(
+                value=startup.build_tray_command(install_dir=root, executable=executable)
+            )
+            previous = os.getcwd()
+            os.chdir(base)
+            try:
+                self.assertEqual(startup.resolve_install_dir("MacRunner"), root.resolve())
+                checks = startup.verify_windows_install(
+                    registry=registry,
+                    install_dir="MacRunner",
+                    config={"runtime": {"start_at_sign_in": True}},
+                )
+            finally:
+                os.chdir(previous)
+            self.assertTrue(all(check["ok"] for check in checks), checks)
+            self.assertIn(f"from {root.resolve()}", checks[0]["line"])
+            self.assertEqual(registry.calls, ["read"])
+
+    def test_cli_verify_windows_prints_one_line_per_check_and_exit_code(self):
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["verify-windows", "--install-dir", "C:\\Apps\\MacRunner"])
+        self.assertEqual(parsed.func.__name__, "cmd_verify_windows")
+        self.assertEqual(parsed.install_dir, "C:\\Apps\\MacRunner")
+        self.assertIn("verify-windows", cli.COMMANDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            root = base / "MacRunner"
+            executable = self._make_install(root)
+            command = startup.build_tray_command(install_dir=root, executable=executable)
+            store = ConfigStore(home)
+            store.update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry(value=command)
+
+            code, output = self._run_cli(home, root, registry)
+            self.assertEqual(code, 0)
+            lines = output.splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(all(line.startswith("PASS ") for line in lines))
+            self.assertEqual(registry.calls, ["read"])
+
+            store.update({"runtime": {"start_at_sign_in": False}})
+            code, output = self._run_cli(home, root, registry)
+            self.assertEqual(code, 1)
+            lines = output.splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[0].startswith("PASS Run key:"))
+            self.assertTrue(lines[1].startswith("PASS Install folder:"))
+            self.assertIn("FAIL Tray start flag:", lines[2])
+            self.assertIn("sign-in setting is off", lines[2])
+
+            fake_context = mock.Mock()
+            fake_context.config_store.load.side_effect = RuntimeError("settings file could not be read")
+            out = io.StringIO()
+            with mock.patch("macrunner.cli._context", return_value=fake_context), mock.patch(
+                "macrunner.startup.default_registry", return_value=registry
+            ), redirect_stdout(out):
+                code = cli.main(["verify-windows", "--install-dir", str(root)])
+            self.assertEqual(code, 1)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[0].startswith("PASS Run key:"))
+            self.assertTrue(lines[1].startswith("PASS Install folder:"))
+            self.assertIn("FAIL Tray start flag:", lines[2])
+            self.assertIn("could not read its settings: settings file could not be read", lines[2])
+            fake_context.close.assert_called_once()
 
 
 if __name__ == "__main__":
