@@ -145,6 +145,14 @@ In local VM mode, **Launch** (or `macrunner launch <app>`) starts the macOS VM w
 
 Launch waits up to 180 seconds for SSH after the VM starts. It stops early when SSH login is rejected or when the VM stops before SSH is ready. If SSH does not answer in time, Launch shows a message about Remote Login and the SSH user and key in Runtime settings. A VM that is already running waits for SSH in the same way. Remote Mac mode still needs the Mac to be online; Launch does not start a remote Mac.
 
+## Clipboard in the Mac display
+
+Open the display and click **Clipboard** in the display toolbar. Paste a command, password, or license key into the text box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). MacRunner copies the text to the Mac clipboard through SSH, so long text and special characters arrive unchanged. Then press Command+V in macOS.
+
+Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters.
+
+If SSH is not ready or `pbcopy` fails, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. If the text does not paste, wait until SSH is online and try again. The API serves `POST /api/display/clipboard` with `{"text": "..."}`.
+
 ## Mac connection preflight
 
 Click **Check Mac connection** in the **Mac connection preflight** card on the Runtime page. You can also run `macrunner preflight [app] [--json]`. Each check prints one plain line with `PASS` or `FAIL` and a clear reason:
@@ -311,7 +319,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard copy over SSH and its VNC fallback, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
