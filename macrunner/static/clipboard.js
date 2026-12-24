@@ -32,6 +32,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     displayText: null,
     refreshedText: null,
     refresh: { lastSuccessAt: 0, lastError: "" },
+    paused: false,
     historyEnabled: loadHistoryPreference(),
     history: [],
     historySelected: -1,
@@ -86,6 +87,20 @@ export function createClipboardController({ api, icon, toast, showError, getConn
 
   function refreshStatus(now = Date.now()) {
     const refresh = clipboard.refresh;
+    if (clipboard.paused) {
+      if (refresh.lastError) {
+        const reason = refresh.lastError.trim().replace(/[.]+$/, "");
+        const lastGood = refresh.lastSuccessAt
+          ? ` Last good refresh ${formatRefreshAge(now - refresh.lastSuccessAt)}.`
+          : "";
+        return { state: "paused", text: `Refresh paused. Refresh failed: ${reason}.${lastGood}` };
+      }
+      if (!refresh.lastSuccessAt) {
+        return { state: "paused", text: "Refresh paused. Mac clipboard has not refreshed yet." };
+      }
+      const ageMs = Math.max(0, now - refresh.lastSuccessAt);
+      return { state: "paused", text: `Refresh paused. Last refreshed ${formatRefreshAge(ageMs)}.` };
+    }
     if (refresh.lastError) {
       const reason = refresh.lastError.trim().replace(/[.]+$/, "");
       const lastGood = refresh.lastSuccessAt
@@ -250,7 +265,13 @@ export function createClipboardController({ api, icon, toast, showError, getConn
             </div>
             <button class="btn btn-on-dark btn-icon btn-sm" type="button" data-action="close-vnc-clipboard" aria-label="Close clipboard panel" title="Close clipboard">${icon("x")}</button>
           </div>
-          <p class="vnc-clipboard-refresh" id="vnc-clipboard-refresh" role="status" aria-live="polite" data-refresh-state="idle">Mac clipboard has not refreshed yet.</p>
+          <div class="vnc-clipboard-refresh-row">
+            <p class="vnc-clipboard-refresh" id="vnc-clipboard-refresh" role="status" aria-live="polite" data-refresh-state="idle">Mac clipboard has not refreshed yet.</p>
+            <div class="vnc-clipboard-refresh-actions">
+              <button class="btn btn-on-dark btn-sm" type="button" data-action="toggle-clipboard-refresh-pause" aria-pressed="false">${icon("stop")}Pause refresh</button>
+              <button class="btn btn-on-dark btn-sm" type="button" data-action="refresh-clipboard-now">${icon("refresh")}Refresh now</button>
+            </div>
+          </div>
           <textarea class="vnc-clipboard-text" id="vnc-clipboard-text" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Paste or type text here." aria-label="Clipboard text"></textarea>
           <div class="vnc-clipboard-actions">
             <span class="vnc-clipboard-status" id="vnc-clipboard-status" role="status" aria-live="polite"></span>
@@ -303,6 +324,16 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       send.disabled = busy;
       send.innerHTML = clipboard.busy === "send" ? `<span class="spinner"></span>Sending…` : `${icon("arrow")}Send to Mac`;
     }
+    const pause = document.querySelector('[data-action="toggle-clipboard-refresh-pause"]');
+    if (pause) {
+      pause.setAttribute("aria-pressed", String(Boolean(clipboard.paused)));
+      pause.innerHTML = clipboard.paused ? `${icon("play")}Resume refresh` : `${icon("stop")}Pause refresh`;
+    }
+    const refreshNow = document.querySelector('[data-action="refresh-clipboard-now"]');
+    if (refreshNow) {
+      refreshNow.disabled = busy;
+      refreshNow.innerHTML = clipboard.busy === "refresh" ? `<span class="spinner"></span>Refreshing…` : `${icon("refresh")}Refresh now`;
+    }
     renderHistory();
     updateRefreshStatus();
   }
@@ -316,7 +347,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   }
 
   function scheduleRefresh(generation) {
-    if (generation !== refreshGeneration) return;
+    if (clipboard.paused || generation !== refreshGeneration) return;
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = 0;
@@ -325,7 +356,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   }
 
   async function refreshOnce(generation) {
-    if (generation !== refreshGeneration) return;
+    if (clipboard.paused || generation !== refreshGeneration) return;
     if (clipboard.busy) {
       scheduleRefresh(generation);
       return;
@@ -354,12 +385,62 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       }
       // Keep the last good clipboard text. The next refresh tries again.
     } finally {
-      if (isCurrent()) scheduleRefresh(generation);
+      if (!clipboard.paused && isCurrent()) scheduleRefresh(generation);
+    }
+  }
+
+  function setPaused(paused) {
+    const next = Boolean(paused);
+    if (clipboard.paused === next) return;
+    clipboard.paused = next;
+    if (next) {
+      stopRefresh();
+      updateUi();
+      return;
+    }
+    updateUi();
+    refreshOnce(refreshGeneration);
+  }
+
+  async function refreshClipboardNow() {
+    if (clipboard.busy) return;
+    const connection = getConnection().rfb;
+    if (!connection || getConnection().status !== "connected") return;
+    clipboard.busy = "refresh";
+    updateUi();
+    const token = ++readSequence;
+    const isCurrent = () => getConnection().rfb === connection;
+    try {
+      const data = await api("/api/display/clipboard");
+      if (!isCurrent() || token !== readSequence) return;
+      const text = typeof data?.text === "string" ? data.text : "";
+      const problem = incomingProblem(text);
+      if (problem) {
+        markRefreshFailure(problem);
+        setStatus(problem, "error");
+        return;
+      }
+      clipboard.refreshedText = text;
+      syncClipboardCacheDataset();
+      markRefreshSuccess();
+      setStatus("Mac clipboard refreshed.", "success");
+    } catch (error) {
+      if (!isCurrent() || token !== readSequence) return;
+      const message = error?.message || "MacRunner could not refresh the Mac clipboard.";
+      markRefreshFailure(message);
+      setStatus(message, "error");
+    } finally {
+      if (isCurrent()) {
+        clipboard.busy = "";
+        updateUi();
+        if (!clipboard.paused) scheduleRefresh(refreshGeneration);
+      }
     }
   }
 
   function startRefresh() {
     stopRefresh();
+    clipboard.paused = false;
     clipboard.refresh.lastSuccessAt = 0;
     clipboard.refresh.lastError = "";
     updateRefreshStatus();
@@ -561,6 +642,14 @@ export function createClipboardController({ api, icon, toast, showError, getConn
       copyFromMac();
       return true;
     }
+    if (action === "toggle-clipboard-refresh-pause") {
+      setPaused(!clipboard.paused);
+      return true;
+    }
+    if (action === "refresh-clipboard-now") {
+      refreshClipboardNow();
+      return true;
+    }
     if (action === "send-to-mac") {
       sendToMac();
       return true;
@@ -662,6 +751,7 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     clipboard.tone = "";
     clipboard.displayText = null;
     clipboard.refreshedText = null;
+    clipboard.paused = false;
     clipboard.refresh.lastSuccessAt = 0;
     clipboard.refresh.lastError = "";
     clipboard.history = [];

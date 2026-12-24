@@ -1282,6 +1282,132 @@ class BrowserScreenTests(BrowserTestBase):
         self.console_errors.clear()
         self.assert_clean_console()
 
+    def test_display_clipboard_pause_and_resume_refresh(self):
+        self.host.mac_clipboard_text = "first from SSH"
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        pause = self.page.locator('[data-action="toggle-clipboard-refresh-pause"]')
+        refresh_now = self.page.locator('[data-action="refresh-clipboard-now"]')
+        self.assertEqual(pause.inner_text().strip(), "Pause refresh")
+        self.assertEqual(refresh_now.inner_text().strip(), "Refresh now")
+
+        pause.click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'paused'"
+        )
+        self.assertRegex(line.inner_text(), r"^Refresh paused\. Last refreshed (just now|\d+s ago)\.$")
+        self.assertIn("is-paused", line.get_attribute("class"))
+        self.assertEqual(pause.inner_text().strip(), "Resume refresh")
+        self.assertEqual(pause.get_attribute("aria-pressed"), "true")
+        self.page.wait_for_timeout(200)
+        reads = self.host.clipboard_reads
+        self.page.wait_for_timeout(3400)
+        self.assertEqual(self.host.clipboard_reads, reads)
+        self.assertEqual(line.get_attribute("data-refresh-state"), "paused")
+
+        self.page.locator('[data-action="close-vnc-clipboard"]').click()
+        self.page.wait_for_function("() => document.getElementById('vnc-clipboard-panel')?.hidden === true")
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.assertEqual(line.get_attribute("data-refresh-state"), "paused")
+        self.assertIn("Refresh paused.", line.inner_text())
+        self.assertEqual(pause.inner_text().strip(), "Resume refresh")
+        self.assertEqual(pause.get_attribute("aria-pressed"), "true")
+
+        self.host.mac_clipboard_text = "second from SSH"
+        reads = self.host.clipboard_reads
+        pause.click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        self.assertRegex(line.inner_text(), r"^Mac clipboard refreshed (just now|\d+s ago)\.$")
+        self.assertIn("is-fresh", line.get_attribute("class"))
+        self.assertEqual(pause.inner_text().strip(), "Pause refresh")
+        self.assertEqual(pause.get_attribute("aria-pressed"), "false")
+        self.assertGreater(self.host.clipboard_reads, reads)
+        self.page.wait_for_function(
+            "(length) => document.getElementById('vnc-clipboard-panel')?.dataset.displayClipboardLength === String(length)",
+            arg=len("second from SSH"),
+            timeout=5000,
+        )
+        self.assert_clean_console()
+
+    def test_display_clipboard_manual_refresh_works_while_paused(self):
+        self.host.mac_clipboard_text = "before pause"
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        self.page.locator('[data-action="toggle-clipboard-refresh-pause"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'paused'"
+        )
+        new_text = "manual refresh while paused"
+        self.host.mac_clipboard_text = new_text
+        reads = self.host.clipboard_reads
+        self.page.locator('[data-action="refresh-clipboard-now"]').click()
+        self.page.wait_for_function(
+            "(length) => document.getElementById('vnc-clipboard-panel')?.dataset.displayClipboardLength === String(length)",
+            arg=len(new_text),
+            timeout=5000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        self.page.wait_for_function(
+            r"() => /^Refresh paused\. Last refreshed (just now|\d+s ago)\.$/.test(document.getElementById('vnc-clipboard-refresh')?.textContent || '')"
+        )
+        self.assertEqual(line.get_attribute("data-refresh-state"), "paused")
+        self.assertIn("is-paused", line.get_attribute("class"))
+        self.assertGreaterEqual(self.host.clipboard_reads, reads + 1)
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertEqual(status.text_content(), "Mac clipboard refreshed.")
+        self.assertIn("is-success", status.get_attribute("class"))
+        refresh_now = self.page.locator('[data-action="refresh-clipboard-now"]')
+        self.assertFalse(refresh_now.is_disabled())
+        self.assertEqual(refresh_now.inner_text().strip(), "Refresh now")
+        self.assert_clean_console()
+
+    def test_display_clipboard_manual_refresh_failure_shows_failed_status(self):
+        self.host.mac_clipboard_text = "last good text"
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        self.host.clipboard_read_error = RemoteError("SSH login was rejected.")
+        reads = self.host.clipboard_reads
+        self.page.locator('[data-action="refresh-clipboard-now"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'failed'",
+            timeout=5000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        self.assertTrue(line.inner_text().startswith("Refresh failed:"))
+        self.assertIn("SSH login was rejected.", line.inner_text())
+        self.assertIn("is-failed", line.get_attribute("class"))
+        self.assertGreaterEqual(self.host.clipboard_reads, reads + 1)
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertIn("SSH login was rejected.", status.text_content())
+        self.assertIn("is-error", status.get_attribute("class"))
+        self.assertEqual(
+            self.page.locator("#vnc-clipboard-panel").get_attribute("data-display-clipboard-length"),
+            str(len("last good text")),
+        )
+        self.assertFalse(self.page.locator('[data-action="refresh-clipboard-now"]').is_disabled())
+        self.console_errors.clear()
+        self.assert_clean_console()
+
     def test_display_clipboard_shortcut_opens_panel(self):
         self._connect_display()
         self.assertFalse(self.page.locator("#vnc-clipboard-panel").is_visible())
