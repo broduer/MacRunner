@@ -45,9 +45,14 @@ It checks Windows 10/11 64-bit, Python 3.10+, the MacRunner files, 7-Zip, Window
    - It adds **MacRunner** to **Settings → Apps** so you can uninstall it like other apps.
    - It installs `smoke-test.cmd` and `smoke-test.ps1` in the program folder for quick pass/fail checks.
    - It starts MacRunner in the background and opens its private access link in your browser. The link has a random access key for this run.
-3. Useful installer switches: `-NoShortcuts`, `-NoDesktopShortcut`, `-No7Zip`, `-NoPath`, `-NoLaunch`, `-InstallDir <folder>`. Example:
+3. Useful installer switches: `-NoShortcuts`, `-NoDesktopShortcut`, `-No7Zip`, `-NoPath`, `-NoLaunch`, `-NoRegister`, `-InstallDir <folder>`. Example:
    ```
    install.cmd -NoDesktopShortcut -NoLaunch
+   ```
+   To try MacRunner without shortcuts, PATH changes, launch, or a Settings > Apps entry, use a temporary install folder and data folder with `-NoRegister`:
+   ```
+   set "MACRUNNER_HOME=%TEMP%\MacRunnerTestData"
+   install.cmd -InstallDir "%TEMP%\MacRunnerTest" -NoShortcuts -NoPath -NoLaunch -No7Zip -NoRegister
    ```
    Set `MACRUNNER_NO_PAUSE=1` to stop `install.cmd` from waiting for a key press.
 

@@ -241,6 +241,7 @@ The test suite covers the FAT32 writer (with an independent FAT32 reader), the O
 - `macrunner/static/` web interface (`app.js`, `styles.css`, `index.html`) and vendored assets.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.
+- `docs/VERIFICATION.md` checks and results from the real Windows verification run.
 - `tests/` automated tests, including browser UI tests and the fake VNC display.
 
 ## Third-party software

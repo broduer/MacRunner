@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import stat
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -547,6 +549,25 @@ class CliTests(ApiTestBase):
         self.assertTrue(cleanup.clean)
         self.assertEqual(cleanup.ids, ["tools-cache", "stale-tmp"])
         self.assertIn("cleanup", cli.COMMANDS)
+
+    def test_app_context_close_closes_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            context = AppContext(Path(tmp))
+            with mock.patch.object(context.runtime, "close") as runtime_close:
+                context.close()
+            runtime_close.assert_called_once_with()
+
+    def test_doctor_and_diagnostics_close_context(self):
+        report = {"checks": [], "summary": {"ok": 0, "warns": 0, "fails": 0}}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}):
+                with mock.patch.object(AppContext, "close", autospec=True) as close_context:
+                    with mock.patch("macrunner.runtime.RuntimeManager.doctor", return_value=report):
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(cli.main(["doctor", "--json"]), 0)
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(cli.main(["diagnostics"]), 0)
+        self.assertEqual(close_context.call_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

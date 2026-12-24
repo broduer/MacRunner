@@ -311,6 +311,14 @@ class AppContext:
         }
 
 
+    def close(self) -> None:
+        """Stop background helpers started by this context."""
+        try:
+            self.runtime.close()
+        except Exception:
+            pass
+
+
 class MacRunnerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -333,7 +341,7 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
-            self.app.runtime.close()
+            self.app.close()
         except Exception:
             pass
         super().server_close()
@@ -378,7 +386,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
         self.close_connection = True
 
@@ -601,7 +609,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 raise AppError("Method not allowed.", code="method_not_allowed", status=405)
         except AppError as exc:
             self._send_error_json(exc.status, exc.message, exc.code, exc.detail, data=getattr(exc, "data", None))
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception:
             LOG.error("Unhandled request error for %s %s\n%s", method, self.path, traceback.format_exc())
@@ -1087,7 +1095,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 try:
                     shutil.copyfileobj(handle, self.wfile, length=1024 * 1024)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
             self.close_connection = True
 

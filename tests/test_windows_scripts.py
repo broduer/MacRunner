@@ -54,8 +54,10 @@ class WindowsScriptFileTests(unittest.TestCase):
         self.assertIn("macrunner_cli.py", text)
         self.assertIn("tools\\7zip\\7z.exe", text)
         self.assertIn("download a checked copy", text)
+        self.assertIn("[switch]$NoRegister", text)
         self.assertIn("Get-NetTCPConnection", text)
         self.assertIn("Get-NetTCPConnection", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
+        self.assertIn("$scriptDir -ieq $installDir", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
 
     def test_smoke_test_covers_required_checks(self):
         text = (ROOT / "smoke-test.ps1").read_text(encoding="ascii")

@@ -26,6 +26,9 @@ during VM setup if it is missing.
 .PARAMETER NoPath
 Do not add the "macrunner" command to the user PATH.
 
+.PARAMETER NoRegister
+Do not add MacRunner to Windows Settings > Apps. Use for a temporary or test install.
+
 .PARAMETER NoLaunch
 Do not start MacRunner after setup.
 #>
@@ -36,7 +39,8 @@ param(
     [switch]$NoDesktopShortcut,
     [switch]$No7Zip,
     [switch]$NoPath,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$NoRegister
 )
 
 $ErrorActionPreference = "Stop"
@@ -554,6 +558,7 @@ $marker = [ordered]@{
 [IO.File]::WriteAllText((Join-Path $InstallDir ".macrunner-install"), ($marker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MacRunner"
+if (-not $NoRegister) {
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallCommand = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'uninstall.ps1')`""
 $installedBytes = 0
@@ -580,9 +585,21 @@ if (Test-Path -LiteralPath $icon -PathType Leaf) {
     New-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$icon,0" -PropertyType String -Force | Out-Null
 }
 
+}
+
 # 9. Start MacRunner.
 Write-Step "MacRunner $Version is installed"
-Write-Note "Open MacRunner from the Start Menu or the desktop shortcut."
+if (-not $NoShortcuts) {
+    if ($NoDesktopShortcut) {
+        Write-Note "Open MacRunner from the Start Menu shortcut."
+    } else {
+        Write-Note "Open MacRunner from the Start Menu or the desktop shortcut."
+    }
+} elseif (-not $NoLaunch) {
+    Write-Note "MacRunner will start now."
+} else {
+    Write-Note "Start MacRunner with: `"$(Join-Path $InstallDir 'bin\macrunner.cmd')`" serve"
+}
 if ($dataDir -and (Test-Path -LiteralPath $dataDir)) {
     Write-Note "Your existing MacRunner data in $dataDir is kept."
 } else {

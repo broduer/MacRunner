@@ -350,11 +350,13 @@ if (Test-Path -LiteralPath $regPath) {
     Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 6. Program files. If a file is still locked, a short hidden PowerShell
+# 6. Program files. When this script runs from the install folder, a short hidden
 #    command removes the folder after this script exits.
 $removed = $false
 try {
-    Remove-Item -LiteralPath $installDir -Recurse -Force
+    if (-not ($scriptDir -ieq $installDir)) {
+        Remove-Item -LiteralPath $installDir -Recurse -Force
+    }
     $removed = -not (Test-Path -LiteralPath $installDir)
 } catch {
     Write-Verbose "Direct removal failed: $($_.Exception.Message)"
