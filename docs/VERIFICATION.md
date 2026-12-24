@@ -7,6 +7,7 @@ This file records checks that ran on real hardware. It does not replace the auto
 The automated tests use a fake Windows sign-in list and a fake tray object. They do not show a real Win32 tray icon or change a real Run key. Run this checklist on a real Windows PC and record the result and date at the end.
 
 - [ ] **Sign-in item:** in **Runtime → Windows sign-in and tray**, turn on **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MacRunner`. Confirm the value points to the install folder, uses `pythonw.exe`, and includes `--tray --no-browser`. Confirm the tray icon appears as soon as you save. If it does not, restart MacRunner and confirm again.
+- [ ] **Windows install check:** run the `macrunner verify-windows` steps in the next section. Confirm all three lines start with `PASS` and the exit code is 0.
 - [ ] **Sign-in start:** turn on **Start the VM when MacRunner opens** and **Connect the display automatically** in local VM mode. Save, sign out of Windows, and sign in again. Confirm no browser window opens by itself, the MacRunner tray icon appears, and the VM starts. If Explorer is not ready yet, confirm the tray icon appears after the desktop loads.
 - [ ] **Tray open and browser close:** click or double-click the tray icon (or right-click and choose **Open MacRunner**). Confirm only one browser tab opens with the access link, Overview loads, and the display connects when auto-connect is on. Close the browser. Confirm the tray icon stays, the server still answers, and the VM keeps running. Open MacRunner again from the tray.
 - [ ] **Tray exit:** right-click the tray icon and choose **Exit MacRunner**. Confirm the tray icon disappears, the server stops, and the VM stops cleanly when **Stop the VM when MacRunner exits** is on. Repeat with that option off and confirm the VM keeps running.
@@ -19,14 +20,81 @@ The automated tests use a fake Windows sign-in list and a fake tray object. They
 | --- | --- | --- | --- | --- |
 |  |  |  |  |  |
 
+## Windows install check (`verify-windows`)
+
+The automated tests use a fake Windows Run key and a temporary install folder. They do not touch a real registry key. Run these steps on a real Windows PC and paste the output into the record below.
+
+Before you start, install MacRunner with `install.cmd`. Open MacRunner and go to **Runtime → Windows sign-in and tray**. Turn on **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Confirm the tray icon appears.
+
+1. Open a new PowerShell window. Run:
+
+   ```powershell
+   macrunner verify-windows
+   Write-Output "Exit code: $LASTEXITCODE"
+   ```
+
+   If PowerShell cannot find `macrunner`, run the installed copy directly:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\MacRunner\bin\macrunner.cmd" verify-windows
+   Write-Output "Exit code: $LASTEXITCODE"
+   ```
+
+   If MacRunner is installed in another folder, add `--install-dir "D:\Apps\MacRunner"` with your real path. The command reads the Run key, the install folder, and the tray start flag. It changes nothing.
+
+2. Confirm the output has three lines and the exit code is 0:
+
+   ```
+   PASS Run key: MacRunner is set to start from C:\Users\<you>\AppData\Local\Programs\MacRunner.
+   PASS Install folder: C:\Users\<you>\AppData\Local\Programs\MacRunner has the MacRunner program files.
+   PASS Tray start flag: The sign-in setting is on and the Run command uses --tray --no-browser.
+   ```
+
+3. Check the Run key by hand:
+
+   ```powershell
+   reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MacRunner
+   ```
+
+   Confirm the value points to `pythonw.exe` and the `MacRunner.pyw` file in the install folder, and ends with `serve --tray --no-browser`.
+
+4. Failure check. In MacRunner, turn off **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `macrunner verify-windows` again. Confirm the exit code is 1, the Run key line starts with `FAIL Run key:`, and the tray flag line starts with `FAIL Tray start flag:`. Turn the setting back on, save, and confirm the command exits 0 again.
+
+5. Paste this block into the result record:
+
+   ```
+   Command: macrunner verify-windows
+   Output:
+   <paste the three lines here>
+   Exit code: 0
+   Failure check output:
+   <paste the three lines here>
+   Failure check exit code: 1
+   reg query:
+   <paste the reg query output here>
+   Date:
+   Windows version:
+   Result (pass / fail):
+   Notes:
+   ```
+
+### Windows install check result record
+
+| Date | Tester | Windows version | Exit code (on / off) | Output pasted (yes / no) | Result (pass / fail) |
+| --- | --- | --- | --- | --- | --- |
+|  |  |  |  |  |  |
+
 ## Readiness panel and clipboard UI checks
 
 These checks cover the Readiness panel, the copied readiness report, and the clipboard panel controls. The automated browser tests use a fake VNC server and fake Mac host. Run these checks in a real browser against a real Mac.
 
-- [ ] **Readiness panel:** open Runtime and find the **Readiness** panel. Click **Check Mac connection**. Confirm each check has a `PASS` or `FAIL` badge and one short line. Confirm the summary and check lines match `macrunner preflight`.
+- [ ] **Readiness panel:** open Runtime and find the **Readiness** panel. With **All apps (Mac connection checks)** selected, click **Check Mac connection**. Confirm each check has a `PASS` or `FAIL` badge and one short line. Confirm the summary and check lines match `macrunner preflight`.
+- [ ] **App selector:** pick one installed app in **Check for** and click **Check app**. Confirm the macOS version, CPU type, and free disk space lines include the app limits, and the report has an `- App:` line. Pick **All apps** again and confirm the result has no app limit.
+- [ ] **Report history:** run checks for All apps and for at least two apps. Confirm **Recent reports** lists them newest first, up to five, and each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Run six checks and confirm only the last five stay. Click **Copy** on an older row and paste it here. Confirm the copied text matches that row's date, app, target, result, and pass count. Restart MacRunner and confirm the last five rows still show.
 - [ ] **Copied report:** click **Copy report** and paste the text into this file. Confirm it includes the date, target, result, and one checklist line for each check. `PASS` checks use `- [x]` and `FAIL` checks use `- [ ]`.
 - [ ] **Failed check:** with the Mac offline or SSH unavailable, run **Check Mac connection** again. Confirm failed checks show `FAIL` with a reason and **Copy report** includes the failed checks as `- [ ] FAIL`.
 - [ ] **Refresh status:** connect the display and open **Clipboard**. Confirm the status line says **Mac clipboard refreshed** with the time. Make SSH fail and wait for the next refresh. Confirm the line says **Refresh failed** and gives the reason. Restore SSH and confirm it returns to a fresh message. To see the stale state, make one refresh take more than 9 seconds (for example, use a network delay or a slow SSH path) and confirm the line shows the stale message with the last refresh time until the slow refresh finishes.
+- [ ] **Pause, resume, and Refresh now:** in **Clipboard**, click **Pause refresh**. Confirm the status line shows **Refresh paused** and the button says **Resume refresh**. Change the Mac clipboard and wait more than 3 seconds. Confirm the status line does not get a new refresh time. Close and open the panel on the same display connection and confirm it stays paused. Click **Refresh now** and confirm the cached text and status line update at once while paused. Click **Resume refresh** and confirm the button says **Pause refresh** and the 3-second refresh runs again. Make SSH fail, click **Refresh now**, and confirm the status line shows **Refresh failed** with the reason.
 - [ ] **History delete and keyboard:** turn on **Keep recent clipboard history** and add at least three entries. Click an entry's delete button and confirm only that entry is removed. Focus a history entry, press Up and Down to move the selection, Tab to its delete button, press Enter to load the entry, and press Delete to remove the selected entry. Confirm a visible outline stays around the focused entry and its delete button during keyboard navigation.
 
 ### Readiness panel and clipboard UI result record

@@ -121,6 +121,8 @@ The Daily use options apply only to the local macOS VM mode. Auto-start runs onl
 
 The Windows sign-in option is available on Windows only, in local VM mode and Remote Mac mode. With **Start the VM when MacRunner opens** also on, the VM starts at sign-in. MacRunner does not open the browser at sign-in; the tray keeps the server and VM ready. Click the tray icon, or right-click it and choose **Open MacRunner**, to open the page. Right-click and choose **Exit MacRunner** for a clean stop. Turn on **Stop the VM when MacRunner exits** to stop the VM with that exit. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner. If the install folder moves, save the setting again to repair the sign-in command. The uninstaller removes the sign-in value. `macrunner serve --tray` shows the tray icon from a console and skips the browser. On other systems the setting is disabled and `--tray` reports an error.
 
+Run `macrunner verify-windows` on the Windows PC to check the sign-in setup. It reads the Run key, the install folder, and the tray start flag. It prints three plain lines, one for each check, and changes nothing. It exits with code 0 when all three checks pass and with code 1 when one fails. Add `--install-dir PATH` if MacRunner is installed in another folder. The real-PC steps are in `docs/VERIFICATION.md`.
+
 ## VM disk backups
 
 The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle.
@@ -158,6 +160,8 @@ To copy text from the Mac, click **Copy from Mac**. MacRunner reads the Mac clip
 
 A small status line above the box shows when the Mac clipboard last refreshed, such as **Mac clipboard refreshed just now** or **Mac clipboard refreshed 4s ago**. If a refresh is slow or delayed for 9 seconds, it changes to a stale message with the last refresh time. If the last refresh failed, it shows **Refresh failed** and the reason, such as an SSH login error. This shows a stale or broken refresh before you click **Copy from Mac**.
 
+Click **Pause refresh** to stop the 3-second background refresh. The status line shows **Refresh paused** with the last refresh time or the last error. The pause choice stays while the panel is open, including after you close and open the panel on the same display connection. Click **Resume refresh** to start the background refresh again. **Refresh now** reads the Mac clipboard at once, even while paused, and updates the cached text and status line. If **Refresh now** fails, the status line shows **Refresh failed** with the reason. A new display connection clears the pause choice.
+
 Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. Text to send must not be blank. In both directions, the text must not contain a null character or invalid Unicode. The box clears after **Send to Mac** succeeds with SSH and when you close the panel.
 
 To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Each entry has a delete button. Focus a history entry, then press Up or Down to select, Enter to load, and Delete to remove. Tab moves to the selected entry's delete button. A light outline stays around the focused item as you move through the list. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
@@ -168,7 +172,7 @@ The API serves `GET /api/display/clipboard` to read the Mac clipboard. The respo
 
 ## Readiness panel and Mac connection preflight
 
-Click **Check Mac connection** in the **Readiness** panel on the Runtime page. The panel runs the same Mac connection checks as `macrunner preflight [app] [--json]`. Each check shows a `PASS` or `FAIL` badge with one short line and a clear reason. Click **Copy report** to copy plain Markdown text with the date, target, result, and one checklist line per check. You can paste that report into `docs/VERIFICATION.md`. The command prints the same checks as one plain line each:
+In the **Readiness** panel on the Runtime page, use **Check for** to pick **All apps (Mac connection checks)** or one app. Pick one app to include its macOS version, CPU type, and disk space limits. Click **Check Mac connection** for all apps, or **Check app** for one app. The panel runs the same checks as `macrunner preflight [app] [--json]`. Each check shows a `PASS` or `FAIL` badge with one short line and a clear reason. Click **Copy report** to copy plain Markdown text with the date, target, result, and one checklist line per check. You can paste that report into `docs/VERIFICATION.md`. The command prints the same checks as one plain line each:
 
 - **Host reachable:** the Mac host and SSH port answer.
 - **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
@@ -179,7 +183,9 @@ Click **Check Mac connection** in the **Readiness** panel on the Runtime page. T
 - **Clipboard copy (pbcopy):** checks that `pbcopy` is available over SSH. It does not change the Mac clipboard.
 - **Clipboard paste (pbpaste):** checks that `pbpaste` is available and can read the Mac clipboard over SSH.
 
-The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and includes a `report` field with the same Markdown report text. It is included in the support bundle as `preflight.json`. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` runs a new check. The JSON body is optional: `{"app_id": "..."}`.
+The panel keeps the last five reports, newest first. Each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Click **Copy** on any row to copy that report with one click.
+
+The command exits with code 0 when every check passes. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and includes a `report` field with the same Markdown report text. It is included in the support bundle as `preflight.json`. The last five results are saved to `<data folder>/preflight_history.json`, newest first. `GET /api/runtime/preflight` returns the last `result`, the `history` list, and the `apps` list for the selector. `POST /api/runtime/preflight` runs a new check and returns the same fields with the new result. The JSON body is optional: `{"app_id": "..."}`. No `app_id` runs the All apps connection checks.
 
 ## Install queue
 
@@ -259,6 +265,7 @@ python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
 python -m macrunner preflight [app] [--json]
+python -m macrunner verify-windows [--install-dir PATH]
 python -m macrunner support-bundle [-o FILE]
 python -m macrunner runtime status | test | ssh-key [--json]
 python -m macrunner send <file> [--folder NAME] [--json]
@@ -295,6 +302,7 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
 | VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
 | Latest Mac connection preflight result | `%LOCALAPPDATA%\MacRunner\preflight.json` |
+| Last five readiness reports (newest first) | `%LOCALAPPDATA%\MacRunner\preflight_history.json` |
 | Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
@@ -336,7 +344,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh and its fresh, stale, and failed status line, its VNC fallback, clipboard shortcuts, opt-in history with per-entry delete, keyboard navigation, and a visible focus outline, the Readiness panel and its copied report, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh and its fresh, stale, and failed status line, pause and resume, manual refresh success and failure, its VNC fallback, clipboard shortcuts, opt-in history with per-entry delete, keyboard navigation, and a visible focus outline, the Readiness panel, app selector, last-five report history, and copied reports, the Windows Run key, install folder, and tray start flag checks with a fake registry, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

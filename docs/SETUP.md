@@ -185,6 +185,8 @@ Click **Save changes** after you change these options. The Daily use options app
 
 The Windows sign-in option is available on Windows only, in local VM mode and Remote Mac mode. Turn on **Start the VM when MacRunner opens** too if you want the VM to boot at sign-in. MacRunner does not open the browser at sign-in. Open the page from the tray icon when you want it; **Connect the display automatically** then connects the display. Closing the browser does not stop the server or the VM. Right-click the tray icon and choose **Exit MacRunner** to stop them cleanly. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner. If the install folder moves, save the setting again to repair the sign-in command. The uninstaller removes the sign-in value. `macrunner serve --tray` tests the tray from a console and skips the browser. On other systems the setting is disabled and `--tray` reports an error.
 
+Run `macrunner verify-windows [--install-dir PATH]` on the Windows PC to check the sign-in setup. It reads the Run key, the install folder, and the tray start flag. It prints one plain line for each of the three checks and changes nothing. It exits with code 0 when all checks pass and with code 1 when one fails. The exact real-PC steps and the output to paste back are in `docs/VERIFICATION.md`.
+
 ### Let MacRunner manage apps inside macOS
 
 Installing and launching apps in the VM uses SSH into `127.0.0.1:2222`, which QEMU forwards to port 22 in macOS. MacRunner logs in with keys only (no password prompt).
@@ -220,6 +222,8 @@ To copy text from the Mac:
 The box clears after **Send to Mac** succeeds with SSH and when you close the panel. It keeps the text from **Copy from Mac** until you close the panel.
 
 While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it. A status line above the box shows when the Mac clipboard last refreshed. It shows a stale warning with the last refresh time if a refresh is slow or delayed for 9 seconds, and shows **Refresh failed** with the reason when the last refresh failed.
+
+Click **Pause refresh** to stop the 3-second background refresh. The status line then shows **Refresh paused** with the last refresh time or the last error. The pause choice stays while the panel is open, including after you close and open the panel on the same display connection. Click **Resume refresh** to start the background refresh again. **Refresh now** reads the Mac clipboard at once, even while paused. If **Refresh now** fails, the status line shows **Refresh failed** with the reason. A new display connection clears the pause choice.
 
 To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Each entry has a delete button. Focus a history entry, then press Up or Down to select, Enter to load, and Delete to remove. Tab moves to the selected entry's delete button. A light outline stays visible on the focused item. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
 
@@ -277,7 +281,7 @@ Each install attempt writes a persistent plain-text log to `<data folder>/logs/i
 
 ### Readiness panel, Mac connection preflight, and install queue
 
-Use **Check Mac connection** in the **Readiness** panel on the Runtime page. You can also run `macrunner preflight [app] [--json]`. The panel and the command run the same checks. The panel shows one `PASS` or `FAIL` badge and one short line for each check. Click **Copy report** to copy plain Markdown text for `docs/VERIFICATION.md`. MacRunner checks eight things and prints one plain result line for each:
+In the **Readiness** panel on the Runtime page, use **Check for** to pick **All apps (Mac connection checks)** or one app. Pick one app to include its macOS version, CPU type, and disk space limits. Click **Check Mac connection** for all apps, or **Check app** for one app. You can also run `macrunner preflight [app] [--json]`. The panel and the command run the same checks. The panel shows one `PASS` or `FAIL` badge and one short line for each check. Click **Copy report** to copy the latest plain Markdown text for `docs/VERIFICATION.md`. The panel keeps the last five reports, newest first. Each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Click **Copy** on any row to copy that report with one click. MacRunner checks eight things and prints one plain result line for each:
 
 - **Host reachable:** the Mac host and SSH port answer.
 - **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
@@ -286,7 +290,7 @@ Use **Check Mac connection** in the **Readiness** panel on the Runtime page. You
 - **CPU type:** shows the CPU architecture and model.
 - **Applications folder:** checks write access to `~/Applications/MacRunner`.
 
-A failed line gives a clear reason. Checks that need SSH say that they did not run when SSH fails. If you give an app id, name, or bundle id, MacRunner also compares the app with the Mac. It checks the minimum macOS version, supported CPU architectures, and app size. The command exits with code 0 when all checks pass. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. It includes a `report` field with plain Markdown text for `docs/VERIFICATION.md`. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` runs the check again.
+A failed line gives a clear reason. Checks that need SSH say that they did not run when SSH fails. If you give an app id, name, or bundle id, MacRunner also compares the app with the Mac. It checks the minimum macOS version, supported CPU architectures, and app size. The command exits with code 0 when all checks pass. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. It includes a `report` field with plain Markdown text for `docs/VERIFICATION.md`. The last five results are saved to `<data folder>/preflight_history.json`, newest first. `GET /api/runtime/preflight` returns the last `result`, the `history` list, and the `apps` list for the selector. `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` runs the check again and returns the same fields. No `app_id` runs the All apps connection checks.
 
 Open **Library** and click **Install on Mac** on an app card to add apps to the **Mac install queue**. The queue card is on the Library and Runtime pages. Each item shows its order, app name, status (**Waiting**, **Running**, **Done**, or **Failed**), and reason. MacRunner installs one app at a time. It runs the Mac connection preflight with the app before each install starts. If preflight fails, the item becomes **Failed** and shows the failed check reason. You can remove waiting, done, or failed items. You cannot remove the item that is installing now.
 
@@ -355,6 +359,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Auto-start does not start the VM | Check that **Start the VM when MacRunner opens** is on, the mode is **On this PC**, and VM setup is ready. Read the warning in the MacRunner window or `%LOCALAPPDATA%\MacRunner\logs\server.log`. If you start at sign-in, also confirm **Start MacRunner at Windows sign-in and keep it in the tray** is on. |
 | No tray icon after sign-in | Restart MacRunner, or sign out of Windows and sign in again. Confirm **Start MacRunner at Windows sign-in and keep it in the tray** is on. Run `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MacRunner` and check that the command points to this install folder. To test the tray directly, run `macrunner serve --tray --no-browser`. |
 | The sign-in item is still there after you turn the setting off | Save the runtime settings again. If the entry stays, delete the `MacRunner` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` in Registry Editor, or run the uninstaller. |
+| `macrunner verify-windows` fails | Read the three `PASS` or `FAIL` lines. `FAIL Run key` means the sign-in value is missing or points at another folder: turn the sign-in setting off and on, then save. `FAIL Install folder` means the install files are missing: run `install.cmd` again. `FAIL Tray start flag` means the setting is off or the Run command lacks `--tray --no-browser`: save the sign-in setting again. Add `--install-dir PATH` if MacRunner is installed in another folder. |
 | A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then click **Get app from Mac** and choose the installed app (or run `macrunner return-app <App>`). A ZIP or `.app` build from the vendor is faster when available. |
 | Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
 | Launch says SSH did not answer within 180 seconds | Wait for macOS to finish booting, then check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct. Click **Test connection** on the Runtime page. |
@@ -383,6 +388,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
   config.json            settings (Apple OSK, proxy password, and daily-use options)
   server_state.json      running web server PID, port, and current access key
   preflight.json         latest Mac connection preflight result (also in the support bundle)
+  preflight_history.json last five readiness reports, newest first
   install_queue.json     saved Mac install queue and item states
   vm_state.json          PID of a running QEMU process, while it runs
   apps\                  installed app records and icons
