@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any, Protocol
 
-from .util import AppError, RemoteError
+from .util import AppError, RemoteError, atomic_write_json, now_iso, read_json
 
+LOG = logging.getLogger("macrunner.clipboard")
 MAX_CLIPBOARD_CHARS = 64000
+CLIPBOARD_STATUS_FILE = "clipboard_status.json"
 
 
 class ClipboardApiHandler(Protocol):
@@ -37,6 +41,52 @@ def validate_clipboard_result(text: object) -> str:
     return text
 
 
+def clipboard_status_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / CLIPBOARD_STATUS_FILE
+
+
+def last_clipboard_status(data_dir: str | Path) -> dict[str, Any] | None:
+    """Return the last saved clipboard panel status, or None when none was saved yet."""
+    data = read_json(clipboard_status_path(data_dir), None)
+    return dict(data) if isinstance(data, dict) else None
+
+
+def empty_clipboard_status() -> dict[str, Any]:
+    """Return the placeholder saved in the support bundle when no status exists yet."""
+    return {
+        "ok": None,
+        "action": "",
+        "updated_at": "",
+        "characters": 0,
+        "error": "",
+        "note": "No clipboard status has been saved yet.",
+    }
+
+
+def record_clipboard_status(
+    data_dir: str | Path | None,
+    *,
+    action: str,
+    ok: bool,
+    characters: int = 0,
+    error: str = "",
+) -> None:
+    """Save the last clipboard panel result for the support bundle."""
+    if not data_dir:
+        return
+    payload = {
+        "updated_at": now_iso(),
+        "action": str(action or ""),
+        "ok": bool(ok),
+        "characters": max(0, int(characters or 0)),
+        "error": str(error or ""),
+    }
+    try:
+        atomic_write_json(clipboard_status_path(data_dir), payload)
+    except OSError:
+        LOG.warning("MacRunner could not save the last clipboard status.", exc_info=True)
+
+
 def handle_clipboard_api(handler: ClipboardApiHandler, method: str, path: str, app: Any) -> bool:
     """Handle the display clipboard API for the clipboard panel."""
     if path != "/api/display/clipboard":
@@ -45,9 +95,18 @@ def handle_clipboard_api(handler: ClipboardApiHandler, method: str, path: str, a
         try:
             text = validate_clipboard_result(app.runtime.get_host().read_clipboard())
         except ValueError as exc:
-            raise AppError(str(exc), code="bad_request", status=400) from None
+            message = str(exc)
+            record_clipboard_status(getattr(app, "data_dir", None), action="read", ok=False, error=message)
+            raise AppError(message, code="bad_request", status=400) from None
         except RemoteError as exc:
-            raise RemoteError(f"Could not read the clipboard from the Mac. {exc.message}") from None
+            message = f"Could not read the clipboard from the Mac. {exc.message}"
+            record_clipboard_status(getattr(app, "data_dir", None), action="read", ok=False, error=message)
+            raise RemoteError(message) from None
+        except AppError as exc:
+            message = f"Could not read the clipboard from the Mac. {exc.message}"
+            record_clipboard_status(getattr(app, "data_dir", None), action="read", ok=False, error=message)
+            raise AppError(message, code=exc.code, status=exc.status, detail=exc.detail) from exc
+        record_clipboard_status(getattr(app, "data_dir", None), action="read", ok=True, characters=len(text))
         handler._send_json(200, {"ok": True, "text": text, "characters": len(text)})
         return True
     if method == "POST":
@@ -55,11 +114,20 @@ def handle_clipboard_api(handler: ClipboardApiHandler, method: str, path: str, a
         try:
             text = validate_clipboard_text(body.get("text"))
         except ValueError as exc:
-            raise AppError(str(exc), code="bad_request", status=400) from None
+            message = str(exc)
+            record_clipboard_status(getattr(app, "data_dir", None), action="send", ok=False, error=message)
+            raise AppError(message, code="bad_request", status=400) from None
         try:
             app.runtime.get_host().copy_to_clipboard(text)
         except RemoteError as exc:
-            raise RemoteError(f"Could not copy the text to the Mac clipboard. {exc.message}") from None
+            message = f"Could not copy the text to the Mac clipboard. {exc.message}"
+            record_clipboard_status(getattr(app, "data_dir", None), action="send", ok=False, error=message)
+            raise RemoteError(message) from None
+        except AppError as exc:
+            message = f"Could not copy the text to the Mac clipboard. {exc.message}"
+            record_clipboard_status(getattr(app, "data_dir", None), action="send", ok=False, error=message)
+            raise AppError(message, code=exc.code, status=exc.status, detail=exc.detail) from exc
+        record_clipboard_status(getattr(app, "data_dir", None), action="send", ok=True, characters=len(text))
         handler._send_json(200, {"ok": True, "characters": len(text)})
         return True
     return False

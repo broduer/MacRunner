@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -493,3 +494,19 @@ def find_executable(names: list[str], extra: list[Path] | None = None) -> str | 
         if found:
             return found
     return None
+
+
+def open_folder_in_file_manager(path: str | Path) -> None:
+    """Open one folder in the file manager on this PC."""
+    folder = Path(path)
+    if os.name == "nt":
+        try:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise AppError(f"MacRunner could not open the folder: {exc}", code="open_folder_failed", status=500) from None
+        return
+    command = ["open", str(folder)] if sys.platform == "darwin" else ["xdg-open", str(folder)]
+    try:
+        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise AppError(f"MacRunner could not open the folder: {exc}", code="open_folder_failed", status=500) from None

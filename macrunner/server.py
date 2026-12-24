@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, startup
 from .backups import BACKUP_ID_RE, VMBackupManager
-from .clipboard import handle_clipboard_api
+from .clipboard import handle_clipboard_api, last_clipboard_status
 from .config import ConfigError, ConfigStore
 from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
@@ -42,7 +42,17 @@ from .storage import StorageManager
 from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle, support_bundle_entries
 from .transfer import TransferManager
 from .uploads import UploadStore as ResumableUploadStore
-from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
+from .util import (
+    AppError,
+    OperationGate,
+    atomic_write_json,
+    default_data_dir,
+    ensure_dir,
+    now_iso,
+    open_folder_in_file_manager,
+    read_json,
+    safe_relative_path,
+)
 from .websocket import accept_key, bridge_websocket
 
 LOG = logging.getLogger("macrunner.server")
@@ -316,9 +326,19 @@ class AppContext:
             launch_log=self.runtime.launch_log_text(),
             install_logs=install_logs,
             preflight=self.preflight.last_result(),
+            preflight_history=self.preflight.history(),
+            clipboard_status=last_clipboard_status(self.data_dir),
             config=cfg,
             extra_secrets=tuple(secrets),
         )
+
+    def save_support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[Path, Path]:
+        """Save the latest support bundle ZIP in the support folder and return both paths."""
+        data, filename = self.support_bundle(extra_secrets=extra_secrets)
+        folder = ensure_dir(self.data_dir / "support")
+        target = folder / filename
+        target.write_bytes(data)
+        return folder, target
 
     def support_bundle_preview(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
         """Return the file list and sizes shown before the support bundle download."""
@@ -876,6 +896,20 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "POST":
+            if path == "/api/support/bundle/open-folder":
+                folder, target = app.save_support_bundle(extra_secrets=(self.server.access_key,))
+                open_folder_in_file_manager(folder)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "opened": True,
+                        "path": str(folder),
+                        "bundle_path": str(target),
+                        "filename": target.name,
+                    },
+                )
+                return
             if path == "/api/install/begin":
                 body = self._read_json()
                 created = app.uploads.create(body.get("kind", ""), body.get("filename", ""))

@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from urllib.parse import quote, quote_plus
 
 from . import __version__
+from .clipboard import empty_clipboard_status
 from .qemu import OSK_RE
 from .util import now_iso
 
@@ -185,6 +186,8 @@ def build_support_bundle(
     launch_log: str,
     install_logs: Iterable[tuple[str, str]],
     preflight: dict[str, Any] | None = None,
+    preflight_history: list[dict[str, Any]] | None = None,
+    clipboard_status: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
     generated_at: str | None = None,
@@ -213,6 +216,14 @@ def build_support_bundle(
     )
     safe_preflight = _redact_json_value(preflight_payload, config=config, secrets=secrets)
     preflight_text = json.dumps(safe_preflight, indent=2, ensure_ascii=False) + "\n"
+    history_payload = preflight_history if isinstance(preflight_history, list) else []
+    safe_history = _redact_json_value(history_payload, config=config, secrets=secrets)
+    history_text = json.dumps(safe_history, indent=2, ensure_ascii=False) + "\n"
+    clipboard_payload = (
+        clipboard_status if isinstance(clipboard_status, dict) and clipboard_status else empty_clipboard_status()
+    )
+    safe_clipboard = _redact_json_value(clipboard_payload, config=config, secrets=secrets)
+    clipboard_text = json.dumps(safe_clipboard, indent=2, ensure_ascii=False) + "\n"
     setup_text = clean(setup_log) or EMPTY_LOG_TEXT
     vm_text = clean(vm_log) or EMPTY_LOG_TEXT
     launch_text = clean(launch_log) or EMPTY_LOG_TEXT
@@ -223,8 +234,11 @@ def build_support_bundle(
         f"Version: {__version__}\n"
         "Redacted: yes\n\n"
         "Contents:\n"
+        "  manifest.json - list of every file in this bundle with its size in bytes\n"
         "  diagnostics.json - redacted diagnostic report\n"
         "  preflight.json - latest Mac connection preflight result\n"
+        "  preflight_history.json - recent Readiness reports, newest first (up to 5; [] when none yet)\n"
+        "  clipboard_status.json - last clipboard panel result\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
         "  logs/launch.log - app launch log\n"
@@ -238,6 +252,42 @@ def build_support_bundle(
         entry_name = _safe_entry_name(filename_value, used_names)
         install_entries.append((f"logs/installs/{entry_name}", clean(content) or EMPTY_LOG_TEXT))
 
+    payload_files: list[tuple[str, str]] = [
+        ("diagnostics.json", diagnostic_text),
+        ("preflight.json", preflight_text),
+        ("preflight_history.json", history_text),
+        ("clipboard_status.json", clipboard_text),
+        ("logs/setup.log", setup_text),
+        ("logs/vm.log", vm_text),
+        ("logs/launch.log", launch_text),
+        *install_entries,
+    ]
+
+    def manifest_text(manifest_size: int) -> str:
+        entries = [
+            {"path": "README.txt", "size_bytes": len(readme.encode("utf-8"))},
+            {"path": "manifest.json", "size_bytes": manifest_size},
+        ]
+        entries.extend(
+            {"path": entry, "size_bytes": len(text.encode("utf-8"))}
+            for entry, text in payload_files
+        )
+        payload = {
+            "generated_at": created,
+            "file_count": len(entries),
+            "files": entries,
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+    manifest_size = 0
+    for _ in range(12):
+        candidate = manifest_text(manifest_size)
+        actual_size = len(candidate.encode("utf-8"))
+        if actual_size == manifest_size:
+            break
+        manifest_size = actual_size
+    manifest_content = manifest_text(manifest_size)
+
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         def add(entry: str, text: str) -> None:
@@ -247,12 +297,8 @@ def build_support_bundle(
             archive.writestr(info, text.encode("utf-8"))
 
         add("README.txt", readme)
-        add("diagnostics.json", diagnostic_text)
-        add("preflight.json", preflight_text)
-        add("logs/setup.log", setup_text)
-        add("logs/vm.log", vm_text)
-        add("logs/launch.log", launch_text)
-        for entry, text in install_entries:
+        add("manifest.json", manifest_content)
+        for entry, text in payload_files:
             add(entry, text)
     return buffer.getvalue(), archive_name
 

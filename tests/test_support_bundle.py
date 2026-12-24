@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
+from macrunner.clipboard import last_clipboard_status, record_clipboard_status
 from macrunner.server import AppContext
 from macrunner.support import (
     EMPTY_LOG_TEXT,
@@ -246,6 +247,121 @@ class SupportBundleTests(unittest.TestCase):
             names = set(archive.namelist())
             self.assertIn("logs/launch.log", names)
             self.assertNotIn(saved_key.encode("utf-8"), binary.getvalue())
+
+    def test_support_bundle_includes_history_clipboard_status_and_full_manifest(self):
+        history = [
+            {
+                "generated_at": "2026-12-24T02:00:00Z",
+                "ok": False,
+                "summary": {"passed": 8, "failed": 3},
+                "lines": [],
+                "checks": [],
+                "target": {"mode": "remote", "host": "mac.example.test", "port": 22, "user": "tester"},
+                "all_apps": True,
+                "app_summary": {"total": 3, "passed": 0, "failed": 3, "failures": []},
+            },
+            {
+                "generated_at": "2026-12-24T01:00:00Z",
+                "ok": True,
+                "summary": {"passed": 8, "failed": 0},
+                "lines": [],
+                "checks": [],
+                "target": {"mode": "remote", "host": "mac.example.test", "port": 22, "user": "tester"},
+            },
+        ]
+        (self.data_dir / "preflight_history.json").write_text(json.dumps(history), encoding="utf-8")
+        record_clipboard_status(
+            self.data_dir,
+            action="read",
+            ok=False,
+            error="Could not read the clipboard from the Mac. SSH went away.",
+        )
+
+        raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            manifest_bytes = archive.read("manifest.json")
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+            archive_files = [
+                {"path": info.filename, "size_bytes": int(info.file_size)}
+                for info in archive.infolist()
+            ]
+            saved_history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
+            saved_clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+
+        for path in (
+            "README.txt",
+            "manifest.json",
+            "diagnostics.json",
+            "preflight.json",
+            "preflight_history.json",
+            "clipboard_status.json",
+            "logs/setup.log",
+            "logs/vm.log",
+            "logs/launch.log",
+        ):
+            self.assertIn(path, names)
+        self.assertEqual(manifest["file_count"], len(names))
+        self.assertEqual(manifest["files"], archive_files)
+        self.assertEqual([item["path"] for item in manifest["files"]], names)
+        self.assertEqual(manifest["files"][1], {"path": "manifest.json", "size_bytes": len(manifest_bytes)})
+        self.assertTrue(manifest["generated_at"])
+        self.assertEqual(
+            support_bundle_entries(raw),
+            [{"path": info["path"], "size_bytes": info["size_bytes"]} for info in manifest["files"]],
+        )
+        self.assertEqual([item["generated_at"] for item in saved_history], [
+            "2026-12-24T02:00:00Z",
+            "2026-12-24T01:00:00Z",
+        ])
+        self.assertEqual(saved_history[0]["app_summary"]["failed"], 3)
+        self.assertIn("## MacRunner readiness report", saved_history[0]["report"])
+        self.assertEqual(saved_clipboard["action"], "read")
+        self.assertFalse(saved_clipboard["ok"])
+        self.assertEqual(saved_clipboard["characters"], 0)
+        self.assertEqual(saved_clipboard["error"], "Could not read the clipboard from the Mac. SSH went away.")
+        self.assertNotIn("note", saved_clipboard)
+
+    def test_support_bundle_with_no_history_yet_has_empty_history_and_manifest(self):
+        self.assertIsNone(last_clipboard_status(self.data_dir))
+        raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+            self.assertEqual(archive.read("preflight_history.json").decode("utf-8"), "[]\n")
+        self.assertEqual(history, [])
+        self.assertEqual([item["path"] for item in manifest["files"]], names)
+        self.assertEqual(manifest["file_count"], len(names))
+        self.assertIn("preflight_history.json", names)
+        self.assertIn("clipboard_status.json", names)
+        self.assertIn("manifest.json", names)
+        self.assertIsNone(clipboard["ok"])
+        self.assertEqual(clipboard["action"], "")
+        self.assertEqual(clipboard["error"], "")
+        self.assertIn("No clipboard status has been saved yet.", clipboard["note"])
+
+    def test_support_bundle_keeps_only_the_last_clipboard_status(self):
+        record_clipboard_status(self.data_dir, action="read", ok=True, characters=12)
+        first = last_clipboard_status(self.data_dir)
+        self.assertEqual(first["action"], "read")
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["characters"], 12)
+        self.assertEqual(first["error"], "")
+        self.assertTrue(first["updated_at"])
+
+        record_clipboard_status(self.data_dir, action="send", ok=False, error="Could not copy the text to the Mac.")
+        latest = last_clipboard_status(self.data_dir)
+        self.assertEqual(latest["action"], "send")
+        self.assertFalse(latest["ok"])
+        self.assertEqual(latest["characters"], 0)
+        self.assertEqual(latest["error"], "Could not copy the text to the Mac.")
+
+        raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            saved = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+        self.assertEqual(saved, latest)
 
     def test_build_support_bundle_handles_empty_logs_and_duplicate_names(self):
         raw, filename = build_support_bundle(
