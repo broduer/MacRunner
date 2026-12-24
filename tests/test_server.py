@@ -19,10 +19,11 @@ from unittest import mock
 
 from macrunner import cli, provision
 from macrunner.backups import FREE_SPACE_MARGIN, VMBackupManager
+from macrunner.clipboard import MAX_CLIPBOARD_CHARS
 from macrunner.installqueue import InstallQueueManager
 from macrunner.preflight import PREFLIGHT_END, PREFLIGHT_MARKER
 from macrunner.provision import SetupCanceled, VmProvisioner
-from macrunner.remote import MAX_CLIPBOARD_CHARS, CommandResult, RemoteError
+from macrunner.remote import CommandResult, RemoteError
 from macrunner.server import ACCESS_COOKIE, ACCESS_KEY_HEADER, AppContext, host_is_allowed, make_server
 from macrunner.util import AppError, now_iso
 
@@ -119,6 +120,11 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"/api/install/queue", body)
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
+        self.assertIn(b"./clipboard.js", body)
+
+        status, headers, body = self.request("GET", "/static/clipboard.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
         self.assertIn(b"/api/display/clipboard", body)
         self.assertIn(b"Send to Mac", body)
         self.assertIn(b"Paste from PC", body)

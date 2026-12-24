@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from macrunner.remote import MAX_CLIPBOARD_CHARS, CommandResult, MacHost, RemoteError
+from macrunner.clipboard import MAX_CLIPBOARD_CHARS
+from macrunner.remote import CommandResult, MacHost, RemoteError
 
 
 class MacHostClipboardTests(unittest.TestCase):

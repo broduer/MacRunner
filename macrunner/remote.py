@@ -24,7 +24,6 @@ REMOTE_REL_RE = re.compile(r"^\.macrunner/[A-Za-z0-9._/-]{1,120}$")
 FINGERPRINT_RE = re.compile(r"^[a-f0-9]{64}$")
 RUNNING_RE = re.compile(r"Applications/MacRunner/([a-f0-9]{12})/")
 MAX_REMOTE_ERROR = 700
-MAX_CLIPBOARD_CHARS = 64000
 APP_LIST_MARKER = "MACRUNNER_APPS_V1"
 APP_LIST_END = "MACRUNNER_APPS_END"
 MAX_MAC_APPS = 300
@@ -124,21 +123,6 @@ def parse_remote_error(result: CommandResult) -> str:
     if snippets:
         return truncate(" ".join(snippets[-4:]), MAX_REMOTE_ERROR)
     return "The command on the Mac failed."
-
-
-def validate_clipboard_text(text: object) -> str:
-    """Check clipboard text before it goes to the Mac. Raises ValueError with a user message."""
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("Enter text to send to the Mac clipboard.")
-    if "\x00" in text:
-        raise ValueError("The clipboard text has a null character. Remove it and try again.")
-    if len(text) > MAX_CLIPBOARD_CHARS:
-        raise ValueError(f"The clipboard text is too long. Use {MAX_CLIPBOARD_CHARS:,} characters or fewer.")
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError("The clipboard text has invalid characters. Remove them and try again.") from None
-    return text
 
 
 def _valid_mac_app_name(name: str) -> bool:
@@ -299,6 +283,8 @@ class MacHost:
 
     def copy_to_clipboard(self, text: str) -> None:
         """Put plain text on the Mac clipboard with pbcopy."""
+        from .clipboard import validate_clipboard_text
+
         text = validate_clipboard_text(text)
         script = (
             "command -v pbcopy >/dev/null 2>&1 || "

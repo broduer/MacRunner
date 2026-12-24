@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
 from .backups import BACKUP_ID_RE, VMBackupManager
+from .clipboard import handle_clipboard_api
 from .config import ConfigStore, ConfigError
 from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
@@ -34,7 +35,7 @@ from .library import Library, LibraryError
 from .preflight import PreflightManager
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
-from .remote import RemoteError, find_ssh_tool, validate_clipboard_text
+from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
@@ -686,6 +687,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
         app = self.app
+        if handle_clipboard_api(self, method, path, app):
+            return
         if method == "GET":
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "name": "MacRunner", "version": __version__})
@@ -822,18 +825,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "POST":
-            if path == "/api/display/clipboard":
-                body = self._read_json()
-                try:
-                    text = validate_clipboard_text(body.get("text"))
-                except ValueError as exc:
-                    raise AppError(str(exc), code="bad_request", status=400) from None
-                try:
-                    app.runtime.get_host().copy_to_clipboard(text)
-                except RemoteError as exc:
-                    raise RemoteError(f"Could not copy the text to the Mac clipboard. {exc.message}") from None
-                self._send_json(200, {"ok": True, "characters": len(text)})
-                return
             if path == "/api/install/begin":
                 body = self._read_json()
                 created = app.uploads.create(body.get("kind", ""), body.get("filename", ""))

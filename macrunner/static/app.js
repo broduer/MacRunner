@@ -1,4 +1,5 @@
 import RFB from "./vendor/novnc/core/rfb.js";
+import { createClipboardController } from "./clipboard.js";
 
 const ROUTES = ["overview", "library", "runtime", "guide"];
 const ICON_PATHS = {
@@ -85,7 +86,7 @@ const state = {
   doctorLoading: false,
   loading: true,
   bootError: null,
-  vnc: { status: "idle", rfb: null, clipboardOpen: false, clipboardBusy: false, clipboardStatus: "", clipboardTone: "" },
+  vnc: { status: "idle", rfb: null },
   autoConnectDone: false,
   stageSig: "",
   library: { query: "", sort: "recent" },
@@ -133,6 +134,15 @@ const state = {
   storageError: "",
   storageSelected: null,
 };
+
+const clipboard = createClipboardController({
+  api,
+  icon,
+  toast,
+  showError,
+  getConnection: () => state.vnc,
+  hasModal: () => Boolean(state.modal),
+});
 
 /* ---------- Small helpers ---------- */
 
@@ -606,28 +616,12 @@ function stageBodyHtml() {
         <div class="vnc-toolbar">
           <span class="vnc-hint">Click the screen, then type. Keyboard and mouse input go to the Mac.</span>
           <span class="vnc-tools">
-            <button class="btn btn-on-dark btn-sm" type="button" data-action="toggle-vnc-clipboard" aria-expanded="false" aria-controls="vnc-clipboard-panel">${icon("copy")}Clipboard</button>
+            ${clipboard.toolbarButtonHtml()}
             <button class="btn btn-on-dark btn-sm" type="button" data-action="fullscreen-vnc">${icon("fullscreen")}Fullscreen</button>
             <button class="btn btn-on-dark btn-sm" type="button" data-action="disconnect-vnc">${icon("power")}Disconnect</button>
           </span>
         </div>
-        <div class="vnc-clipboard" id="vnc-clipboard-panel" hidden>
-          <div class="vnc-clipboard-head">
-            <div>
-              <strong>Send text to the Mac clipboard</strong>
-              <span>Paste a long command, password, or license key. MacRunner copies it through SSH, then press Command+V in macOS.</span>
-            </div>
-            <button class="btn btn-on-dark btn-icon btn-sm" type="button" data-action="close-vnc-clipboard" aria-label="Close clipboard panel" title="Close clipboard">${icon("x")}</button>
-          </div>
-          <textarea class="vnc-clipboard-text" id="vnc-clipboard-text" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Paste or type text here." aria-label="Clipboard text for the Mac"></textarea>
-          <div class="vnc-clipboard-actions">
-            <span class="vnc-clipboard-status" id="vnc-clipboard-status" role="status" aria-live="polite"></span>
-            <span class="vnc-clipboard-buttons">
-              <button class="btn btn-on-dark btn-sm" type="button" data-action="paste-from-pc">${icon("copy")}Paste from PC</button>
-              <button class="btn btn-primary btn-sm" type="button" data-action="send-to-mac">${icon("arrow")}Send to Mac</button>
-            </span>
-          </div>
-        </div>
+        ${clipboard.panelHtml()}
       </div>`;
   }
   return `<div class="stage-placeholder">${stagePlaceholderInner()}</div>`;
@@ -699,110 +693,6 @@ function syncStage(force = false) {
 function updateVncOverlay() {
   syncVncOverlay();
   renderStageHeader();
-}
-
-function updateVncClipboardUi() {
-  const panel = document.getElementById("vnc-clipboard-panel");
-  if (panel) panel.hidden = !state.vnc.clipboardOpen;
-  const toggle = document.querySelector('[data-action="toggle-vnc-clipboard"]');
-  if (toggle) toggle.setAttribute("aria-expanded", String(Boolean(state.vnc.clipboardOpen)));
-  const status = document.getElementById("vnc-clipboard-status");
-  if (status) {
-    status.textContent = state.vnc.clipboardStatus || "";
-    status.className = `vnc-clipboard-status${state.vnc.clipboardTone ? ` is-${state.vnc.clipboardTone}` : ""}`;
-  }
-  const paste = document.querySelector('[data-action="paste-from-pc"]');
-  if (paste) paste.disabled = state.vnc.clipboardBusy;
-  const send = document.querySelector('[data-action="send-to-mac"]');
-  if (send) {
-    send.disabled = state.vnc.clipboardBusy;
-    send.innerHTML = state.vnc.clipboardBusy ? `<span class="spinner"></span>Sending…` : `${icon("arrow")}Send to Mac`;
-  }
-}
-
-function toggleVncClipboard(open = null) {
-  state.vnc.clipboardOpen = open === null ? !state.vnc.clipboardOpen : Boolean(open);
-  if (!state.vnc.clipboardOpen) {
-    const area = document.getElementById("vnc-clipboard-text");
-    if (area) area.value = "";
-    state.vnc.clipboardStatus = "";
-    state.vnc.clipboardTone = "";
-  }
-  updateVncClipboardUi();
-  if (state.vnc.clipboardOpen) document.getElementById("vnc-clipboard-text")?.focus();
-  else document.querySelector('[data-action="toggle-vnc-clipboard"]')?.focus();
-}
-
-function setVncClipboardStatus(text, tone = "") {
-  state.vnc.clipboardStatus = text || "";
-  state.vnc.clipboardTone = tone || "";
-  updateVncClipboardUi();
-}
-
-async function pasteClipboardToVnc() {
-  const area = document.getElementById("vnc-clipboard-text");
-  if (!area) return;
-  area.focus();
-  try {
-    if (!navigator.clipboard?.readText) throw new Error("Clipboard read is not available.");
-    const text = await navigator.clipboard.readText();
-    if (!text) {
-      setVncClipboardStatus("The clipboard on this PC is empty.", "warn");
-      return;
-    }
-    area.value = text;
-    setVncClipboardStatus(`${[...text].length} characters ready to send.`, "info");
-  } catch {
-    setVncClipboardStatus("Press Ctrl+V (or Command+V) in the text box to paste.", "info");
-  }
-}
-
-async function sendVncClipboard() {
-  const area = document.getElementById("vnc-clipboard-text");
-  const text = area ? area.value : "";
-  if (!text.trim()) {
-    setVncClipboardStatus("Paste or type text to send to the Mac.", "error");
-    area?.focus();
-    return;
-  }
-  if (state.vnc.clipboardBusy) return;
-  state.vnc.clipboardBusy = true;
-  setVncClipboardStatus("Sending to the Mac…", "info");
-  const connection = state.vnc.rfb;
-  const isActive = () => state.vnc.rfb === connection;
-  try {
-    await api("/api/display/clipboard", { method: "POST", json: { text } });
-    if (isActive()) {
-      if (area && area.value === text) area.value = "";
-      setVncClipboardStatus("Copied to the Mac clipboard. Press Command+V in macOS.", "success");
-    }
-    toast("Text copied to the Mac clipboard. Press Command+V in macOS.", "success", 4500);
-  } catch (error) {
-    let sentOverDisplay = false;
-    const rfb = isActive() ? state.vnc.rfb : null;
-    if (rfb && state.vnc.status === "connected" && (!error?.status || error.status >= 500)) {
-      try {
-        rfb.clipboardPasteFrom(text);
-        sentOverDisplay = true;
-      } catch {
-        sentOverDisplay = false;
-      }
-    }
-    if (sentOverDisplay) {
-      const special = /[^\u0000-\u00ff]/.test(text) ? " Some special characters may arrive as '?'." : "";
-      setVncClipboardStatus(`MacRunner could not copy through SSH. It sent the text through the display instead.${special} Try Command+V in macOS. If it does not paste, check SSH and try again.`, "warn");
-      toast("Sent the text through the display instead of SSH.", "warn", 6000);
-    } else {
-      const message = error?.message || "MacRunner could not copy the text to the Mac clipboard.";
-      if (isActive()) setVncClipboardStatus(message, "error");
-      showError(error, "MacRunner could not copy the text to the Mac clipboard.");
-    }
-  } finally {
-    if (isActive()) {
-      state.vnc.clipboardBusy = false;
-      updateVncClipboardUi();
-    }
-  }
 }
 
 function runtimeCardInner() {
@@ -3665,10 +3555,7 @@ function cleanupVNC() {
   const rfb = state.vnc.rfb;
   state.vnc.rfb = null;
   state.vnc.status = "idle";
-  state.vnc.clipboardOpen = false;
-  state.vnc.clipboardBusy = false;
-  state.vnc.clipboardStatus = "";
-  state.vnc.clipboardTone = "";
+  clipboard.reset();
   if (rfb) {
     try { rfb.disconnect(); } catch { /* already gone */ }
   }
@@ -5415,6 +5302,7 @@ async function handleDocumentClick(event) {
   const action = actionEl.dataset.action;
   const appId = actionEl.dataset.appId;
   const backupId = actionEl.dataset.backupId;
+  if (clipboard.handleAction(action)) return;
   switch (action) {
     case "install":
       openInstallModal();
@@ -5433,18 +5321,6 @@ async function handleDocumentClick(event) {
       break;
     case "disconnect-vnc":
       disconnectVNC();
-      break;
-    case "toggle-vnc-clipboard":
-      toggleVncClipboard();
-      break;
-    case "close-vnc-clipboard":
-      toggleVncClipboard(false);
-      break;
-    case "paste-from-pc":
-      pasteClipboardToVnc();
-      break;
-    case "send-to-mac":
-      sendVncClipboard();
       break;
     case "fullscreen-vnc":
       toggleVncFullscreen();
@@ -5628,10 +5504,7 @@ async function handleDocumentClick(event) {
 function handleDocumentInput(event) {
   const target = event.target;
   if (!target || !target.id) return;
-  if (target.id === "vnc-clipboard-text") {
-    if (state.vnc.clipboardTone === "error" && target.value.trim()) setVncClipboardStatus("", "");
-    return;
-  }
+  if (clipboard.handleInput(target)) return;
   if (target.id === "library-search") {
     state.library.query = target.value;
     renderLibraryGrid();
@@ -5733,19 +5606,11 @@ function handleDocumentSubmit(event) {
 }
 
 function handleDocumentKeydown(event) {
-  const target = event.target;
-  if (target?.id === "vnc-clipboard-text" && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
-    event.preventDefault();
-    sendVncClipboard();
-    return;
-  }
+  if (clipboard.handleKeydown(event)) return;
   if (event.key === "Escape") {
     if (state.modal) {
       event.preventDefault();
       closeModal();
-    } else if (state.vnc.clipboardOpen) {
-      event.preventDefault();
-      toggleVncClipboard(false);
     }
     return;
   }
