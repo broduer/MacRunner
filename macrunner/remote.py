@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .archive import make_app_archive, validate_bundle_basename
+from .clipboard import validate_clipboard_result, validate_clipboard_text
 from .library import Library
-from .util import HOST_RE, SSH_USER_RE, AppError, is_valid_app_id, safe_relative_path, sanitize_upload_filename, shell_quote, truncate
+from .util import HOST_RE, SSH_USER_RE, AppError, RemoteError, is_valid_app_id, safe_relative_path, sanitize_upload_filename, shell_quote, truncate
 
 PROBE_MARKER = "MACRUNNER_PROBE_V1"
 PS_MARKER = "MACRUNNER_PS_V1"
@@ -28,11 +29,6 @@ APP_LIST_MARKER = "MACRUNNER_APPS_V1"
 APP_LIST_END = "MACRUNNER_APPS_END"
 MAX_MAC_APPS = 300
 _WINDOWS_RESERVED_APP_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
-
-
-class RemoteError(AppError):
-    code = "remote_error"
-    status = 502
 
 
 def _emit_install_progress(
@@ -287,8 +283,6 @@ class MacHost:
 
     def copy_to_clipboard(self, text: str) -> None:
         """Put plain text on the Mac clipboard with pbcopy."""
-        from .clipboard import validate_clipboard_text
-
         text = validate_clipboard_text(text)
         script = (
             "command -v pbcopy >/dev/null 2>&1 || "
@@ -307,8 +301,6 @@ class MacHost:
 
     def read_clipboard(self) -> str:
         """Read plain text from the Mac clipboard with pbpaste."""
-        from .clipboard import validate_clipboard_result
-
         script = (
             "command -v pbpaste >/dev/null 2>&1 || "
             "{ echo 'MACRUNNER_ERROR:pbpaste is not available on the Mac.' >&2; exit 127; }\n"

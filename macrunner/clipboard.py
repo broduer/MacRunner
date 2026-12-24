@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from .remote import RemoteError
-from .util import AppError
+from .util import AppError, RemoteError
 
 MAX_CLIPBOARD_CHARS = 64000
 

@@ -131,6 +131,10 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Copy from Mac", body)
         self.assertIn(b"copy-from-mac", body)
         self.assertIn(b"vnc-clipboard-panel", body)
+        self.assertIn(b"const MAX_CLIPBOARD_CHARS = 64000;", body)
+        self.assertIn(b"The clipboard text has a null character. Remove it and try again.", body)
+        self.assertIn(b"The clipboard text is too long. Use 64,000 characters or fewer.", body)
+        self.assertIn(b"The clipboard text has invalid characters. Remove them and try again.", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)

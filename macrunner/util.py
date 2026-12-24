@@ -38,6 +38,11 @@ class AppError(Exception):
         self.data = dict(data) if isinstance(data, dict) else {}
 
 
+class RemoteError(AppError):
+    code = "remote_error"
+    status = 502
+
+
 _PATH_GUARDS: dict[str, threading.Lock] = {}
 _PATH_GUARDS_LOCK = threading.Lock()
 

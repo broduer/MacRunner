@@ -55,7 +55,10 @@ export function createClipboardController({ api, icon, toast, showError, getConn
 
   function updateUi() {
     const panel = document.getElementById("vnc-clipboard-panel");
-    if (panel) panel.hidden = !clipboard.open;
+    if (panel) {
+      panel.hidden = !clipboard.open;
+      panel.dataset.displayClipboardLength = String(clipboard.displayText?.length ?? 0);
+    }
     const toggleButton = document.querySelector('[data-action="toggle-vnc-clipboard"]');
     if (toggleButton) toggleButton.setAttribute("aria-expanded", String(Boolean(clipboard.open)));
     const status = document.getElementById("vnc-clipboard-status");
@@ -229,6 +232,8 @@ export function createClipboardController({ api, icon, toast, showError, getConn
   function onDisplayClipboard(event) {
     const text = event?.detail?.text;
     clipboard.displayText = typeof text === "string" ? text : "";
+    const panel = document.getElementById("vnc-clipboard-panel");
+    if (panel) panel.dataset.displayClipboardLength = String(clipboard.displayText.length);
   }
 
   function handleAction(action) {
