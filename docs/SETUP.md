@@ -23,7 +23,7 @@ Test the PC at any time with:
 macrunner doctor
 ```
 
-The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, private SSH keys, and uploaded files.
+The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. To save one file for support, click **Download support bundle** or run `macrunner support-bundle`; the ZIP has the redacted diagnostics, setup log, VM log, launch log, and recent install logs.
 
 For a quick pass/fail check, run the smoke test from the MacRunner folder (or `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` after install):
 
@@ -240,6 +240,7 @@ Each install attempt writes a persistent plain-text log to `<data folder>/logs/i
 - `macrunner logs [--limit N] [--json]` lists saved logs, newest first.
 - `macrunner logs --export <id|latest> [-o FILE|-]` writes one log to `FILE`, or to the current folder if `-o` is omitted. Use `-o -` to print it.
 - The API serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`; the export response is a `.log` download.
+- **Download support bundle** on the Runtime page, or `macrunner support-bundle [-o FILE]`, saves one redacted ZIP with `README.txt`, `diagnostics.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs. The API serves `GET /api/support/bundle`.
 
 ## 6. VM disk backups
 
@@ -306,7 +307,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Launch says the VM stopped before SSH became ready | Start the VM again from Runtime or the display, then click **Launch** again. Check the QEMU log if the VM keeps stopping. |
 | The VM did not stop when MacRunner exited | Stop-on-exit runs on a normal server stop, such as Ctrl+C or a stop signal. A forced kill cannot run cleanup. Stop the VM with **Stop VM** or `macrunner vm stop` instead. |
 
-The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files.
+The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files. For one file that includes all logs, click **Download support bundle** or run `macrunner support-bundle`. The ZIP hides these secrets, the access key, and URL key values.
 
 ## 8. Uninstall
 
@@ -350,7 +351,10 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
   tools\
     qemu\                QEMU for Windows
     cache\               downloaded archives (reused by setup)
-  logs\                  app and QEMU logs
+  logs\                  app, QEMU, and launch logs
+    server.log           installed app server log and access link
+    launch.log           app launch log (newest 512 KB kept)
+    qemu.log             current QEMU VM log
     installs\            saved install logs (newest 100, 512 KB each)
       <id>.log           plain-text install log (export this file)
       <id>.json          log metadata (source, status, app, error)

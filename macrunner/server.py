@@ -36,6 +36,7 @@ from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
+from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle
 from .transfer import TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path
@@ -264,6 +265,41 @@ class AppContext:
             "backups": backup_items,
             "ssh_key": key_info,
         }
+
+    def support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[bytes, str]:
+        """Build one redacted ZIP with diagnostics, setup, VM, launch, and install logs."""
+        cfg = self.config_store.load()
+        secrets = [str(item) for item in extra_secrets if item]
+        saved_state = read_json(self.data_dir / "server_state.json", None)
+        if isinstance(saved_state, dict):
+            saved_key = saved_state.get("access_key")
+            if isinstance(saved_key, str) and saved_key:
+                secrets.append(saved_key)
+        diagnostics = self.diagnostics()
+        diagnostics["note"] = (
+            "The Apple OSK, proxy password, private SSH key, access key, and uploaded files are not included."
+        )
+        install_logs: list[tuple[str, str]] = []
+        for item in self.install_logs.list_logs(RECENT_INSTALL_LOG_LIMIT):
+            log_id = str(item.get("id") or "")
+            if not log_id:
+                continue
+            data = self.install_logs.read(log_id)
+            if data is None:
+                continue
+            log_info = data.get("log") if isinstance(data.get("log"), dict) else item
+            install_logs.append(
+                (str(log_info.get("filename") or f"{log_id}.log"), str(data.get("content") or ""))
+            )
+        return build_support_bundle(
+            diagnostics=diagnostics,
+            setup_log=build_setup_log(diagnostics),
+            vm_log=self.qemu.export_log(),
+            launch_log=self.runtime.launch_log_text(),
+            install_logs=install_logs,
+            config=cfg,
+            extra_secrets=tuple(secrets),
+        )
 
     def overview(self, refresh: bool = False) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -732,6 +768,18 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/diagnostics":
                 self._send_json(200, app.diagnostics())
+                return
+            if path == "/api/support/bundle":
+                data, filename = app.support_bundle(extra_secrets=(self.server.access_key,))
+                ascii_name = "".join(
+                    ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename
+                ).strip() or "macrunner-support.zip"
+                self._send_bytes(
+                    200,
+                    data,
+                    "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{ascii_name}"'},
+                )
                 return
             if path == "/api/display":
                 target, reason = app.runtime.display_target()

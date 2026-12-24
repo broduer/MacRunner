@@ -1,0 +1,274 @@
+"""Tests for the redacted support bundle."""
+
+import io
+import json
+import re
+import tempfile
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from macrunner import cli
+from macrunner.server import AppContext
+from macrunner.support import (
+    EMPTY_LOG_TEXT,
+    build_setup_log,
+    build_support_bundle,
+    redact_text,
+    trim_log_text,
+)
+
+TEST_OSK = "TEST-OSK-" + "A" * 55
+
+
+class SupportRedactionTests(unittest.TestCase):
+    def test_redact_text_hides_all_secret_forms(self):
+        password = 'Proxy "p@ss" \\ secret'
+        escaped_password = json.dumps(password)[1:-1]
+        access_key = "ACCESS-KEY-1234567890"
+        source = (
+            f"qemu -device isa-applesmc,osk={TEST_OSK}\n"
+            f"raw osk {TEST_OSK}\n"
+            f"proxy={password}\n"
+            f"proxy-json={escaped_password}\n"
+            f"link=https://example.test/app?key={access_key}&part=2\n"
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "PRIVATE-KEY-BODY\n"
+            "-----END OPENSSH PRIVATE KEY-----\n"
+            f"header={access_key}\n"
+            "visible line\n"
+        )
+        config = {
+            "runtime": {"qemu": {"osk": TEST_OSK}},
+            "network": {"proxy_password": password},
+        }
+        cleaned = redact_text(source, config=config, extra_secrets=(access_key,))
+        for secret in (TEST_OSK, password, escaped_password, access_key, "PRIVATE-KEY-BODY"):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("osk=***", cleaned)
+        self.assertIn("?key=***&part=2", cleaned)
+        self.assertIn("[private key hidden]", cleaned)
+        self.assertIn("visible line", cleaned)
+        self.assertIn("header=***", cleaned)
+
+    def test_redact_text_hides_short_configured_secrets(self):
+        config = {"network": {"proxy_password": "pw"}}
+        cleaned = redact_text("proxy pw and pw again", config=config)
+        self.assertNotIn("pw", cleaned)
+        self.assertEqual(cleaned, "proxy *** and *** again")
+
+    def test_trim_log_text_keeps_the_newest_lines(self):
+        source = "OLD-MARKER\n" + ("x" * 80) + "\nNEW-MARKER\n"
+        trimmed = trim_log_text(source, max_bytes=40)
+        self.assertNotIn("OLD-MARKER", trimmed)
+        self.assertIn("NEW-MARKER", trimmed)
+        self.assertTrue(trimmed.startswith("[Earlier log output was omitted.]\n"))
+
+    def test_build_setup_log_includes_state_steps_and_logs(self):
+        diagnostics = {
+            "vm_setup": {
+                "status": "error",
+                "macos_label": "macOS Sonoma",
+                "disk_gb": 80,
+                "message": "Setup stopped.",
+                "error": {"code": "download_failed", "message": "Download failed.", "detail": "HTTP 503"},
+                "steps": [{"id": "download", "status": "error", "message": "Download failed."}],
+                "logs": ["10:00:00 SETUP-MARKER"],
+            }
+        }
+        text = build_setup_log(diagnostics)
+        self.assertIn("Status: error", text)
+        self.assertIn("macOS: macOS Sonoma", text)
+        self.assertIn("Error: download_failed: Download failed.", text)
+        self.assertIn("download [error]: Download failed.", text)
+        self.assertIn("SETUP-MARKER", text)
+        self.assertIn(EMPTY_LOG_TEXT.strip(), build_setup_log({"vm_setup": {}}))
+
+
+class SupportBundleTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.data_dir = self.root / "data"
+        self.context = AppContext(self.data_dir)
+        self.osk = TEST_OSK
+        self.password = 'Proxy "p@ss" \\ secret'
+        self.access_key = "ACCESS-KEY-1234567890"
+        self.context.config_store.update(
+            {
+                "runtime": {
+                    "qemu": {
+                        "osk": self.osk,
+                        "extra_args": f"-device isa-applesmc,osk={self.osk}",
+                    }
+                },
+                "network": {
+                    "proxy_url": "http://127.0.0.1:8080",
+                    "proxy_username": "tester",
+                    "proxy_password": self.password,
+                },
+            }
+        )
+
+    def tearDown(self):
+        try:
+            self.context.close()
+        finally:
+            self._tmp.cleanup()
+
+    def _seed_logs(self):
+        self.context.provisioner._log(
+            f"SETUP-MARKER osk={self.osk} password={self.password} key={self.access_key}"
+        )
+        qemu_log = self.data_dir / "logs" / "qemu.log"
+        qemu_log.parent.mkdir(parents=True, exist_ok=True)
+        qemu_log.write_text(
+            "VM-MARKER\n"
+            f"qemu -device isa-applesmc,osk={self.osk}\n"
+            f"proxy={self.password} json={json.dumps(self.password)[1:-1]}\n"
+            f"https://example.test/install?key={self.access_key}&x=1\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "PRIVATE-KEY-BODY\n"
+            "-----END PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        self.context.runtime._write_launch_log(
+            f"LAUNCH-MARKER osk={self.osk} key={self.access_key} password={self.password}"
+        )
+        for index in range(12):
+            log_id = self.context.install_logs.start(source_name=f"Install {index:02d}.dmg", kind="dmg")
+            self.context.install_logs.append(
+                log_id,
+                f"INSTALL-MARKER-{index:02d} osk={self.osk} password={self.password}",
+            )
+            self.context.install_logs.finish(log_id, status="done")
+
+    def test_support_bundle_hides_secrets_and_includes_recent_install_logs(self):
+        self._seed_logs()
+        raw, filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        self.assertRegex(filename, r"^macrunner-support-\d{8}-\d{6}\.zip$")
+        for secret in (
+            self.osk,
+            self.password,
+            json.dumps(self.password)[1:-1],
+            self.access_key,
+            "PRIVATE-KEY-BODY",
+        ):
+            self.assertNotIn(secret.encode("utf-8"), raw)
+
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            self.assertIsNone(archive.testzip())
+            names = set(archive.namelist())
+            self.assertIn("README.txt", names)
+            self.assertIn("diagnostics.json", names)
+            self.assertIn("logs/setup.log", names)
+            self.assertIn("logs/vm.log", names)
+            self.assertIn("logs/launch.log", names)
+            install_names = sorted(name for name in names if name.startswith("logs/installs/"))
+            self.assertEqual(len(install_names), 10)
+            self.assertTrue(all(name.endswith(".log") for name in install_names))
+            combined = "\n".join(archive.read(name).decode("utf-8") for name in names)
+            diagnostics = json.loads(archive.read("diagnostics.json").decode("utf-8"))
+            setup_text = archive.read("logs/setup.log").decode("utf-8")
+            vm_text = archive.read("logs/vm.log").decode("utf-8")
+            launch_text = archive.read("logs/launch.log").decode("utf-8")
+            install_text = "\n".join(archive.read(name).decode("utf-8") for name in install_names)
+
+        self.assertIn("SETUP-MARKER", setup_text)
+        self.assertIn("VM-MARKER", vm_text)
+        self.assertIn("osk=***", vm_text)
+        self.assertIn("[private key hidden]", vm_text)
+        self.assertIn("LAUNCH-MARKER", launch_text)
+        self.assertIn("INSTALL-MARKER-11", install_text)
+        self.assertIn("INSTALL-MARKER-02", install_text)
+        self.assertNotIn("INSTALL-MARKER-00", install_text)
+        self.assertNotIn("INSTALL-MARKER-01", install_text)
+        self.assertTrue(diagnostics["redacted"])
+        self.assertIn("access key", diagnostics["note"])
+        self.assertEqual(diagnostics["settings"]["runtime"]["qemu"]["osk"], "")
+        self.assertEqual(diagnostics["settings"]["network"]["proxy_password"], "")
+        self.assertIn("osk=***", diagnostics["qemu_command"])
+        self.assertNotIn("PRIVATE-KEY-BODY", combined)
+
+    def test_cli_support_bundle_writes_one_zip_file(self):
+        self._seed_logs()
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["support-bundle", "-o", "bundle.zip"])
+        self.assertEqual(parsed.func.__name__, "cmd_support_bundle")
+        self.assertEqual(parsed.output, "bundle.zip")
+        self.assertIn("support-bundle", cli.COMMANDS)
+
+        target = self.root / "exports" / "support.zip"
+        out = io.StringIO()
+        with mock.patch("macrunner.cli._context", return_value=self.context), redirect_stdout(out):
+            code = cli.main(["support-bundle", "-o", str(target)])
+        self.assertEqual(code, 0)
+        self.assertTrue(target.is_file())
+        self.assertIn("Saved support bundle", out.getvalue())
+        self.assertIn(str(target), out.getvalue())
+        with zipfile.ZipFile(target) as archive:
+            self.assertIn("logs/setup.log", archive.namelist())
+            self.assertIn("logs/vm.log", archive.namelist())
+            self.assertIn("logs/launch.log", archive.namelist())
+
+    def test_cli_support_bundle_hides_saved_server_key_and_supports_stdout(self):
+        saved_key = "SAVED-ACCESS-KEY-1234567890"
+        (self.data_dir / "server_state.json").write_text(
+            json.dumps({"pid": 123, "port": 3000, "access_key": saved_key}),
+            encoding="utf-8",
+        )
+        self.context.runtime._write_launch_log(f"LAUNCH-TOKEN={saved_key} osk={self.osk}")
+
+        target = self.root / "cli-support.zip"
+        with mock.patch("macrunner.cli._context", return_value=self.context), redirect_stdout(io.StringIO()):
+            code = cli.main(["support-bundle", "-o", str(target)])
+        self.assertEqual(code, 0)
+        raw = target.read_bytes()
+        self.assertNotIn(saved_key.encode("utf-8"), raw)
+        self.assertNotIn(self.osk.encode("utf-8"), raw)
+        with zipfile.ZipFile(target) as archive:
+            launch_text = archive.read("logs/launch.log").decode("utf-8")
+        self.assertIn("LAUNCH-TOKEN=***", launch_text)
+        self.assertIn("osk=***", launch_text)
+
+        binary = io.BytesIO()
+        with mock.patch("macrunner.cli._context", return_value=self.context), mock.patch(
+            "sys.stdout", SimpleNamespace(buffer=binary)
+        ):
+            code = cli.main(["support-bundle", "-o", "-"])
+        self.assertEqual(code, 0)
+        with zipfile.ZipFile(io.BytesIO(binary.getvalue())) as archive:
+            names = set(archive.namelist())
+            self.assertIn("logs/launch.log", names)
+            self.assertNotIn(saved_key.encode("utf-8"), binary.getvalue())
+
+    def test_build_support_bundle_handles_empty_logs_and_duplicate_names(self):
+        raw, filename = build_support_bundle(
+            diagnostics={"vm_setup": {}},
+            setup_log="",
+            vm_log="",
+            launch_log="",
+            install_logs=[("same.log", "first"), ("same.log", "second")],
+            config=None,
+            generated_at="2026-12-24T00:00:00Z",
+            filename="bundle.zip",
+        )
+        self.assertEqual(filename, "bundle.zip")
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = set(archive.namelist())
+            self.assertIn("logs/installs/same.log", names)
+            self.assertIn("logs/installs/same-2.log", names)
+            self.assertEqual(archive.read("logs/setup.log").decode("utf-8"), EMPTY_LOG_TEXT)
+            self.assertEqual(archive.read("logs/vm.log").decode("utf-8"), EMPTY_LOG_TEXT)
+            self.assertEqual(archive.read("logs/launch.log").decode("utf-8"), EMPTY_LOG_TEXT)
+            readme = archive.read("README.txt").decode("utf-8")
+            self.assertIn("2026-12-24T00:00:00Z", readme)
+            self.assertIn("Redacted: yes", readme)
+            self.assertRegex(readme, re.compile(r"logs/installs/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

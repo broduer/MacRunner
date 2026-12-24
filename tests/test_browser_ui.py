@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -399,6 +400,27 @@ class BrowserUiTests(BrowserTestBase):
         self.assertIn("Choose .app folder", self.page.locator("#modal-body").inner_text())
         self.page.locator('#modal-foot [data-action="close-modal"]').click()
         self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assert_clean_console()
+
+    def test_support_bundle_link_downloads_one_zip(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        link = self.page.locator('a[href="/api/support/bundle"][download]')
+        self.assertEqual(link.inner_text().strip(), "Download support bundle")
+        with self.page.expect_download() as event:
+            link.click()
+        download = event.value
+        self.assertRegex(download.suggested_filename, r"^macrunner-support-\d{8}-\d{6}\.zip$")
+        path = download.path()
+        self.assertIsNotNone(path)
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+        self.assertIn("README.txt", names)
+        self.assertIn("diagnostics.json", names)
+        self.assertIn("logs/setup.log", names)
+        self.assertIn("logs/vm.log", names)
+        self.assertIn("logs/launch.log", names)
         self.assert_clean_console()
 
     def test_daily_use_settings_ui(self):

@@ -24,7 +24,7 @@ from .util import AppError, atomic_write_json, is_windows, now_iso, port_free, r
 
 LOG = logging.getLogger("macrunner.qemu")
 QEMU_EXE_NAMES = ("qemu-system-x86_64.exe", "qemu-system-x86_64", "qemu-system-x86_64w.exe")
-OSK_RE = re.compile(r"(osk=)[^,\s]+")
+OSK_RE = re.compile(r"(osk=)[^,\s\"']+")
 DEFAULT_SHUTDOWN_TIMEOUT = 30.0
 MAX_SHUTDOWN_TIMEOUT = 300.0
 
@@ -663,4 +663,27 @@ class QemuManager:
         except OSError as exc:
             return f"Could not read the VM log: {exc}"
         text = "\n".join(data.splitlines()[-lines:])
+        return OSK_RE.sub(r"\1***", text)
+
+    def export_log(self, max_bytes: int = 2 * 1024 * 1024) -> str:
+        """Return the newest part of the VM log with the Apple OSK masked."""
+        limit = max(1, int(max_bytes or 0))
+        try:
+            size = self.log_path.stat().st_size
+            with self.log_path.open("rb") as handle:
+                truncated = size > limit
+                if truncated:
+                    handle.seek(size - limit)
+                data = handle.read(limit if truncated else size)
+        except FileNotFoundError:
+            return ""
+        except OSError as exc:
+            return f"Could not read the VM log: {exc}"
+        if truncated:
+            newline = data.find(b"\n")
+            if 0 <= newline < len(data) - 1:
+                data = data[newline + 1 :]
+        text = data.decode("utf-8", errors="replace")
+        if truncated:
+            text = "[Earlier VM log output was omitted.]\n" + text
         return OSK_RE.sub(r"\1***", text)

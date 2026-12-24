@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -104,6 +106,8 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"f-auto-start-vm", body)
         self.assertIn(b"f-auto-connect-display", body)
         self.assertIn(b"f-stop-vm-on-exit", body)
+        self.assertIn(b"/api/support/bundle", body)
+        self.assertIn(b"Download support bundle", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1580,6 +1584,87 @@ class NewFeatureApiTests(ServerTestBase):
         self.assertIn("checks", data["doctor"])
         self.assertIsInstance(data["backups"], list)
         self.assertIn("exists", data["ssh_key"])
+
+    def test_support_bundle_download_hides_secrets_and_contains_logs(self):
+        osk = "TEST-OSK-" + "A" * 55
+        password = 'Proxy "p@ss" \\ secret'
+        escaped_password = json.dumps(password)[1:-1]
+        access_key = self.server.access_key
+        self.app.config_store.update(
+            {
+                "runtime": {
+                    "qemu": {
+                        "osk": osk,
+                        "extra_args": f"-device isa-applesmc,osk={osk}",
+                    }
+                },
+                "network": {
+                    "proxy_url": "http://127.0.0.1:8080",
+                    "proxy_username": "tester",
+                    "proxy_password": password,
+                },
+            }
+        )
+        self.app.provisioner._log(f"SETUP-MARKER osk={osk} password={password} key={access_key}")
+        log_path = self.data_dir / "logs" / "qemu.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "VM-MARKER\n"
+            f"qemu -device isa-applesmc,osk={osk}\n"
+            f"proxy={password}\n"
+            f"https://example.test/install?key={access_key}&x=1\n"
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "PRIVATE-KEY-BODY\n"
+            "-----END OPENSSH PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        self.app.runtime._write_launch_log(
+            f"LAUNCH-MARKER osk={osk} key={access_key} password={password}"
+        )
+        log_id = self.app.install_logs.start(source_name="Demo.dmg", kind="dmg")
+        self.app.install_logs.append(log_id, f"INSTALL-MARKER osk={osk} password={password}")
+        self.app.install_logs.finish(log_id, status="done")
+
+        status, headers, raw = self.request("GET", "/api/support/bundle")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/zip")
+        disposition = headers["content-disposition"]
+        self.assertIn("attachment;", disposition)
+        self.assertRegex(disposition, r'filename="macrunner-support-\d{8}-\d{6}\.zip"')
+        for secret in (osk, password, escaped_password, access_key, "PRIVATE-KEY-BODY"):
+            self.assertNotIn(secret.encode("utf-8"), raw)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            self.assertIsNone(archive.testzip())
+            names = set(archive.namelist())
+            for entry in (
+                "README.txt",
+                "diagnostics.json",
+                "logs/setup.log",
+                "logs/vm.log",
+                "logs/launch.log",
+            ):
+                self.assertIn(entry, names)
+            self.assertTrue(any(name.startswith("logs/installs/") for name in names))
+            combined = "\n".join(archive.read(name).decode("utf-8") for name in names)
+            diagnostics = json.loads(archive.read("diagnostics.json").decode("utf-8"))
+        self.assertIn("SETUP-MARKER", combined)
+        self.assertIn("VM-MARKER", combined)
+        self.assertIn("LAUNCH-MARKER", combined)
+        self.assertIn("INSTALL-MARKER", combined)
+        self.assertIn("osk=***", combined)
+        self.assertIn("key=***", combined)
+        self.assertIn("[private key hidden]", combined)
+        self.assertTrue(diagnostics["redacted"])
+        self.assertIn("access key", diagnostics["note"])
+        self.assertEqual(diagnostics["settings"]["network"]["proxy_password"], "")
+
+        status, headers, raw = self.request("HEAD", "/api/support/bundle")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/zip")
+        self.assertEqual(raw, b"")
+        status, _headers, data = self.json_request("GET", "/api/support/bundle", auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"]["code"], "access_key_required")
 
     def test_shared_gate_blocks_vm_start_and_setup_during_restore(self):
         self.assertTrue(self.app.vm_gate.acquire("restore"))

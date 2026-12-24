@@ -155,9 +155,11 @@ The same card has **Get app from Mac…**. It lists the `.app` bundles in `/Appl
 
 The **Data folder** card on the Runtime page scans safe, disposable locations: setup download cache, old setup staging folders, abandoned upload sessions, old install staging, old removal trash, and old temporary files. It shows each item's size and lets you select what to remove. `macrunner cleanup` lists items; `macrunner cleanup --clean` removes all safe items, or add `--ids tools-cache stale-tmp` to limit it. Installed apps, VM disks, backups, keys, and settings are never included.
 
-## Diagnostics
+## Diagnostics and support bundle
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
+
+Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `diagnostics.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The web API serves `GET /api/support/bundle`.
 
 ## Install sources
 
@@ -210,6 +212,7 @@ python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
+python -m macrunner support-bundle [-o FILE]
 python -m macrunner runtime status | test | ssh-key [--json]
 python -m macrunner send <file> [--folder NAME] [--json]
 python -m macrunner receive <remote-path> [-o LOCAL] [--json]
@@ -282,7 +285,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction and download, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

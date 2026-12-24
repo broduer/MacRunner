@@ -2864,6 +2864,7 @@ function runtimePageHtml() {
       </div>
       <div class="head-actions">
         <button class="btn btn-ghost btn-lg" type="button" data-action="copy-diagnostics">${icon("file")}Copy diagnostics</button>
+        <a class="btn btn-ghost btn-lg" href="/api/support/bundle" download>${icon("download")}Download support bundle</a>
         <a class="btn btn-ghost btn-lg" href="#/guide">${icon("guide")}Setup guide</a>
       </div>
     </section>

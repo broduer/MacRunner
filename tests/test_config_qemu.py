@@ -841,6 +841,31 @@ class QemuCommandTests(unittest.TestCase):
         self.assertIn("isa-applesmc,osk=***", text)
         self.assertIn("line one", text)
 
+    def test_export_log_masks_the_osk_and_keeps_the_newest_bytes(self):
+        self.qemu.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.qemu.log_path.write_text(
+            "OLD-MARKER\n"
+            + "x" * 100
+            + "\nLAST-MARKER osk="
+            + TEST_OSK
+            + "\n",
+            encoding="utf-8",
+        )
+        full = self.qemu.export_log()
+        self.assertIn("OLD-MARKER", full)
+        self.assertIn("LAST-MARKER", full)
+        self.assertIn("osk=***", full)
+        self.assertNotIn(TEST_OSK, full)
+
+        tail = self.qemu.export_log(max_bytes=120)
+        self.assertTrue(tail.startswith("[Earlier VM log output was omitted.]\n"))
+        self.assertNotIn("OLD-MARKER", tail)
+        self.assertIn("LAST-MARKER", tail)
+        self.assertIn("osk=***", tail)
+        self.assertNotIn(TEST_OSK, tail)
+        self.qemu.log_path.unlink()
+        self.assertEqual(self.qemu.export_log(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

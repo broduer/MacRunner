@@ -40,6 +40,7 @@ COMMANDS = (
     "remove",
     "doctor",
     "diagnostics",
+    "support-bundle",
     "runtime",
     "vm",
     "send",
@@ -478,6 +479,25 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
     context = _context()
     try:
         print(json.dumps(context.diagnostics(), indent=2, ensure_ascii=False))
+        return 0
+    finally:
+        context.close()
+
+
+def cmd_support_bundle(args: argparse.Namespace) -> int:
+    context = _context()
+    try:
+        data, filename = context.support_bundle()
+        if args.output == "-":
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            return 0
+        target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
+        if target.is_dir():
+            target = target / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        print(f"Saved support bundle ({format_bytes(len(data))}) to {target}.")
         return 0
     finally:
         context.close()
@@ -1064,6 +1084,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON")
     diagnostics.set_defaults(func=cmd_diagnostics)
+
+    support_bundle = sub.add_parser(
+        "support-bundle", help="Save one redacted ZIP with diagnostics, setup, VM, launch, and install logs"
+    )
+    support_bundle.add_argument("-o", "--output", metavar="FILE", help="Output file, or - for stdout (default: current folder)")
+    support_bundle.set_defaults(func=cmd_support_bundle)
 
     send = sub.add_parser("send", help="Send one file to the Mac through SSH")
     send.add_argument("path", help="Local file to send")
