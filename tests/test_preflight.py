@@ -1001,6 +1001,127 @@ class PreflightManagerTests(unittest.TestCase):
         self.assertIn("9 checks passed, 0 failed.\n", output)
         self.assertIn("Apps: 1 checked, 1 passed, 0 failed.\n", output)
 
+    def test_cli_preflight_recheck_failed_runs_only_failed_apps_and_exits_zero_when_they_pass(self):
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["preflight", "--recheck-failed"])
+        self.assertEqual(parsed.func.__name__, "cmd_preflight")
+        self.assertTrue(parsed.recheck_failed)
+
+        self.library.records = {
+            APP_ID: {
+                "id": APP_ID,
+                "name": "Good App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Old App",
+                "min_macos": "15.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+        }
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+        first = self.manager.run(all_apps=True)
+        self.assertFalse(first["ok"])
+        self.assertEqual([item["name"] for item in first["app_summary"]["failures"]], ["Old App"])
+        self.assertEqual(host.calls, 1)
+
+        self.library.records["bbbbbbbbbbbb"]["min_macos"] = "13.0"
+        context = FakeContext(self.library, self.manager)
+        out = io.StringIO()
+        with mock.patch("macrunner.cli._context", return_value=context), redirect_stdout(out):
+            code = cli.main(["preflight", "--recheck-failed"])
+        self.assertEqual(code, 0)
+        self.assertTrue(context.closed)
+        self.assertEqual(host.calls, 2)
+        output = out.getvalue()
+        self.assertIn("PASS Old App: fits this Mac.\n", output)
+        self.assertNotIn("Good App", output)
+        self.assertIn("9 checks passed, 0 failed.\n", output)
+        self.assertIn("Apps: 1 checked, 1 passed, 0 failed.\n", output)
+        self.assertEqual(
+            self.manager.last_result()["lines"][-1],
+            "PASS Old App: fits this Mac.",
+        )
+        self.assertTrue(self.manager.last_result()["recheck_failed"])
+
+    def test_cli_preflight_recheck_failed_exits_one_when_an_app_still_fails(self):
+        self.library.records = {
+            APP_ID: {
+                "id": APP_ID,
+                "name": "Good App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "bbbbbbbbbbbb": {
+                "id": "bbbbbbbbbbbb",
+                "name": "Old App",
+                "min_macos": "15.0",
+                "architectures": ["arm64"],
+                "size_bytes": 10 * 1024 * 1024,
+            },
+            "cccccccccccc": {
+                "id": "cccccccccccc",
+                "name": "Big App",
+                "min_macos": "13.0",
+                "architectures": ["arm64"],
+                "size_bytes": 500 * 1024 * 1024,
+            },
+        }
+        host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        self.runtime.host = host
+        first = self.manager.run(all_apps=True)
+        self.assertEqual(
+            [item["name"] for item in first["app_summary"]["failures"]],
+            ["Big App", "Old App"],
+        )
+        self.assertEqual(host.calls, 1)
+
+        self.library.records["cccccccccccc"]["size_bytes"] = 10 * 1024 * 1024
+        context = FakeContext(self.library, self.manager)
+        out = io.StringIO()
+        with mock.patch("macrunner.cli._context", return_value=context), redirect_stdout(out):
+            code = cli.main(["preflight", "--recheck-failed"])
+        self.assertEqual(code, 1)
+        self.assertEqual(host.calls, 2)
+        output = out.getvalue()
+        self.assertIn("PASS Big App: fits this Mac.\n", output)
+        self.assertIn(
+            "FAIL Old App: This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5.\n",
+            output,
+        )
+        self.assertNotIn("Good App", output)
+        self.assertIn("9 checks passed, 1 failed.\n", output)
+        self.assertIn("Apps: 2 checked, 1 passed, 1 failed.\n", output)
+        self.assertFalse(self.manager.last_result()["ok"])
+
+    def test_cli_preflight_recheck_failed_needs_a_last_all_apps_run_and_rejects_conflicts(self):
+        self.runtime.host = FakeHost(result=CommandResult(0, probe_stdout(), ""))
+        context = FakeContext(self.library, self.manager)
+        err = io.StringIO()
+        with mock.patch("macrunner.cli._context", return_value=context), mock.patch("sys.stderr", err):
+            code = cli.main(["preflight", "--recheck-failed"])
+        self.assertEqual(code, 1)
+        self.assertIn("Run Check all apps first, then recheck failed apps.", err.getvalue())
+        self.assertTrue(context.closed)
+
+        for argv in (
+            ["preflight", "--all", "--recheck-failed"],
+            ["preflight", APP_ID, "--recheck-failed"],
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch("macrunner.cli._context", return_value=context), mock.patch("sys.stderr", err):
+                    code = cli.main(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("Choose one app, --all, or --recheck-failed, not both.", err.getvalue())
+                self.assertTrue(context.closed)
+
     def test_cli_preflight_rejects_unknown_app(self):
         context = FakeContext(self.library, self.manager)
         err = io.StringIO()

@@ -538,19 +538,27 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     context = _context()
     try:
         check_all = bool(getattr(args, "all", False))
-        if check_all and getattr(args, "app", None):
+        check_recheck = bool(getattr(args, "recheck_failed", False))
+        app_name = getattr(args, "app", None)
+        if check_recheck and (check_all or app_name):
+            raise AppError(
+                "Choose one app, --all, or --recheck-failed, not both.",
+                code="bad_request",
+                status=400,
+            )
+        if check_all and app_name:
             raise AppError("Choose one app or --all, not both.", code="bad_request", status=400)
         app_id = None
-        if getattr(args, "app", None):
-            record = context.library.find_app(args.app)
+        if app_name:
+            record = context.library.find_app(app_name)
             if record is None:
                 raise AppError(
-                    f"No installed app matches “{args.app}”. Run `macrunner list` to see installed apps.",
+                    f"No installed app matches “{app_name}”. Run `macrunner list` to see installed apps.",
                     code="app_not_found",
                     status=404,
                 )
             app_id = str(record.get("id") or "")
-        result = context.preflight.run(app_id, all_apps=check_all)
+        result = context.preflight.run(app_id, all_apps=check_all, recheck_failed=check_recheck)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
@@ -1243,6 +1251,11 @@ def build_parser() -> argparse.ArgumentParser:
     preflight = sub.add_parser("preflight", help="Check the Mac connection before installing an app")
     preflight.add_argument("app", nargs="?", help="Optional app id, name, or bundle id to check against the Mac")
     preflight.add_argument("--all", action="store_true", help="Check every library app with one Mac target")
+    preflight.add_argument(
+        "--recheck-failed",
+        action="store_true",
+        help="Recheck only the apps that failed the last All apps run",
+    )
     preflight.add_argument("--json", action="store_true", help="Print the preflight result as JSON")
     preflight.set_defaults(func=cmd_preflight)
 
