@@ -656,6 +656,13 @@ class PreflightManagerTests(unittest.TestCase):
             [item["generated_at"] for item in self.manager.all_apps_history()],
             [fourth["generated_at"], third["generated_at"], second["generated_at"]],
         )
+        self.manager.all_apps_history_path.write_text(
+            json.dumps([stored[2]]), encoding="utf-8"
+        )
+        self.assertEqual(
+            [item["generated_at"] for item in self.manager.all_apps_history()],
+            [fourth["generated_at"], third["generated_at"], second["generated_at"]],
+        )
 
     def test_all_apps_requires_a_mac_target_and_counts_apps_unchecked_when_offline(self):
         self.library.records = {

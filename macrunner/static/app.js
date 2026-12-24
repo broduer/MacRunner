@@ -97,7 +97,7 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
-  preflight: { result: null, history: [], allAppsHistory: [], apps: [], appId: "", loading: false, running: false, error: "" },
+  preflight: { result: null, history: [], allAppsHistory: [], allAppsSelected: -1, apps: [], appId: "", loading: false, running: false, error: "" },
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
@@ -2247,18 +2247,20 @@ function preflightResultKey(result) {
 function preflightAllAppsHistoryHtml() {
   const history = Array.isArray(state.preflight?.allAppsHistory) ? state.preflight.allAppsHistory.slice(0, 3) : [];
   if (!history.length) return "";
-  const activeKey = preflightResultKey(state.preflight?.result);
+  const selectedIndex = Number.isInteger(state.preflight?.allAppsSelected) ? state.preflight.allAppsSelected : -1;
   const rows = history.map((result, index) => {
     const summary = result?.app_summary && typeof result.app_summary === "object" ? result.app_summary : {};
     const checked = Number(summary.total || 0);
     const passed = Number(summary.passed || 0);
     const failed = Number(summary.failed || 0);
     const when = fmtDateTime(result?.generated_at);
-    const active = Boolean(activeKey) && activeKey === preflightResultKey(result);
+    const active = index === selectedIndex;
+    const recheck = Boolean(result?.recheck_failed);
+    const kind = recheck ? "Recheck" : "All apps report";
     return `
       <li class="preflight-allapps-row">
-        <button class="preflight-allapps-item${active ? " is-selected" : ""}" type="button" data-action="open-preflight-allapps" data-index="${index}" ${active ? 'aria-current="true"' : ""} aria-label="Open All apps report from ${esc(when)}: ${checked} checked, ${passed} passed, ${failed} failed">
-          <time class="preflight-allapps-time" datetime="${esc(result?.generated_at || "")}">${esc(when)}</time>
+        <button class="preflight-allapps-item${active ? " is-selected" : ""}" type="button" data-action="open-preflight-allapps" data-index="${index}" ${active ? 'aria-current="true"' : ""} aria-label="Open ${kind} from ${esc(when)}: ${checked} checked, ${passed} passed, ${failed} failed">
+          <time class="preflight-allapps-time" datetime="${esc(result?.generated_at || "")}">${esc(when)}</time>${recheck ? '<span class="preflight-allapps-tag">Recheck</span>' : ""}
           <span class="preflight-allapps-counts"><span class="preflight-allapps-checked" data-checked="${checked}">${checked} checked</span><span aria-hidden="true"> · </span><span class="preflight-allapps-passed" data-passed="${passed}">${passed} passed</span><span aria-hidden="true"> · </span><span class="preflight-allapps-failed${failed ? " is-error" : ""}" data-failed="${failed}">${failed} failed</span></span>
         </button>
       </li>`;
@@ -2365,13 +2367,14 @@ async function copyPreflightHistory(index) {
   await copyReadinessReport(item);
 }
 
-function openPreflightHistoryResult(item) {
+function openPreflightHistoryResult(item, allAppsIndex = -1) {
   if (!item) {
     toast("That readiness report is no longer in the list.", "warn");
     return;
   }
   state.preflight.result = item;
   state.preflight.error = "";
+  state.preflight.allAppsSelected = item.all_apps && Number.isInteger(allAppsIndex) ? allAppsIndex : -1;
   if (item.all_apps) state.preflight.appId = "";
   else if (item.app?.id && (state.preflight.apps || []).some((app) => app.id === item.app.id)) {
     state.preflight.appId = item.app.id;
@@ -2382,7 +2385,7 @@ function openPreflightHistoryResult(item) {
 
 function openPreflightAllAppsHistory(index) {
   const item = Array.isArray(state.preflight?.allAppsHistory) ? state.preflight.allAppsHistory[index] : null;
-  openPreflightHistoryResult(item);
+  openPreflightHistoryResult(item, index);
 }
 
 function applyPreflightMeta(data) {
@@ -2403,7 +2406,7 @@ function refreshPreflightDom(force = false) {
   if (!host) return;
   const preflight = state.preflight;
   const sig = JSON.stringify([
-    preflight.result, preflight.history, preflight.allAppsHistory, preflight.apps, preflight.appId,
+    preflight.result, preflight.history, preflight.allAppsHistory, preflight.allAppsSelected, preflight.apps, preflight.appId,
     preflight.running, preflight.error,
     !preflight.result ? preflight.loading : false,
   ]);
@@ -2417,8 +2420,19 @@ async function loadPreflight({ silent = false } = {}) {
   state.preflight.loading = true;
   try {
     const data = await api("/api/runtime/preflight");
-    if (!state.preflight.running) state.preflight.result = data.result || null;
     applyPreflightMeta(data);
+    if (!state.preflight.running) {
+      state.preflight.result = data.result || null;
+      const result = state.preflight.result;
+      if (result?.all_apps) {
+        const index = (state.preflight.allAppsHistory || []).findIndex(
+          (item) => preflightResultKey(item) === preflightResultKey(result),
+        );
+        state.preflight.allAppsSelected = index >= 0 ? index : 0;
+      } else {
+        state.preflight.allAppsSelected = -1;
+      }
+    }
     state.preflight.error = "";
   } catch (error) {
     if (!silent) state.preflight.error = error.message || "Could not load the last Mac connection check.";
@@ -2441,6 +2455,7 @@ async function submitPreflight(payload, { label = "", recheck = false } = {}) {
     const data = await api("/api/runtime/preflight", { method: "POST", json: payload });
     state.preflight.result = data.result || null;
     applyPreflightMeta(data);
+    state.preflight.allAppsSelected = state.preflight.result?.all_apps ? 0 : -1;
     const ok = Boolean(state.preflight.result?.ok);
     if (recheck) {
       toast(ok ? "Rechecked failed apps. All passed." : "Rechecked failed apps. Some still fail.", ok ? "success" : "warn", 4500);

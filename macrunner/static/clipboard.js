@@ -135,7 +135,9 @@ export function createClipboardController({ api, icon, toast, showError, getConn
     statusPost = statusPost
       .catch(() => {})
       .then(() => api("/api/display/clipboard/status", { method: "POST", json: payload }))
-      .catch(() => {});
+      .catch(() => {
+        if (lastStatusKey === key) lastStatusKey = "";
+      });
   }
 
   function updateRefreshStatus() {

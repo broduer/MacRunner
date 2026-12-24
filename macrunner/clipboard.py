@@ -284,11 +284,34 @@ def clipboard_status_for_bundle(
     if status is None:
         return None
     if "paused" in status or status.get("state") in CLIPBOARD_PANEL_STATES:
-        rendered = render_clipboard_panel(status, now=now)
+        current = now or _utcnow()
+        rendered = render_clipboard_panel(status, now=current)
+        previous_state = str(status.get("state") or "")
+        history = status.get("history") if isinstance(status.get("history"), list) else []
+        history = [dict(item) for item in history if isinstance(item, dict)]
         status["state"] = rendered["state"]
         status["line"] = rendered["line"]
-        if not isinstance(status.get("history"), list):
-            status["history"] = []
+        if rendered["state"] != previous_state:
+            changed_at = _iso_text(current)
+            status["changed_at"] = changed_at
+            history.append(
+                {
+                    "state": rendered["state"],
+                    "line": rendered["line"],
+                    "changed_at": changed_at,
+                    "paused": bool(status.get("paused")),
+                    "last_error": str(status.get("last_error") or "").strip(),
+                    "last_refresh_at": str(status.get("last_refresh_at") or ""),
+                }
+            )
+            status["history"] = history[-CLIPBOARD_STATUS_HISTORY_LIMIT:]
+            if data_dir:
+                try:
+                    atomic_write_json(clipboard_status_path(data_dir), status)
+                except OSError:
+                    LOG.warning("MacRunner could not save the clipboard panel status.", exc_info=True)
+        else:
+            status["history"] = history[-CLIPBOARD_STATUS_HISTORY_LIMIT:]
     return status
 
 

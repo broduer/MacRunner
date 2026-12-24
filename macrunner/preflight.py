@@ -259,23 +259,24 @@ class PreflightManager:
 
     def all_apps_history(self) -> list[dict[str, Any]]:
         """Return up to three saved All apps runs, newest first."""
-        items: list[dict[str, Any]] = []
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        candidates: list[Any] = []
         data = read_json(self.all_apps_history_path, None)
         if isinstance(data, list):
-            for raw in data:
-                normalized = self._normalize_result(raw)
-                if normalized is not None and normalized.get("all_apps"):
-                    items.append(normalized)
-                if len(items) >= PREFLIGHT_ALL_APPS_HISTORY_LIMIT:
-                    break
-        if not items:
-            for raw in self.history():
-                normalized = self._normalize_result(raw)
-                if normalized is not None and normalized.get("all_apps"):
-                    items.append(normalized)
-                if len(items) >= PREFLIGHT_ALL_APPS_HISTORY_LIMIT:
-                    break
-        return items[:PREFLIGHT_ALL_APPS_HISTORY_LIMIT]
+            candidates.extend(data)
+        candidates.extend(self.history())
+        for raw in candidates:
+            normalized = self._normalize_result(raw)
+            if normalized is None or not normalized.get("all_apps"):
+                continue
+            signature = (str(normalized.get("generated_at") or ""), str(normalized.get("report") or ""))
+            if signature in seen:
+                continue
+            seen.add(signature)
+            merged.append(normalized)
+        merged.sort(key=lambda item: str(item.get("generated_at") or ""), reverse=True)
+        return merged[:PREFLIGHT_ALL_APPS_HISTORY_LIMIT]
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
         if app_id in (None, ""):
@@ -588,35 +589,10 @@ echo "{PREFLIGHT_END}"
                 add(check_id, label, False, skip_reason)
             return finish("The Mac could not be checked, so this app did not run.")
 
-        limits = evaluate_app_limits(record, probe) if record else None
-        if limits is not None:
-            add("macos_version", "macOS version", limits["macos"]["ok"], limits["macos"]["message"])
-            add("free_disk", "Free disk space", limits["disk"]["ok"], limits["disk"]["message"])
-            add("cpu_type", "CPU type", limits["cpu"]["ok"], limits["cpu"]["message"])
-        else:
-            macos_version = probe.get("VERSION", "").strip()
-            if not macos_version:
-                add("macos_version", "macOS version", False, "Could not read the macOS version.")
-            else:
-                add("macos_version", "macOS version", True, f"macOS {macos_version}.")
-
-            free_kb_text = probe.get("FREE_KB", "").strip()
-            try:
-                free_bytes = max(0, int(free_kb_text) * 1024)
-            except (TypeError, ValueError):
-                free_bytes = -1
-            if free_bytes < 0:
-                add("free_disk", "Free disk space", False, "Could not read free disk space on the Mac.")
-            else:
-                add("free_disk", "Free disk space", True, f"{format_bytes(free_bytes)} free.")
-
-            arch = probe.get("ARCH", "").strip()
-            brand = probe.get("CPU", "").strip()
-            cpu_desc = arch + (f" ({brand})" if brand else "")
-            if not arch:
-                add("cpu_type", "CPU type", False, "Could not read the CPU type.")
-            else:
-                add("cpu_type", "CPU type", True, f"{cpu_desc}.")
+        limits = evaluate_app_limits(record or {}, probe)
+        add("macos_version", "macOS version", limits["macos"]["ok"], limits["macos"]["message"])
+        add("free_disk", "Free disk space", limits["disk"]["ok"], limits["disk"]["message"])
+        add("cpu_type", "CPU type", limits["cpu"]["ok"], limits["cpu"]["message"])
 
         if probe.get("APPS", "").strip() == "ok":
             if record:

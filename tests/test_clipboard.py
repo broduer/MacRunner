@@ -13,6 +13,7 @@ from unittest import mock
 
 from macrunner.clipboard import (
     MAX_CLIPBOARD_CHARS,
+    clipboard_status_for_bundle,
     last_clipboard_status,
     record_clipboard_panel_status,
     render_clipboard_panel,
@@ -334,6 +335,37 @@ class ClipboardPanelStatusTests(unittest.TestCase):
         self.assertEqual(saved["state"], "fresh")
         self.assertEqual(saved["updated_at"], "2026-12-24T12:00:15Z")
         self.assertEqual(saved["history"][-1]["changed_at"], "2026-12-24T12:00:15Z")
+
+    def test_bundle_recomputes_stale_state_and_records_its_change_time(self):
+        t0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        fresh_at = t0 + timedelta(seconds=2)
+        bundle_at = fresh_at + timedelta(seconds=10)
+        record_clipboard_panel_status(self.data_dir, {"paused": False}, now=t0)
+        record_clipboard_panel_status(
+            self.data_dir, {"paused": False, "last_refresh_at": self._iso(fresh_at)}, now=fresh_at
+        )
+
+        with mock.patch("macrunner.clipboard._utcnow", return_value=bundle_at):
+            bundled = clipboard_status_for_bundle(self.data_dir)
+        self.assertEqual(bundled["state"], "stale")
+        self.assertEqual(bundled["line"], "Mac clipboard refresh is stale. Last refreshed 10s ago.")
+        self.assertEqual(bundled["changed_at"], "2026-12-24T12:00:12Z")
+        self.assertEqual(
+            [(item["state"], item["changed_at"]) for item in bundled["history"]],
+            [
+                ("idle", "2026-12-24T12:00:00Z"),
+                ("fresh", "2026-12-24T12:00:02Z"),
+                ("stale", "2026-12-24T12:00:12Z"),
+            ],
+        )
+        self.assertEqual(bundled["history"][-1]["line"], bundled["line"])
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["state"], "stale")
+        self.assertEqual(saved["changed_at"], "2026-12-24T12:00:12Z")
+        self.assertEqual(saved["history"], bundled["history"])
+
+        again = clipboard_status_for_bundle(self.data_dir, now=bundle_at)
+        self.assertEqual([item["state"] for item in again["history"]], ["idle", "fresh", "stale"])
 
     def test_record_clipboard_panel_status_rejects_invalid_payloads(self):
         cases = (

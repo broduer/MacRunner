@@ -2432,6 +2432,12 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         )
         first_history = self.page.locator("#preflight-card .preflight-history-row").first
         self.assertEqual(first_history.locator(".preflight-history-count").inner_text(), "9 passed")
+        compact = self.page.locator("#preflight-card .preflight-allapps-item").first
+        self.assertEqual(compact.locator(".preflight-allapps-tag").inner_text(), "Recheck")
+        self.assertEqual(
+            compact.locator(".preflight-allapps-counts").inner_text(),
+            "1 checked · 1 passed · 0 failed",
+        )
         saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
         self.assertEqual(len(saved), 2)
         self.assertTrue(saved[0]["recheck_failed"])
