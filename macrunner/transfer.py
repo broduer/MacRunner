@@ -6,11 +6,13 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .remote import RemoteError, _remote_path_expression, parse_remote_error
+from .archive import extract_tar_gz_to, is_app_bundle_dir
+from .remote import RemoteError, _remote_path_expression, parse_remote_error, validate_mac_app_path
 from .util import AppError, atomic_write_json, now_iso, read_json
 
 TOKEN_RE = re.compile(r"^[a-f0-9]{24}$")
@@ -32,10 +34,11 @@ def transfer_filename(remote_path: str) -> str:
 class TransferManager:
     """Store prepared downloads and send uploaded files to the Mac."""
 
-    def __init__(self, data_dir: Path, runtime: Any, uploads: Any):
+    def __init__(self, data_dir: Path, runtime: Any, uploads: Any, installer: Any = None):
         self.data_dir = Path(data_dir)
         self.runtime = runtime
         self.uploads = uploads
+        self.installer = installer
         self.root = self.data_dir / "tmp" / "transfers"
         self.root.mkdir(parents=True, exist_ok=True)
         self.cleanup_stale()
@@ -164,6 +167,77 @@ class TransferManager:
         if not isinstance(meta, dict) or not final.is_file():
             raise TransferError("This download expired. Prepare it again.", code="transfer_not_found", status=404)
         return final, meta
+
+    # ---- Mac apps -------------------------------------------------------
+
+    def list_mac_apps(self) -> dict[str, Any]:
+        """List installed .app bundles on the Mac."""
+        self.runtime.require_online()
+        host = self.runtime.get_host()
+        try:
+            result = host.list_mac_apps()
+        except RemoteError:
+            self.runtime.invalidate()
+            raise
+        if isinstance(result, dict):
+            raw_apps = result.get("apps") or []
+            truncated = bool(result.get("truncated"))
+        else:
+            raw_apps = result or []
+            truncated = False
+        apps = [item for item in raw_apps if isinstance(item, dict) and item.get("path")]
+        return {"ok": True, "apps": apps, "count": len(apps), "truncated": truncated}
+
+    def import_mac_app(self, remote_path: str) -> dict[str, Any]:
+        """Copy an installed app back from the Mac and add it to the library."""
+        if self.installer is None:
+            raise TransferError(
+                "MacRunner cannot add apps to the library in this mode.",
+                code="install_unavailable",
+                status=500,
+            )
+        canonical, bundle_name = validate_mac_app_path(remote_path)
+        self.runtime.require_online()
+        host = self.runtime.get_host()
+        work_dir = Path(tempfile.mkdtemp(prefix="return-", dir=self.root))
+        archive = work_dir / "app.tar.gz"
+        extract_dir = work_dir / "files"
+        try:
+            try:
+                host.download_app(canonical, archive)
+            except RemoteError:
+                self.runtime.invalidate()
+                raise
+            if not archive.is_file() or archive.stat().st_size <= 0:
+                raise TransferError("The Mac did not send the app files. Try again.", code="app_download_failed")
+            try:
+                warnings = extract_tar_gz_to(archive, extract_dir)
+            except AppError as exc:
+                raise TransferError(
+                    f"MacRunner could not unpack {bundle_name} from the Mac: {exc.message}",
+                    code=exc.code if exc.code in ("unsafe_archive", "archive_too_large", "invalid_archive") else "invalid_app_archive",
+                    status=400,
+                ) from None
+            bundle_dir = extract_dir / bundle_name
+            if not is_app_bundle_dir(bundle_dir):
+                raise TransferError(
+                    f"The files copied from the Mac did not contain a complete {bundle_name} bundle.",
+                    code="invalid_app_bundle",
+                    status=400,
+                )
+            result = self.installer.install_path(bundle_dir)
+            app = result.get("app") if isinstance(result, dict) else None
+            log_id = result.get("log_id") if isinstance(result, dict) else ""
+            return {
+                "ok": True,
+                "app": app or {},
+                "log_id": log_id or "",
+                "remote_path": canonical,
+                "source": "mac",
+                "warnings": warnings,
+            }
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def discard_download(self, token: str) -> None:
         if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):

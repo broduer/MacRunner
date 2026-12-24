@@ -8,6 +8,8 @@ Chromium browser is not installed.
 from __future__ import annotations
 
 import copy
+import io
+import tarfile
 import tempfile
 import threading
 import time
@@ -541,9 +543,27 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
             error_message="Earlier failure",
         )
         self.host_calls: list[tuple[str, str, str]] = []
+        self.mac_downloads: list[str] = []
+        self.fail_demo_install = False
+        self.failed_log_id = ""
+        self.original_install_path = self.app.installer.install_path
 
         def fake_install(target, move_source=False, log=None, progress=None):
             name = Path(target).name
+            if name == "Demo.app":
+                if self.fail_demo_install:
+                    log_id = self.app.install_logs.start(source_name=name, kind="folder")
+                    self.app.install_logs.finish(
+                        log_id,
+                        status="error",
+                        error_code="invalid_bundle",
+                        error_message="Demo bundle is not valid.",
+                    )
+                    error = InstallError("Demo bundle is not valid.", code="invalid_bundle")
+                    error.log_id = log_id
+                    self.failed_log_id = log_id
+                    raise error
+                return self.original_install_path(target, move_source=move_source, log=log, progress=progress)
             log_id = self.app.install_logs.start(source_name=name, kind="dmg")
             self.app.install_logs.append(log_id, f"Reading {name}")
             self.app.install_logs.finish(
@@ -578,7 +598,61 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
             self.host_calls.append(("run", str(script), ""))
             return SimpleNamespace(ok=True, returncode=0, stdout="", stderr="")
 
-        self.app.runtime.get_host = lambda *args, **kwargs: SimpleNamespace(send_file=send_file, run=run)
+        bundle = self.data_dir / "MacAppsSource" / "Demo.app"
+        contents = bundle / "Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Resources").mkdir(parents=True)
+        (contents / "Info.plist").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.demo</string>
+  <key>CFBundleName</key><string>Demo</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict>
+</plist>
+""",
+            encoding="utf-8",
+        )
+        (contents / "MacOS" / "Demo").write_text("#!/bin/sh\necho demo\n", encoding="utf-8")
+        (contents / "Resources" / "note.txt").write_text("demo resource", encoding="utf-8")
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            archive.add(bundle, arcname=bundle.name)
+        archive_bytes = buffer.getvalue()
+
+        def list_mac_apps():
+            self.host_calls.append(("list-apps", "Applications", ""))
+            return {
+                "apps": [
+                    {
+                        "name": "Demo.app",
+                        "path": "/Applications/Demo.app",
+                        "folder": "/Applications",
+                        "modified_at": "2026-12-23T12:00:00Z",
+                    },
+                    {
+                        "name": "Other.app",
+                        "path": "/Applications/Other.app",
+                        "folder": "/Applications",
+                        "modified_at": "2026-12-20T12:00:00Z",
+                    },
+                ],
+                "count": 2,
+                "truncated": False,
+            }
+
+        def download_app(remote_path, local_archive):
+            self.mac_downloads.append(remote_path)
+            target = Path(local_archive)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive_bytes)
+            return {"size_bytes": len(archive_bytes), "archive_path": str(target), "name": Path(remote_path).name}
+
+        self.app.runtime.get_host = lambda *args, **kwargs: SimpleNamespace(
+            send_file=send_file, run=run, list_mac_apps=list_mac_apps, download_app=download_app
+        )
 
     def test_pkg_only_dmg_shows_guide_logs_and_sends_dmg_to_mac(self):
         self.open_app()
@@ -616,6 +690,78 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.wait_for_function(
             "() => document.querySelector('[data-install-logs]')?.textContent.includes('Install Demo.dmg')"
         )
+
+        guide_picker = self.page.locator('[data-pkg-guide] [data-action="open-mac-app-picker"]')
+        self.assertEqual(guide_picker.count(), 1)
+        self.assertIn("Get app from Mac", guide_picker.inner_text())
+        guide_picker.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Get an app from the Mac'")
+        self.page.wait_for_selector(".mac-app-row")
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        self.page.wait_for_selector("[data-pkg-guide]")
+        self.assert_clean_console()
+
+    def test_mac_app_picker_returns_installed_app_to_library(self):
+        self.open_app()
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        get_button = self.page.locator('#modal-body [data-action="open-mac-app-picker"]')
+        self.assertEqual(get_button.count(), 1)
+        self.assertIn("Get app from Mac", get_button.inner_text())
+
+        get_button.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Get an app from the Mac'")
+        self.page.wait_for_selector(".mac-app-row")
+        self.assertEqual(self.page.locator(".mac-app-row").count(), 2)
+        self.assertIn("Demo.app", self.page.locator("#modal-body").inner_text())
+        return_button = self.page.locator("#return-mac-app-btn")
+        self.assertTrue(return_button.is_disabled())
+
+        # Cancel returns to the Install dialog.
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+
+        self.page.locator('#modal-body [data-action="open-mac-app-picker"]').click()
+        self.page.wait_for_selector(".mac-app-row")
+        self.page.locator("#mac-app-search").fill("Other")
+        self.page.wait_for_function("() => document.querySelectorAll('.mac-app-row').length === 1")
+        self.assertIn("Other.app", self.page.locator(".mac-app-row").inner_text())
+        self.assertTrue(self.page.locator("#return-mac-app-btn").is_disabled())
+        self.page.locator("#mac-app-search").fill("")
+        self.page.wait_for_function("() => document.querySelectorAll('.mac-app-row').length === 2")
+
+        self.page.locator(".mac-app-row", has_text="Demo.app").click()
+        self.page.wait_for_function("() => !document.querySelector('#return-mac-app-btn')?.disabled")
+        return_button = self.page.locator("#return-mac-app-btn")
+        self.assertIn("Bring app to library", return_button.inner_text())
+
+        # A failed install keeps the picker open and links its saved log.
+        self.fail_demo_install = True
+        return_button.click()
+        self.page.wait_for_selector(".mac-app-return-error", timeout=15000)
+        error_box = self.page.locator(".mac-app-return-error")
+        self.assertIn("Demo bundle is not valid.", error_box.inner_text())
+        log_link = error_box.locator('a[href*="/api/install/logs/"][download]')
+        self.assertEqual(log_link.count(), 1)
+        self.assertIn(self.failed_log_id, log_link.get_attribute("href"))
+        self.assertTrue(self.page.locator('#modal-title').inner_text() == "Get an app from the Mac")
+        self.page.wait_for_function("() => document.querySelector('#return-mac-app-btn') && !document.querySelector('#return-mac-app-btn').disabled")
+        # Chromium logs the expected 400 response as a resource error.
+        self.console_errors = [message for message in self.console_errors if "status of 400" not in message]
+
+        self.fail_demo_install = False
+        self.page.locator("#return-mac-app-btn").click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')", timeout=15000)
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Demo was added to your library')")
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="returned app in library")
+        self.assertEqual(self.mac_downloads, ["/Applications/Demo.app", "/Applications/Demo.app"])
+        bundle = self.app.library.bundle_path(self.app.library.list_apps()[0])
+        self.assertIsNotNone(bundle)
+        self.assertEqual((bundle / "Contents" / "Resources" / "note.txt").read_text(encoding="utf-8"), "demo resource")
+
+        self.page.locator('a[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page')?.textContent.includes('Demo')")
         self.assert_clean_console()
 
 

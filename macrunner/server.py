@@ -166,7 +166,7 @@ class AppContext:
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
         self.storage = StorageManager(self.data_dir, gate=self.vm_gate)
-        self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads)
+        self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         try:
             self.backups.cleanup_stale()
@@ -704,6 +704,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if match:
                 self._handle_download(match.group(1))
                 return
+            if path == "/api/transfer/mac-apps":
+                self._send_json(200, app.transfers.list_mac_apps())
+                return
             if path == "/api/runtime/ssh-key":
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
@@ -867,6 +870,24 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if not isinstance(remote_path, str):
                     raise AppError("Enter a file path on the Mac.", code="bad_request")
                 result = app.transfers.prepare_download(remote_path)
+                self._send_json(200, result)
+                return
+            if path == "/api/transfer/mac-app":
+                body = self._read_json()
+                remote_path = body.get("path")
+                if not isinstance(remote_path, str) or not remote_path.strip():
+                    raise AppError("Choose an app from the Mac.", code="bad_request")
+                try:
+                    result = app.transfers.import_mac_app(remote_path)
+                except AppError as exc:
+                    log_id = str(getattr(exc, "log_id", "") or "")
+                    if log_id:
+                        data = dict(getattr(exc, "data", None) or {})
+                        data["log_id"] = log_id
+                        raise AppError(
+                            exc.message, code=exc.code, status=exc.status, detail=exc.detail, data=data
+                        ) from None
+                    raise
                 self._send_json(200, result)
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)

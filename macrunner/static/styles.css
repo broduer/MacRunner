@@ -657,6 +657,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .install-drop strong { font-family: var(--font-display); font-size: 1.17rem; font-weight: 720; letter-spacing: -0.012em; }
 .install-drop p { max-width: 48ch; color: var(--ink-2); font-size: 12.5px; line-height: 1.5; }
 .install-methods { display: flex; align-items: center; justify-content: center; gap: 9px; flex-wrap: wrap; margin-top: 7px; }
+.install-mac-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.install-mac-note code { font-family: var(--font-mono); font-size: 11px; }
 .install-hint { color: var(--muted); font-size: 12px; line-height: 1.5; text-align: center; }
 .job-list { display: flex; flex-direction: column; gap: 10px; }
 .job-row { display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
@@ -1072,6 +1074,44 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .disk-resize-row .field { flex: 1 1 190px; max-width: 260px; }
 .disk-resize-row .btn { margin-bottom: 1px; }
 .transfer-progress { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+.transfer-mac-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 14px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 14px; background: #f8fafd; }
+.transfer-mac-copy { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.transfer-mac-row strong { font-size: 13px; font-weight: 660; }
+.transfer-mac-row .hint { margin: 0; }
+.transfer-mac-row .btn { flex: none; }
+/* Bring an installed app back from the Mac */
+.mac-app-tools { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.mac-app-search { max-width: none; flex: 1 1 240px; }
+.mac-app-list { display: flex; flex-direction: column; gap: 7px; max-height: min(42vh, 360px); overflow-y: auto; padding: 2px; margin: -2px; }
+.mac-app-row { position: relative; display: flex; align-items: center; gap: 10px; padding: 10px 11px; border: 1.5px solid var(--line); border-radius: 13px; background: #fff; cursor: pointer; transition: border-color 0.15s, background 0.15s, box-shadow 0.15s; }
+.mac-app-row:hover { border-color: var(--line-strong); background: #fbfdff; }
+.mac-app-row:focus-within { outline: 3px solid rgba(10, 111, 232, 0.45); outline-offset: 2px; }
+.mac-app-row.is-selected { border-color: var(--blue); background: linear-gradient(165deg, #f2f8ff, #ffffff); box-shadow: 0 0 0 3px rgba(10, 111, 232, 0.1); }
+.mac-app-row.is-disabled { cursor: default; opacity: 0.65; }
+.mac-app-row input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.mac-app-row-icon { flex: none; width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--blue-50); color: var(--blue-700); }
+.mac-app-row-icon .icon { width: 18px; height: 18px; }
+.mac-app-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mac-app-row-main strong { font-size: 13.5px; font-weight: 660; overflow-wrap: anywhere; }
+.mac-app-row-main span { color: var(--muted); font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
+.mac-app-row-check { flex: none; width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid var(--line-strong); display: grid; place-items: center; color: transparent; background: #fff; }
+.mac-app-row.is-selected .mac-app-row-check { border-color: var(--blue); background: var(--blue); color: #fff; }
+.mac-app-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 14px; text-align: center; border: 1px dashed var(--line-strong); border-radius: 14px; background: #fafcff; color: var(--ink-2); font-size: 12.5px; line-height: 1.5; }
+.mac-app-empty .icon { width: 24px; height: 24px; color: var(--muted); }
+.mac-app-empty strong { font-family: var(--font-display); font-size: 1rem; font-weight: 720; color: var(--ink); }
+.mac-app-empty.is-error { border-color: #f2c9c0; background: #fff8f6; color: #a53722; }
+.mac-app-empty.is-error .icon { color: var(--coral); }
+.mac-app-empty.is-error strong { color: #a53722; }
+.mac-app-empty .btn { margin-top: 4px; }
+.mac-app-busy { display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; border: 1px solid #cfe2f7; border-radius: 14px; background: #f5faff; color: var(--ink-2); font-size: 12.5px; line-height: 1.45; }
+.mac-app-busy-head { display: flex; align-items: center; gap: 8px; color: var(--ink); }
+.mac-app-busy-head strong { font-family: var(--font-display); font-size: 0.98rem; font-weight: 720; overflow-wrap: anywhere; }
+.mac-app-busy p { margin: 0; }
+.mac-app-note { margin: 0; display: flex; align-items: flex-start; gap: 7px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.mac-app-note .icon { flex: none; width: 14px; height: 14px; margin-top: 1px; }
+.mac-app-note code { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
+.mac-app-return-error { margin-top: 0; flex-wrap: wrap; }
+.mac-app-return-error .btn { flex: none; margin-left: auto; white-space: nowrap; }
 .storage-row { align-items: flex-start; }
 .storage-check { flex: none; padding-top: 2px; }
 .storage-check input { width: 16px; height: 16px; accent-color: #0a6fe8; cursor: pointer; }

@@ -31,7 +31,25 @@ from .sshkey import ensure_ssh_key
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
-COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "cleanup", "logs", "version")
+COMMANDS = (
+    "serve",
+    "install",
+    "list",
+    "launch",
+    "quit",
+    "remove",
+    "doctor",
+    "diagnostics",
+    "runtime",
+    "vm",
+    "send",
+    "receive",
+    "mac-apps",
+    "return-app",
+    "cleanup",
+    "logs",
+    "version",
+)
 
 
 def _print_error(message: str) -> None:
@@ -46,7 +64,7 @@ def _print_pkg_only_guide(data: Any) -> None:
     print("  1. Use a ZIP or .app build from the app maker if one is available, then run macrunner install on it.", file=sys.stderr)
     print("  2. Or copy the DMG to the Mac: macrunner send <path-to-DMG> --folder MacRunner", file=sys.stderr)
     print("  3. Open the Mac display, open the DMG in Finder, and run the .pkg installer inside macOS.", file=sys.stderr)
-    print("  4. Copy the installed app from /Applications on the Mac to this PC, then run: macrunner install <App.app>", file=sys.stderr)
+    print("  4. Bring the installed app back from Applications: use Get app from Mac in MacRunner, or run: macrunner return-app <App>", file=sys.stderr)
 
 
 def _stop_timeout(value: str) -> float:
@@ -388,6 +406,83 @@ def cmd_receive(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     print(f"Saved {result['filename']} ({format_bytes(result.get('size_bytes'))}) to {result['path']}.")
+    return 0
+
+
+def cmd_mac_apps(args: argparse.Namespace) -> int:
+    context = _context()
+    result = context.transfers.list_mac_apps()
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    apps = result.get("apps") or []
+    if not apps:
+        print("No apps found in /Applications or ~/Applications on the Mac.")
+        return 0
+    print(f"{'App':<32}  {'Folder':<15}  Modified")
+    for app in apps:
+        name = str(app.get("name") or "")[:32]
+        folder = str(app.get("folder") or "")[:15]
+        modified = str(app.get("modified_at") or "")[:16].replace("T", " ")
+        print(f"{name:<32}  {folder:<15}  {modified}")
+    if result.get("truncated"):
+        print("Showing the 300 newest apps. Use the full .app path with return-app for others.")
+    print("Bring one back: macrunner return-app <app-name-or-path>")
+    return 0
+
+
+def _match_mac_app(apps: list[dict[str, Any]], target: str) -> dict[str, Any]:
+    query = target.strip().lower()
+    wanted = query if query.endswith(".app") else f"{query}.app"
+    exact = [app for app in apps if str(app.get("name") or "").lower() == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    stem = query[:-4] if query.endswith(".app") else query
+    matches = exact or [app for app in apps if stem and stem in str(app.get("name") or "").lower()]
+    if not matches:
+        raise AppError(
+            f"No app on the Mac matches “{target}”. Run `macrunner mac-apps` to list apps.",
+            code="app_not_found",
+            status=404,
+        )
+    if len(matches) > 1:
+        closer = [app for app in matches if str(app.get("name") or "").lower().removesuffix(".app") == stem]
+        if len(closer) == 1:
+            return closer[0]
+        names = ", ".join(str(app.get("name") or app.get("path") or "") for app in matches[:6])
+        raise AppError(
+            f"More than one app on the Mac matches “{target}”: {names}. Use the full app name or path.",
+            code="ambiguous_app",
+            status=409,
+        )
+    return matches[0]
+
+
+def cmd_return_app(args: argparse.Namespace) -> int:
+    context = _context()
+    target = str(args.app or "").strip()
+    if not target:
+        raise AppError("Enter an app name or path in /Applications on the Mac.", code="bad_request")
+    remote_path = target
+    if "/" not in target and not target.startswith("~"):
+        listing = context.transfers.list_mac_apps()
+        remote_path = str(_match_mac_app(listing.get("apps") or [], target).get("path") or "")
+    result = context.transfers.import_mac_app(remote_path)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    app = result.get("app") or {}
+    name = app.get("name") or remote_path.rstrip("/").rsplit("/", 1)[-1]
+    version = app.get("version") or ""
+    print(f"Added {name} {version}".rstrip() + " to the library.")
+    if app.get("id"):
+        print(f"  ID: {app['id']}")
+    print(f"  Copied from: {result.get('remote_path') or remote_path}")
+    log_id = result.get("log_id")
+    if log_id:
+        print(f"  Install log: {log_id} (export: macrunner logs --export {log_id} -o install.log)")
+    for warning in result.get("warnings") or []:
+        print(f"  Note: {warning}")
     return 0
 
 
@@ -861,6 +956,15 @@ def build_parser() -> argparse.ArgumentParser:
     receive.add_argument("--output", "-o", default=None, help="Local file or folder path (default: current folder)")
     receive.add_argument("--json", action="store_true", help="Print JSON")
     receive.set_defaults(func=cmd_receive)
+
+    mac_apps = sub.add_parser("mac-apps", help="List apps in /Applications and ~/Applications on the Mac")
+    mac_apps.add_argument("--json", action="store_true", help="Print JSON")
+    mac_apps.set_defaults(func=cmd_mac_apps)
+
+    return_app = sub.add_parser("return-app", help="Copy an installed app from the Mac into the library")
+    return_app.add_argument("app", help="App name or path in /Applications on the Mac")
+    return_app.add_argument("--json", action="store_true", help="Print JSON")
+    return_app.set_defaults(func=cmd_return_app)
 
     cleanup = sub.add_parser("cleanup", help="Show or remove old MacRunner caches and temporary files")
     cleanup.add_argument("--clean", action="store_true", help="Remove safe reclaimable items")

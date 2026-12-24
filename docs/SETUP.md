@@ -165,12 +165,18 @@ The local QEMU VM is the default and does not need a second computer. Remote mod
 
 Remote screen sharing uses a local SSH tunnel: MacRunner forwards a loopback port on this PC to the Mac's Screen Sharing port through SSH. VNC traffic does not go over the network in clear text. The tunnel closes when MacRunner stops.
 
-In remote mode, the **File transfer** card on the Runtime page can send one file to a folder in the Mac user's home (`MacRunner` by default) or download a file from the Mac. From a terminal, use:
+In remote mode, the **File transfer** card on the Runtime page can send one file to a folder in the Mac user's home (`MacRunner` by default), download a file from the Mac, or bring an installed app into the library. From a terminal, use:
 
 ```
 macrunner send report.pdf --folder Downloads
 macrunner receive ~/Documents/report.pdf -o report.pdf
+macrunner mac-apps
+macrunner return-app "Demo"
 ```
+
+**Get app from Mac…** on the File transfer card opens a picker with the `.app` bundles in `/Applications` and `~/Applications` on the Mac, newest first. Choose an app and click **Bring app to library**. MacRunner streams the app folder over SSH as a compressed archive, checks every path, size, and link, extracts it in a temporary folder, and adds it to your library. The original app stays on the Mac. Large apps can take a few minutes. If the app has symbolic links and Windows does not allow MacRunner to create them, MacRunner copies the linked files and folders when it can (directory links become real folders) and shows a warning.
+
+`macrunner mac-apps [--json]` lists the apps on the Mac. `macrunner return-app <app-name-or-path> [--json]` matches an app name (for example `Demo` or `Demo.app`) or takes a full `/Applications/Demo.app` path. The API also serves `GET /api/transfer/mac-apps` and `POST /api/transfer/mac-app` with `{"path": "/Applications/Demo.app"}`.
 
 MacRunner also checks an app's minimum macOS version before launch. If the connected Mac has an older macOS version, launch stops and tells you which version the app needs.
 
@@ -180,7 +186,7 @@ Some DMGs contain only a `.pkg` installer and no `.app` bundle. MacRunner cannot
 
 1. Click **Copy DMG to Mac and open**. MacRunner uploads the DMG to `~/MacRunner/` on the Mac and opens it. In the local VM, click **Open display** to see the macOS desktop.
 2. Run the `.pkg` installer in the macOS display.
-3. Copy the installed app from `/Applications` on the Mac to this PC, then drop the `.app` folder into **Install an app**.
+3. Click **Get app from Mac** in the guide, choose the app that the `.pkg` installed, and click **Bring app to library**. The picker is also in **Install an app** and the Runtime **File transfer** card, so you can open the display, run the installer, and return later. On the command line, use `macrunner return-app <App>`.
 
 A ZIP or `.app` build from the vendor installs in one step when one is available. The uploaded DMG stays in its upload session so the guide can be retried without sending the file again. On the command line, `macrunner install` prints the same steps and a hint to export the install log.
 
@@ -249,7 +255,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
-| A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then move the installed `.app` from `/Applications` to this PC and drop it into **Install an app**. A ZIP or `.app` build from the vendor is faster when available. |
+| A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then click **Get app from Mac** and choose the installed app (or run `macrunner return-app <App>`). A ZIP or `.app` build from the vendor is faster when available. |
 | Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.

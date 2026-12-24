@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,10 @@ REMOTE_REL_RE = re.compile(r"^\.macrunner/[A-Za-z0-9._/-]{1,120}$")
 FINGERPRINT_RE = re.compile(r"^[a-f0-9]{64}$")
 RUNNING_RE = re.compile(r"Applications/MacRunner/([a-f0-9]{12})/")
 MAX_REMOTE_ERROR = 700
+APP_LIST_MARKER = "MACRUNNER_APPS_V1"
+APP_LIST_END = "MACRUNNER_APPS_END"
+MAX_MAC_APPS = 300
+_WINDOWS_RESERVED_APP_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
 
 
 class RemoteError(AppError):
@@ -101,6 +106,47 @@ def parse_remote_error(result: CommandResult) -> str:
     if snippets:
         return truncate(" ".join(snippets[-4:]), MAX_REMOTE_ERROR)
     return "The command on the Mac failed."
+
+
+def _valid_mac_app_name(name: str) -> bool:
+    if not name or len(name) > 200 or not name.lower().endswith(".app"):
+        return False
+    if name[0] in " .-" or name[-1] in " .":
+        return False
+    if _WINDOWS_RESERVED_APP_RE.match(name):
+        return False
+    for ch in name:
+        if ord(ch) < 32 or ord(ch) == 127 or ch in '/\\:*?"<>|':
+            return False
+    return True
+
+
+def validate_mac_app_path(remote_path: str) -> tuple[str, str]:
+    """Return (canonical path, bundle name) for an app inside Applications on the Mac."""
+    if not isinstance(remote_path, str):
+        raise RemoteError("Choose an app from Applications on the Mac.", code="invalid_app_path", status=400)
+    raw = remote_path.strip()
+    if not raw or len(raw) > 260 or "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise RemoteError("Choose an app from Applications on the Mac.", code="invalid_app_path", status=400)
+    if raw.endswith("/"):
+        raw = raw[:-1]
+    if raw.startswith("/Applications/"):
+        name = raw[len("/Applications/") :]
+        canonical = f"/Applications/{name}"
+    elif raw.startswith("~/Applications/"):
+        name = raw[len("~/Applications/") :]
+        canonical = f"~/Applications/{name}"
+    else:
+        raise RemoteError("Choose an app from /Applications or ~/Applications on the Mac.", code="invalid_app_path", status=400)
+    if not _valid_mac_app_name(name):
+        raise RemoteError("Choose an app from /Applications or ~/Applications on the Mac.", code="invalid_app_path", status=400)
+    return canonical, name
+
+
+def _iso_utc(timestamp: int) -> str:
+    if timestamp <= 0:
+        return ""
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _remote_path_expression(remote_path: str) -> str:
@@ -505,6 +551,148 @@ echo "MACRUNNER_TRANSFER_SENT"
             "remote_path": f"~/{remote_folder}/{filename}",
             "size_bytes": source.stat().st_size,
         }
+
+    def list_mac_apps(self, timeout: int = 60) -> dict[str, Any]:
+        """List .app bundles in /Applications and ~/Applications on the Mac."""
+        self.validate()
+        script = f"""set -u
+echo "{APP_LIST_MARKER}"
+for ROOT in /Applications "$HOME/Applications"; do
+  [ -d "$ROOT" ] || continue
+  find "$ROOT" -mindepth 1 -maxdepth 1 -type d -iname '*.app' -print 2>/dev/null | while IFS= read -r APP; do
+    MTIME=$(stat -f '%m' "$APP" 2>/dev/null || echo 0)
+    case "$APP" in
+      "$HOME/Applications/"*) APP="~/Applications/${{APP#"$HOME/Applications/"}}" ;;
+    esac
+    printf '%s\\t%s\\n' "$MTIME" "$APP"
+  done
+done
+echo "{APP_LIST_END}"
+"""
+        result = self.run(script, timeout=timeout)
+        if not result.ok:
+            raise RemoteError(parse_remote_error(result))
+        lines = (result.stdout or "").splitlines()
+        start = next((index for index, line in enumerate(lines) if line.strip() == APP_LIST_MARKER), None)
+        if start is None:
+            raise RemoteError("The Mac did not return an app list. Check the SSH connection, then try again.")
+        ended = False
+        apps: dict[str, dict[str, Any]] = {}
+        for line in lines[start + 1 :]:
+            if line.strip() == APP_LIST_END:
+                ended = True
+                break
+            if "\t" not in line:
+                continue
+            raw_mtime, raw_path = line.split("\t", 1)
+            try:
+                canonical, name = validate_mac_app_path(raw_path)
+            except RemoteError:
+                continue
+            try:
+                modified_ts = max(0, int(float(raw_mtime.strip())))
+            except ValueError:
+                modified_ts = 0
+            key = canonical.lower()
+            existing = apps.get(key)
+            if existing is not None and existing["modified_ts"] >= modified_ts:
+                continue
+            folder = "/Applications" if canonical.startswith("/Applications/") else "~/Applications"
+            apps[key] = {
+                "name": name,
+                "path": canonical,
+                "folder": folder,
+                "modified_at": _iso_utc(modified_ts),
+                "modified_ts": modified_ts,
+            }
+        if not ended:
+            raise RemoteError("The Mac app list ended early. Try again.")
+        ordered = sorted(apps.values(), key=lambda item: (-item["modified_ts"], item["name"].lower()))
+        total = len(ordered)
+        limited = ordered[:MAX_MAC_APPS]
+        for item in limited:
+            item.pop("modified_ts", None)
+        return {"apps": limited, "count": len(limited), "truncated": total > MAX_MAC_APPS}
+
+    def download_folder(self, remote_path: str, local_archive: Path, timeout: int = 1800) -> dict[str, Any]:
+        """Stream one app folder from Applications on the Mac as a tar.gz archive."""
+        canonical, _name = validate_mac_app_path(remote_path)
+        self.validate()
+        expression = _remote_path_expression(canonical)
+        target = Path(local_archive)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RemoteError(f"Could not create the local download folder: {exc}") from None
+        script = f"""set -eu
+SRC={expression}
+if [ ! -d "$SRC" ]; then echo "MACRUNNER_ERROR:MacRunner could not find that app in Applications on the Mac." >&2; exit 44; fi
+if [ ! -f "$SRC/Contents/Info.plist" ]; then echo "MACRUNNER_ERROR:That folder is not a complete app bundle (Contents/Info.plist is missing)." >&2; exit 45; fi
+PARENT=$(dirname "$SRC")
+NAME=$(basename "$SRC")
+COPYFILE_DISABLE=1 tar -C "$PARENT" -czf - -- "$NAME"
+"""
+        args = [
+            self.ssh_path or "ssh",
+            "-T",
+            "-p",
+            str(self.port),
+            *self._common_opts(),
+            self.destination,
+            script,
+        ]
+        proc = None
+        try:
+            with target.open("wb") as output:
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.PIPE,
+                    creationflags=_creation_flags(),
+                )
+                _stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RemoteError("Copying the app from the Mac timed out.") from None
+        except OSError as exc:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RemoteError(f"Could not start the app download: {exc}") from None
+        if proc.returncode != 0:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            text = (stderr or b"").decode("utf-8", "replace")
+            if "MACRUNNER_ERROR:" in text:
+                raise RemoteError(parse_remote_error(CommandResult(proc.returncode, "", text)))
+            lowered = text.lower()
+            if "no such file or directory" in lowered:
+                raise RemoteError("MacRunner could not find that app in Applications on the Mac.")
+            raise RemoteError(friendly_ssh_error(text, self.host, self.port))
+        size = target.stat().st_size if target.is_file() else 0
+        if size <= 0:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RemoteError("The Mac did not send the app files. Try again.")
+        return {"size_bytes": size, "archive_path": str(target), "name": canonical.rsplit("/", 1)[-1]}
+
+    def download_app(self, remote_path: str, local_archive: Path, timeout: int = 1800) -> dict[str, Any]:
+        return self.download_folder(remote_path, local_archive, timeout=timeout)
 
     def download(self, remote_path: str, local_path: Path, timeout: int = 1800) -> dict[str, Any]:
         """Copy one file from the Mac to a local path using SSH."""

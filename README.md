@@ -101,6 +101,8 @@ App uploads use resumable chunks. If the connection drops, MacRunner asks the se
 
 In remote mode, use the **File transfer** card on the Runtime page to send a file from this PC to a folder inside the Mac user's home (default `MacRunner`) or to download a file from the Mac through SSH. Downloads are prepared to a temporary file and removed after the browser fetches them. The same actions are `macrunner send <file> [--folder NAME]` and `macrunner receive <remote-path> [-o LOCAL]`.
 
+The same card has **Get app from Mac…**. It lists the `.app` bundles in `/Applications` and `~/Applications` on the Mac, newest first. Pick one and MacRunner downloads the app folder as a compressed stream, checks the archive, and adds the app to your library. The original app stays on the Mac. The picker is also in the **Install an app** dialog and in the `.pkg` guide. On the command line, use `macrunner mac-apps [--json]` to list apps and `macrunner return-app <app-name-or-path> [--json]` to bring one back. The API serves `GET /api/transfer/mac-apps` and `POST /api/transfer/mac-app` with `{"path": "/Applications/Name.app"}`.
+
 ## Data-folder cleanup
 
 The **Data folder** card on the Runtime page scans safe, disposable locations: setup download cache, old setup staging folders, abandoned upload sessions, old install staging, old removal trash, and old temporary files. It shows each item's size and lets you select what to remove. `macrunner cleanup` lists items; `macrunner cleanup --clean` removes all safe items, or add `--ids tools-cache stale-tmp` to limit it. Installed apps, VM disks, backups, keys, and settings are never included.
@@ -123,7 +125,7 @@ Some DMGs contain only a `.pkg` installer and no `.app` bundle. MacRunner cannot
 
 1. In the install dialog, click **Copy DMG to Mac and open**. MacRunner uploads the DMG you already sent to `~/MacRunner/` and opens it inside macOS. In the VM, open **Open display** first.
 2. Run the `.pkg` installer in the macOS display.
-3. Copy the installed app from `/Applications` on the Mac to this PC, then drop the `.app` folder into **Install an app**.
+3. Click **Get app from Mac** in the guide (or in **Install an app** or the Runtime **File transfer** card), choose the installed app, and click **Bring app to library**. You can also run `macrunner return-app <App>` or drop the `.app` folder into **Install an app**.
 
 If the vendor offers a ZIP or `.app` build, use that instead; it installs in one step. The uploaded DMG is kept so you can retry the guide without uploading it again.
 
@@ -162,6 +164,8 @@ python -m macrunner diagnostics
 python -m macrunner runtime status | test | ssh-key [--json]
 python -m macrunner send <file> [--folder NAME] [--json]
 python -m macrunner receive <remote-path> [-o LOCAL] [--json]
+python -m macrunner mac-apps [--json]
+python -m macrunner return-app <app-name-or-path> [--json]
 python -m macrunner cleanup [--clean] [--ids ITEM ...] [--json]
 ```
 
@@ -229,7 +233,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
