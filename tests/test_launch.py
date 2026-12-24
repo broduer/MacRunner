@@ -377,6 +377,61 @@ class RuntimeLaunchFlowTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "vm_not_ready")
         self.runtime.status.assert_not_called()
         self.host.ensure_installed.assert_not_called()
+        self.host.launch.assert_not_called()
+
+    def test_launch_writes_phases_and_copy_progress_to_launch_log(self):
+        state = {"running": False}
+        self.qemu.status.side_effect = lambda cfg: {"running": state["running"]}
+
+        def fake_start():
+            state["running"] = True
+            return {"already_running": False, "pid": 4321}
+
+        self.runtime.start_vm = mock.Mock(side_effect=fake_start)
+        self.runtime.status = mock.Mock(
+            return_value={"online": True, "macos": {"version": "14.6.1", "arch": "arm64"}}
+        )
+
+        def fake_ensure(record, library, progress=None):
+            progress({"phase": "copying", "message": "Copying Test App to the Mac…", "bytes_done": 5, "bytes_total": 100})
+            progress({"phase": "copying", "message": "Copying Test App to the Mac…", "bytes_done": 15, "bytes_total": 100})
+            progress({"phase": "copying", "message": "Copying Test App to the Mac…", "bytes_done": 100, "bytes_total": 100})
+            progress({"phase": "installing", "message": "Installing Test App on the Mac…"})
+            return True
+
+        self.host.ensure_installed.side_effect = fake_ensure
+        self.runtime.launch(APP_ID, progress=[].append)
+
+        text = self.runtime.launch_log_path.read_text(encoding="utf-8")
+        self.assertIn("Launch started for Test App (abcdef012345).", text)
+        self.assertIn("checking: Checking the macOS VM…", text)
+        self.assertIn("starting_vm: Starting the macOS VM…", text)
+        self.assertIn("copying: Copying Test App to the Mac…", text)
+        self.assertIn("copying: 15%", text)
+        self.assertIn("copying: 100%", text)
+        self.assertIn("installing: Installing Test App on the Mac…", text)
+        self.assertIn("launching: Opening Test App on the Mac…", text)
+        self.assertIn("Launch finished for Test App (abcdef012345): started the VM, copied the app.", text)
+
+    def test_launch_logs_failures_and_stays_bounded(self):
+        self.qemu.status.return_value = {"running": True}
+        self.runtime.status = mock.Mock(
+            return_value={"online": False, "reason": "SSH login was rejected. Check the user name."}
+        )
+        with self.assertRaises(RuntimeOffline):
+            self.runtime.launch(APP_ID)
+        text = self.runtime.launch_log_text()
+        self.assertIn("Launch failed for Test App (abcdef012345): runtime_offline:", text)
+        self.assertIn("login was rejected", text)
+
+        self.runtime.MAX_LAUNCH_LOG_BYTES = 4096
+        for index in range(100):
+            self.runtime._write_launch_log(f"line {index} " + "X" * 600)
+        raw = self.runtime.launch_log_path.read_bytes()
+        self.assertLessEqual(len(raw), self.runtime.MAX_LAUNCH_LOG_BYTES + 700)
+        self.assertTrue(raw.startswith(b"[Earlier launch log lines were removed.]\n"))
+        self.assertIn(b"line 99", raw)
+        self.assertNotIn(b"line 0 ", raw)
 
 
 class LaunchJobManagerTests(unittest.TestCase):

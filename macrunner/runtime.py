@@ -20,7 +20,7 @@ from .library import Library
 from .qemu import QemuManager
 from .remote import MacHost, RemoteError, find_ssh_tool
 from .tunnel import VncTunnel
-from .util import AppError, is_windows, port_open, truncate
+from .util import AppError, format_bytes, is_windows, now_iso, port_open, truncate
 
 
 class RuntimeOffline(AppError):
@@ -67,6 +67,7 @@ class RuntimeManager:
     CACHE_TTL = 4.0
     LAUNCH_SSH_TIMEOUT = 180.0
     LAUNCH_SSH_POLL_INTERVAL = 1.0
+    MAX_LAUNCH_LOG_BYTES = 512 * 1024
     _PERMANENT_SSH_ERRORS = (
         "login was rejected",
         "host key",
@@ -96,6 +97,8 @@ class RuntimeManager:
         self.data_dir = Path(data_dir)
         self.tmp_dir = self.data_dir / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.launch_log_path = self.data_dir / "logs" / "launch.log"
+        self._launch_log_lock = threading.Lock()
         self._vnc_tunnel = vnc_tunnel if vnc_tunnel is not None else VncTunnel(self.data_dir)
         self._lock = threading.RLock()
         self._cache_key: str | None = None
@@ -499,6 +502,92 @@ class RuntimeManager:
                 )
             time.sleep(min(interval, remaining))
 
+    def _write_launch_log(self, message: str) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        line = f"[{now_iso()}] {text[:1500]}\n".encode("utf-8", errors="replace")
+        with self._launch_log_lock:
+            try:
+                self.launch_log_path.parent.mkdir(parents=True, exist_ok=True)
+                if self.launch_log_path.is_file():
+                    size = self.launch_log_path.stat().st_size
+                    if size + len(line) > self.MAX_LAUNCH_LOG_BYTES:
+                        raw = self.launch_log_path.read_bytes()
+                        keep = raw[-(self.MAX_LAUNCH_LOG_BYTES // 2) :]
+                        newline = keep.find(b"\n")
+                        if 0 <= newline < len(keep) - 1:
+                            keep = keep[newline + 1 :]
+                        self.launch_log_path.write_bytes(
+                            b"[Earlier launch log lines were removed.]\n" + keep
+                        )
+                with self.launch_log_path.open("ab") as handle:
+                    handle.write(line)
+            except OSError:
+                pass
+
+    def launch_log_text(self, max_bytes: int = 2 * 1024 * 1024) -> str:
+        """Return the newest part of the launch log."""
+        limit = max(1, int(max_bytes or 0))
+        with self._launch_log_lock:
+            try:
+                size = self.launch_log_path.stat().st_size
+                with self.launch_log_path.open("rb") as handle:
+                    truncated = size > limit
+                    if truncated:
+                        handle.seek(size - limit)
+                    data = handle.read(limit if truncated else size)
+            except OSError:
+                return ""
+        if truncated:
+            newline = data.find(b"\n")
+            if 0 <= newline < len(data) - 1:
+                data = data[newline + 1 :]
+        text = data.decode("utf-8", errors="replace")
+        if truncated:
+            text = "[Earlier launch log output was omitted.]\n" + text
+        return text
+
+    def _log_launch_progress(
+        self,
+        app_name: str,
+        app_id: str,
+        event: Any,
+        last: dict[str, Any],
+    ) -> None:
+        if not isinstance(event, dict):
+            return
+        phase = str(event.get("phase") or "")
+        message = str(event.get("message") or "")
+        if not phase and not message:
+            return
+        prefix = f"Launch {app_name} ({app_id})"
+        if phase == "copying":
+            try:
+                done = max(0, int(event.get("bytes_done") or 0))
+                total = max(0, int(event.get("bytes_total") or 0))
+            except (TypeError, ValueError):
+                done = total = 0
+            percent = max(0, min(100, int(done * 100 / total))) if total else 0
+            bucket = percent // 10 if total else -1
+            if last.get("phase") != "copying":
+                last["phase"] = "copying"
+                last["bucket"] = bucket
+                last["message"] = message
+                self._write_launch_log(f"{prefix} copying: {message}")
+            elif bucket >= 0 and bucket != last.get("bucket"):
+                last["bucket"] = bucket
+                self._write_launch_log(
+                    f"{prefix} copying: {percent}% ({format_bytes(done)} of {format_bytes(total)})"
+                )
+            return
+        if phase != last.get("phase") or message != last.get("message"):
+            last["phase"] = phase
+            last["message"] = message
+            last["bucket"] = None
+            detail = f"{phase}: {message}".strip(": ")
+            self._write_launch_log(f"{prefix} {detail}")
+
     def launch(
         self,
         app_id: str,
@@ -507,6 +596,47 @@ class RuntimeManager:
     ) -> dict[str, Any]:
         record = self._require_app(app_id)
         cfg = self.config_store.load()
+        app_name = str(record.get("name") or app_id)
+        app_id_text = str(record.get("id") or app_id)
+        self._write_launch_log(f"Launch started for {app_name} ({app_id_text}).")
+        last: dict[str, Any] = {"phase": "", "message": "", "bucket": None}
+
+        def report(event: dict[str, Any]) -> None:
+            self._log_launch_progress(app_name, app_id_text, event, last)
+            if progress is not None:
+                try:
+                    progress(event)
+                except Exception:
+                    pass
+
+        try:
+            result = self._launch_on_target(record, cfg, report)
+        except AppError as exc:
+            self._write_launch_log(
+                f"Launch failed for {app_name} ({app_id_text}): {exc.code}: {exc.message}"
+            )
+            raise
+        except Exception as exc:
+            self._write_launch_log(
+                f"Launch failed for {app_name} ({app_id_text}): unexpected error: {truncate(str(exc), 300)}"
+            )
+            raise
+        extras = []
+        if result.get("started_vm"):
+            extras.append("started the VM")
+        if result.get("installed_now"):
+            extras.append("copied the app")
+        suffix = ": " + ", ".join(extras) if extras else ""
+        self._write_launch_log(f"Launch finished for {app_name} ({app_id_text}){suffix}.")
+        return result
+
+    def _launch_on_target(
+        self,
+        record: dict[str, Any],
+        cfg: dict[str, Any],
+        progress: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        app_id = str(record.get("id") or "")
         started_vm = False
         if cfg["runtime"]["mode"] == "qemu":
             self._emit_launch_progress(progress, "checking", "Checking the macOS VM…")
