@@ -104,6 +104,19 @@ class FakeVncServerTests(unittest.TestCase):
         sock.close()
         _wait_until(lambda: self.server.snapshot()["active_connections"] == 0)
 
+    def test_server_cut_text_sends_clipboard_to_connected_client(self):
+        sock = self._connect()
+        _wait_until(lambda: self.server.snapshot()["handshakes"] == 1)
+
+        self.assertEqual(self.server.send_clipboard("echo café"), 1)
+        header = _recv_exact(sock, 8)
+        self.assertEqual(header[0], 3)
+        length = struct.unpack(">I", header[4:8])[0]
+        self.assertEqual(_recv_exact(sock, length).decode("latin-1"), "echo café")
+        self.assertEqual(self.server.snapshot()["sent_clipboard"], ["echo café"])
+        sock.close()
+        _wait_until(lambda: self.server.snapshot()["active_connections"] == 0)
+
     def test_server_accepts_a_new_connection_and_bad_client_closes_cleanly(self):
         bad = socket.create_connection((self.server.host, self.server.port), timeout=3.0)
         self.addCleanup(bad.close)

@@ -3623,6 +3623,10 @@ async function connectVNC({ silent = false } = {}) {
     const canvasTarget = document.getElementById("vnc-target");
     if (canvasTarget) canvasTarget.focus?.({ preventScroll: true });
   });
+  rfb.addEventListener("clipboard", (event) => {
+    if (state.vnc.rfb !== rfb) return;
+    clipboard.onDisplayClipboard(event);
+  });
   rfb.addEventListener("disconnect", (event) => {
     if (state.vnc.rfb !== rfb) return;
     const clean = Boolean(event.detail?.clean);

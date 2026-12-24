@@ -57,6 +57,7 @@ class FakeVncServer:
         self._clients: list[socket.socket] = []
         self._stop = threading.Event()
         self._lock = threading.RLock()
+        self._send_lock = threading.Lock()
         self.connections = 0
         self.active_connections = 0
         self.closed_connections = 0
@@ -65,6 +66,7 @@ class FakeVncServer:
         self.keys: list[tuple[int, bool]] = []
         self.pointers: list[tuple[int, int, int]] = []
         self.clipboard: list[str] = []
+        self.sent_clipboard: list[str] = []
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -174,10 +176,24 @@ class FakeVncServer:
 
     def _send(self, conn: socket.socket, data: bytes) -> bool:
         try:
-            conn.sendall(data)
+            with self._send_lock:
+                conn.sendall(data)
             return True
         except OSError:
             return False
+
+    def send_clipboard(self, text: str) -> int:
+        """Send a standard ServerCutText message to each connected client."""
+        data = text.encode("latin-1", "replace")
+        message = struct.pack(">B3xI", 3, len(data)) + data
+        with self._lock:
+            clients = list(self._clients)
+            self.sent_clipboard.append(text)
+        sent = 0
+        for conn in clients:
+            if self._send(conn, message):
+                sent += 1
+        return sent
 
     def _session(self, conn: socket.socket) -> None:
         stop = self._stop
@@ -295,4 +311,5 @@ class FakeVncServer:
                 "keys": list(self.keys),
                 "pointers": list(self.pointers),
                 "clipboard": list(self.clipboard),
+                "sent_clipboard": list(self.sent_clipboard),
             }

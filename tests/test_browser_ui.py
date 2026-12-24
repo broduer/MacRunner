@@ -228,9 +228,18 @@ class FakeSetupProvisioner:
 class FakeHost:
     def __init__(self) -> None:
         self.clipboard_texts: list[str] = []
+        self.mac_clipboard_text = ""
+        self.clipboard_reads = 0
+        self.clipboard_read_error: Exception | None = None
 
     def copy_to_clipboard(self, text: str) -> None:
         self.clipboard_texts.append(text)
+
+    def read_clipboard(self) -> str:
+        self.clipboard_reads += 1
+        if self.clipboard_read_error is not None:
+            raise self.clipboard_read_error
+        return self.mac_clipboard_text
 
     def probe(self) -> dict[str, Any]:
         return {
@@ -720,8 +729,9 @@ class BrowserScreenTests(BrowserTestBase):
         self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
         self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
         panel_text = self.page.locator("#vnc-clipboard-panel").inner_text()
-        self.assertIn("Send text to the Mac clipboard", panel_text)
+        self.assertIn("Mac clipboard", panel_text)
         self.assertIn("Paste from PC", panel_text)
+        self.assertIn("Copy from Mac", panel_text)
         self.assertIn("Send to Mac", panel_text)
 
         text = "sudo softwareupdate --install-rosetta --agree-to-license\nLicense: 'A1-B2' \"C3\" ; | & café 🔑\n"
@@ -803,6 +813,111 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
         self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "")
         self.assertEqual(self.fake_vnc.snapshot()["active_connections"], 1)
+        self.assertTrue(any("502" in error for error in self.console_errors))
+        self.console_errors.clear()
+        self.assert_clean_console()
+
+    def test_display_clipboard_copy_from_mac_reads_ssh_text(self):
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        text = "echo 'from the Mac' && sw_vers\nKey: café 🔑\n"
+        self.host.mac_clipboard_text = text
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "(text) => document.getElementById('vnc-clipboard-text')?.value === text",
+            arg=text,
+        )
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('Copied the Mac clipboard into the box.')"
+        )
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertIn("is-success", status.get_attribute("class"))
+        self.assertIn("Press Ctrl+C (or Command+C) to copy it to this PC.", status.inner_text())
+        self.assertIn("Text copied from the Mac into the box.", self.page.locator("#toast-root").inner_text())
+        self.assertEqual(self.host.clipboard_reads, 1)
+        selection = self.page.evaluate(
+            """() => {
+                const area = document.getElementById('vnc-clipboard-text');
+                return { active: document.activeElement === area, start: area.selectionStart, end: area.selectionEnd };
+            }"""
+        )
+        expected_end = len(text.encode("utf-16-le")) // 2
+        self.assertEqual(selection, {"active": True, "start": 0, "end": expected_end})
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+
+        self.page.locator('[data-action="close-vnc-clipboard"]').click()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.host.mac_clipboard_text = ""
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The Mac clipboard is empty.'"
+        )
+        self.assertIn("is-warn", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertEqual(self.host.clipboard_reads, 2)
+
+        self.host.mac_clipboard_text = "x" * 64001
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard text is too long. Use 64,000 characters or fewer.'"
+        )
+        self.assertIn("is-error", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertTrue(any("400" in error for error in self.console_errors))
+        self.console_errors.clear()
+
+        self.host.mac_clipboard_text = "bad\x00text"
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard text has a null character. Remove it and try again.'"
+        )
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "")
+        self.assertTrue(any("400" in error for error in self.console_errors))
+        self.console_errors.clear()
+        self.assert_clean_console()
+
+    def test_display_clipboard_copy_from_mac_falls_back_to_the_display(self):
+        self.host.clipboard_read_error = RemoteError("SSH login was rejected.")
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        text = "echo from the display"
+        self.assertEqual(self.fake_vnc.send_clipboard(text), 1)
+        self.page.wait_for_timeout(400)
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent.includes('used the display clipboard instead')"
+        )
+        _wait_until(lambda: self.host.clipboard_reads == 1, label="SSH clipboard read attempt")
+        status = self.page.locator("#vnc-clipboard-status")
+        self.assertIn("is-warn", status.get_attribute("class"))
+        self.assertIn("could not read the clipboard through SSH", status.inner_text())
+        self.assertIn("Some special characters may be missing or wrong.", status.inner_text())
+        self.assertIn("Press Ctrl+C (or Command+C) to copy it to this PC.", status.inner_text())
+        self.assertIn("check SSH and try again", status.inner_text())
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
+        self.assertIn("Used the display clipboard instead of SSH.", self.page.locator("#toast-root").inner_text())
+        self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
+
+        self.assertEqual(self.fake_vnc.send_clipboard("bad\x00text"), 1)
+        self.page.wait_for_timeout(400)
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard text has a null character. Remove it and try again.'"
+        )
+        self.assertIn("is-error", self.page.locator("#vnc-clipboard-status").get_attribute("class"))
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
+
+        self.assertEqual(self.fake_vnc.send_clipboard("x" * 64001), 1)
+        self.page.wait_for_timeout(400)
+        self.page.locator('[data-action="copy-from-mac"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-status')?.textContent === 'The clipboard text is too long. Use 64,000 characters or fewer.'"
+        )
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), text)
+        _wait_until(lambda: self.host.clipboard_reads == 3, label="three SSH clipboard read attempts")
         self.assertTrue(any("502" in error for error in self.console_errors))
         self.console_errors.clear()
         self.assert_clean_console()

@@ -1,4 +1,4 @@
-"""Tests for sending clipboard text to the Mac."""
+"""Tests for clipboard text in both directions between the PC and the Mac."""
 
 from __future__ import annotations
 
@@ -109,6 +109,97 @@ class MacHostClipboardTests(unittest.TestCase):
             with self.assertRaises(RemoteError) as caught:
                 self.host.copy_to_clipboard("hello")
         self.assertIn("did not accept the clipboard text", caught.exception.message)
+
+    def test_read_clipboard_runs_pbpaste_and_returns_exact_text(self):
+        text = "sw_vers\r\nKey: 'café 🔑'\n"
+        with mock.patch.object(self.host, "_run_ssh", return_value=(0, text.encode("utf-8"), b"")) as run_ssh:
+            self.assertEqual(self.host.read_clipboard(), text)
+
+        run_ssh.assert_called_once()
+        script = run_ssh.call_args.args[0]
+        self.assertEqual(run_ssh.call_args.kwargs.get("timeout"), 20)
+        self.assertIn("command -v pbpaste", script)
+        self.assertIn("MACRUNNER_ERROR:pbpaste is not available on the Mac.", script)
+        self.assertTrue(script.rstrip().endswith("pbpaste"))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "POSIX shell is not available.")
+    def test_read_clipboard_script_preserves_exact_text(self):
+        text = "Line 1: it's $HOME `id` \"quoted\" ; | & * ? [x]\r\nLine 2: café 🔑\n--flag=value\n\n"
+        destination = self.root / "mac-clipboard.txt"
+        destination.write_text(text, encoding="utf-8")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        pbpaste = bin_dir / "pbpaste"
+        pbpaste.write_text('#!/bin/sh\ncat "$MACRUNNER_TEST_PBPASTE_FILE"\n', encoding="utf-8")
+        pbpaste.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        env["MACRUNNER_TEST_PBPASTE_FILE"] = str(destination)
+
+        def local_runner(script, timeout=120):
+            proc = subprocess.run(
+                ["sh", "-s"],
+                input=script.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+
+        with mock.patch.object(self.host, "_run_ssh", side_effect=local_runner) as run_ssh:
+            self.assertEqual(self.host.read_clipboard(), text)
+        self.assertEqual(run_ssh.call_args.kwargs.get("timeout"), 20)
+
+    def test_read_clipboard_accepts_empty_and_maximum_length(self):
+        for text in ("", "x" * MAX_CLIPBOARD_CHARS):
+            with self.subTest(length=len(text)):
+                with mock.patch.object(self.host, "_run_ssh", return_value=(0, text.encode("utf-8"), b"")):
+                    self.assertEqual(self.host.read_clipboard(), text)
+
+    def test_read_clipboard_rejects_null_too_long_and_invalid_unicode(self):
+        cases = (
+            (b"bad\x00text", "null character"),
+            (b"x" * (MAX_CLIPBOARD_CHARS + 1), "64,000 characters or fewer"),
+            (b"bad\xfftext", "invalid characters"),
+        )
+        for payload, fragment in cases:
+            with self.subTest(fragment=fragment):
+                with mock.patch.object(self.host, "_run_ssh", return_value=(0, payload, b"")):
+                    with self.assertRaises(ValueError) as caught:
+                        self.host.read_clipboard()
+                self.assertIn(fragment, str(caught.exception))
+
+    def test_read_clipboard_reports_missing_pbpaste(self):
+        with mock.patch.object(
+            self.host,
+            "_run_ssh",
+            return_value=(127, b"", b"MACRUNNER_ERROR:pbpaste is not available on the Mac.\n"),
+        ):
+            with self.assertRaises(RemoteError) as caught:
+                self.host.read_clipboard()
+        self.assertEqual(caught.exception.message, "pbpaste is not available on the Mac.")
+
+    def test_read_clipboard_reports_ssh_login_failure(self):
+        with mock.patch.object(self.host, "_run_ssh", return_value=(255, b"", b"Permission denied (publickey).\n")):
+            with self.assertRaises(RemoteError) as caught:
+                self.host.read_clipboard()
+        self.assertIn("SSH login was rejected.", caught.exception.message)
+
+    def test_read_clipboard_reports_silent_failure(self):
+        with mock.patch.object(self.host, "_run_ssh", return_value=(1, b"", b"")):
+            with self.assertRaises(RemoteError) as caught:
+                self.host.read_clipboard()
+        self.assertIn("did not return the clipboard text", caught.exception.message)
+
+    def test_read_clipboard_reports_timeout(self):
+        with mock.patch.object(
+            self.host,
+            "_run_ssh",
+            return_value=(124, b"", b"The command on the Mac timed out."),
+        ):
+            with self.assertRaises(RemoteError) as caught:
+                self.host.read_clipboard()
+        self.assertIn("did not return the clipboard text in time", caught.exception.message)
 
 
 if __name__ == "__main__":

@@ -260,7 +260,7 @@ class MacHost:
             opts.extend(["-i", str(Path(self.key_path).expanduser())])
         return opts
 
-    def run(self, script: str, timeout: int = 120) -> CommandResult:
+    def _run_ssh(self, script: str, timeout: int = 120) -> tuple[int, bytes, bytes]:
         self.validate()
         args = [self.ssh_path or "ssh", "-T", "-p", str(self.port), *self._common_opts(), self.destination, "sh -s"]
         try:
@@ -272,13 +272,17 @@ class MacHost:
                 creationflags=_creation_flags(),
             )
         except subprocess.TimeoutExpired:
-            return CommandResult(124, "", "The command on the Mac timed out.")
+            return 124, b"", b"The command on the Mac timed out."
         except OSError as exc:
             raise RemoteError(f"Could not start SSH: {exc}") from None
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def run(self, script: str, timeout: int = 120) -> CommandResult:
+        code, stdout, stderr = self._run_ssh(script, timeout)
         return CommandResult(
-            proc.returncode,
-            proc.stdout.decode("utf-8", "replace"),
-            proc.stderr.decode("utf-8", "replace"),
+            code,
+            stdout.decode("utf-8", "replace"),
+            stderr.decode("utf-8", "replace"),
         )
 
     def copy_to_clipboard(self, text: str) -> None:
@@ -300,6 +304,33 @@ class MacHost:
             if raw:
                 raise RemoteError(friendly_ssh_error(raw, self.host, self.port))
             raise RemoteError("The Mac did not accept the clipboard text. Check that pbcopy works in Terminal on the Mac.")
+
+    def read_clipboard(self) -> str:
+        """Read plain text from the Mac clipboard with pbpaste."""
+        from .clipboard import validate_clipboard_result
+
+        script = (
+            "command -v pbpaste >/dev/null 2>&1 || "
+            "{ echo 'MACRUNNER_ERROR:pbpaste is not available on the Mac.' >&2; exit 127; }\n"
+            "pbpaste\n"
+        )
+        code, stdout, stderr = self._run_ssh(script, timeout=20)
+        if code != 0:
+            result = CommandResult(code, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace"))
+            combined = f"{result.stderr}\n{result.stdout}"
+            if "MACRUNNER_ERROR:" in combined:
+                raise RemoteError(parse_remote_error(result))
+            if code == 124:
+                raise RemoteError("The Mac did not return the clipboard text in time. Check that pbpaste works in Terminal on the Mac.")
+            raw = (result.stderr or result.stdout or "").strip()
+            if raw:
+                raise RemoteError(friendly_ssh_error(raw, self.host, self.port))
+            raise RemoteError("The Mac did not return the clipboard text. Check that pbpaste works in Terminal on the Mac.")
+        try:
+            text = stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("The clipboard text has invalid characters. Remove them and try again.") from None
+        return validate_clipboard_result(text)
 
     def upload(
         self,
