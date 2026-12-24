@@ -123,10 +123,13 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"/api/support/bundle/preview", body)
         self.assertIn(b"Support bundle preview", body)
         self.assertIn(b"/api/runtime/preflight", body)
-        self.assertIn(b"Check Mac connection", body)
+        self.assertIn(b"Check all apps", body)
+        self.assertIn(b"Check app", body)
         self.assertIn(b"Readiness", body)
         self.assertIn(b"Copy report", body)
         self.assertIn(b"copy-preflight-report", body)
+        self.assertIn(b"Open support folder", body)
+        self.assertIn(b"preflight_history.json", body)
         self.assertIn(b"/api/install/queue", body)
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
@@ -1857,7 +1860,17 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         self.assertIn("Secrets are hidden", data["note"])
         files = data["files"]
         paths = [item["path"] for item in files]
-        for path in ("README.txt", "diagnostics.json", "preflight.json", "logs/setup.log", "logs/vm.log", "logs/launch.log"):
+        for path in (
+            "README.txt",
+            "manifest.json",
+            "diagnostics.json",
+            "preflight.json",
+            "preflight_history.json",
+            "clipboard_status.json",
+            "logs/setup.log",
+            "logs/vm.log",
+            "logs/launch.log",
+        ):
             self.assertIn(path, paths)
         self.assertTrue(all(isinstance(item["size_bytes"], int) and item["size_bytes"] > 0 for item in files))
         self.assertEqual(data["file_count"], len(files))
@@ -1875,6 +1888,73 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
         status, _headers, data = self.json_request("GET", "/api/support/bundle/preview", auth=False)
         self.assertEqual(status, 401)
         self.assertEqual(data["error"]["code"], "access_key_required")
+
+    def test_support_bundle_open_folder_saves_bundle_and_opens_folder(self):
+        with mock.patch("macrunner.server.open_folder_in_file_manager") as opener:
+            status, _headers, data = self.json_request("POST", "/api/support/bundle/open-folder", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["opened"])
+        folder = self.data_dir / "support"
+        self.assertEqual(data["path"], str(folder))
+        target = Path(data["bundle_path"])
+        self.assertEqual(target.parent, folder)
+        self.assertEqual(target.name, data["filename"])
+        self.assertTrue(target.is_file())
+        opener.assert_called_once_with(folder)
+        with zipfile.ZipFile(target) as archive:
+            names = archive.namelist()
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        self.assertEqual([item["path"] for item in manifest["files"]], names)
+        for path in ("manifest.json", "preflight_history.json", "clipboard_status.json"):
+            self.assertIn(path, names)
+
+    def test_all_apps_preflight_api_runs_one_probe_and_keeps_one_history_entry(self):
+        self._seed_app("abcdef012345", "Test App")
+        self._seed_app("abcdef012346", "Second App")
+        self._seed_app("abcdef012347", "Future App", min_macos="15.0")
+        calls: list[str] = []
+
+        def run(script: str, timeout: int = 30) -> CommandResult:
+            calls.append(script)
+            return CommandResult(0, self._probe(), "")
+
+        host = SimpleNamespace(run=run)
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"all_apps": True})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(calls), 1)
+        result = data["result"]
+        self.assertTrue(result["all_apps"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"], {"passed": 10, "failed": 1})
+        self.assertEqual(result["app_summary"]["total"], 3)
+        self.assertEqual(result["app_summary"]["passed"], 2)
+        self.assertEqual(result["app_summary"]["failed"], 1)
+        self.assertEqual([item["name"] for item in result["app_summary"]["failures"]], ["Future App"])
+        self.assertEqual(
+            result["lines"][8:],
+            [
+                "FAIL Future App: This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5.",
+                "PASS Second App: fits this Mac.",
+                "PASS Test App: fits this Mac.",
+            ],
+        )
+        self.assertIn("- Apps: 3 checked, 2 passed, 1 failed", result["report"])
+        self.assertIn("- Failed apps:\n  - Future App:", result["report"])
+        self.assertEqual(data["history"], [result])
+        self.assertEqual(len(self.app.preflight.history()), 1)
+
+        status, _headers, data = self.json_request(
+            "POST", "/api/runtime/preflight", {"all_apps": True, "app_id": "abcdef012345"}
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+        status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"all_apps": "yes"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
 
     def test_preflight_api_runs_checks_and_writes_support_bundle(self):
         self._seed_app("abcdef012345", "Test App")
@@ -2234,6 +2314,70 @@ class DisplayClipboardApiTests(ServerTestBase):
             data["error"]["message"],
             "Could not read the clipboard from the Mac. SSH login was rejected. Check the user name.",
         )
+
+    def test_clipboard_api_saves_the_last_status_for_the_support_bundle(self):
+        from macrunner.clipboard import last_clipboard_status
+
+        self.mac_clipboard = "hello"
+        status, _headers, _data = self.json_request("GET", "/api/display/clipboard")
+        self.assertEqual(status, 200)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["action"], "read")
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["characters"], 5)
+        self.assertEqual(saved["error"], "")
+        self.assertTrue(saved["updated_at"])
+
+        status, _headers, _data = self.json_request("POST", "/api/display/clipboard", {"text": "four"})
+        self.assertEqual(status, 200)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["action"], "send")
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["characters"], 4)
+
+        self.read_error = RemoteError("SSH login was rejected. Check the user name.")
+        status, _headers, data = self.json_request("GET", "/api/display/clipboard")
+        self.assertEqual(status, 502)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["action"], "read")
+        self.assertFalse(saved["ok"])
+        self.assertEqual(saved["characters"], 0)
+        self.assertEqual(saved["error"], data["error"]["message"])
+
+        self.read_error = None
+        self.mac_clipboard = "bad\x00text"
+        status, _headers, _data = self.json_request("GET", "/api/display/clipboard")
+        self.assertEqual(status, 400)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertFalse(saved["ok"])
+        self.assertIn("null character", saved["error"])
+
+    def test_clipboard_api_saves_status_when_the_runtime_is_not_ready(self):
+        from macrunner.clipboard import last_clipboard_status
+
+        def fail_host(*args, **kwargs):
+            raise AppError("Configure the Mac connection first.", code="not_configured", status=409)
+
+        self.app.runtime.get_host = fail_host
+        expected = "Could not read the clipboard from the Mac. Configure the Mac connection first."
+        status, _headers, data = self.json_request("GET", "/api/display/clipboard")
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "not_configured")
+        self.assertEqual(data["error"]["message"], expected)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["action"], "read")
+        self.assertFalse(saved["ok"])
+        self.assertEqual(saved["error"], expected)
+
+        expected = "Could not copy the text to the Mac clipboard. Configure the Mac connection first."
+        status, _headers, data = self.json_request("POST", "/api/display/clipboard", {"text": "secret"})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "not_configured")
+        self.assertEqual(data["error"]["message"], expected)
+        saved = last_clipboard_status(self.data_dir)
+        self.assertEqual(saved["action"], "send")
+        self.assertFalse(saved["ok"])
+        self.assertEqual(saved["error"], expected)
 
     def test_clipboard_api_read_requires_the_access_key(self):
         status, _headers, data = self.json_request("GET", "/api/display/clipboard", auth=False)

@@ -436,13 +436,60 @@ class BrowserUiTests(BrowserTestBase):
         self.assertIsNotNone(path)
         with zipfile.ZipFile(path) as archive:
             names = set(archive.namelist())
-            self.assertIn("README.txt", names)
-            self.assertIn("diagnostics.json", names)
-            self.assertIn("preflight.json", names)
-            self.assertIn("logs/setup.log", names)
-            self.assertIn("logs/vm.log", names)
-            self.assertIn("logs/launch.log", names)
-            self.assert_clean_console()
+            for name in (
+                "README.txt",
+                "manifest.json",
+                "diagnostics.json",
+                "preflight.json",
+                "preflight_history.json",
+                "clipboard_status.json",
+                "logs/setup.log",
+                "logs/vm.log",
+                "logs/launch.log",
+            ):
+                self.assertIn(name, names)
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            self.assertEqual(manifest["file_count"], len(names))
+            self.assertEqual([item["path"] for item in manifest["files"]], archive.namelist())
+            self.assertEqual(json.loads(archive.read("preflight_history.json").decode("utf-8")), [])
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+            self.assertIn("No clipboard status has been saved yet.", clipboard["note"])
+        self.assertEqual(
+            self.page.locator('#bundle-preview-card button[data-action="open-support-folder"]').inner_text().strip(),
+            "Open support folder",
+        )
+        self.assert_clean_console()
+
+    def test_support_bundle_open_folder_button_saves_and_opens(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#bundle-preview-card button[data-action="open-support-folder"]')
+        self.assertEqual(
+            self.page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"),
+            0,
+        )
+        with mock.patch("macrunner.server.open_folder_in_file_manager") as opener:
+            self.page.locator('#bundle-preview-card button[data-action="open-support-folder"]').click()
+            self.page.wait_for_function(
+                "() => document.getElementById('toast-root')?.textContent.includes('Support folder opened:')"
+            )
+        folder = self.data_dir / "support"
+        opener.assert_called_once_with(folder)
+        self.assertTrue(folder.is_dir())
+        bundles = list(folder.glob("macrunner-support-*.zip"))
+        self.assertEqual(len(bundles), 1)
+        expected_path = str(folder)
+        _wait_until(
+            lambda: expected_path in self.page.locator("#bundle-preview-card .bundle-folder-path").inner_text(),
+            label="support folder path",
+        )
+        with zipfile.ZipFile(bundles[0]) as archive:
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            names = archive.namelist()
+        self.assertEqual([item["path"] for item in manifest["files"]], names)
+        self.assert_clean_console()
 
     def test_daily_use_settings_ui(self):
         class UnsupportedRegistry:
@@ -2170,7 +2217,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
 
         self.page.locator('button[data-action="run-preflight"]').click()
         self.page.wait_for_function(
-            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 8"
+            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 10"
         )
         lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
         self.assertEqual(
@@ -2184,10 +2231,17 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
                 "PASS Applications folder: ~/Applications/MacRunner is writable.",
                 "PASS Clipboard copy (pbcopy): pbcopy is available over SSH.",
                 "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.",
+                "PASS Second App: fits this Mac.",
+                "PASS Test App: fits this Mac.",
             ],
         )
-        self.assertEqual(self.page.locator("#preflight-card .preflight-badge").all_inner_texts(), ["PASS"] * 8)
+        self.assertEqual(self.page.locator("#preflight-card .preflight-badge").all_inner_texts(), ["PASS"] * 10)
         self.assertIn("Ready: all checks passed.", self.page.locator("#preflight-card .preflight-summary").inner_text())
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 2 checked · 2 passed · 0 failed",
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 0)
         self.assertTrue((self.data_dir / "preflight.json").is_file())
 
         copy_button = self.page.locator('button[data-action="copy-preflight-report"]')
@@ -2199,7 +2253,10 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         report = self.page.evaluate("() => navigator.clipboard.readText()")
         self.assertTrue(report.startswith("## MacRunner readiness report\n"))
         self.assertIn(f"- Target: remote tester@{self.HOST}:22", report)
-        self.assertIn("- Result: PASS (8 passed, 0 failed)", report)
+        self.assertIn("- Apps: 2 checked, 2 passed, 0 failed", report)
+        self.assertIn("- Result: PASS (10 passed, 0 failed)", report)
+        self.assertNotIn("- App:", report)
+        self.assertNotIn("- Failed apps:", report)
         for line in lines:
             self.assertIn(f"- [x] {line}", report)
         self.assertNotIn("- [ ]", report)
@@ -2208,7 +2265,17 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         rows = self.page.locator("#bundle-preview-card .bundle-file-row")
         paths = [rows.nth(index).locator(".bundle-file-path").inner_text() for index in range(rows.count())]
         sizes = [rows.nth(index).locator(".bundle-file-size").inner_text() for index in range(rows.count())]
-        for path in ("README.txt", "diagnostics.json", "preflight.json", "logs/setup.log", "logs/vm.log", "logs/launch.log"):
+        for path in (
+            "README.txt",
+            "manifest.json",
+            "diagnostics.json",
+            "preflight.json",
+            "preflight_history.json",
+            "clipboard_status.json",
+            "logs/setup.log",
+            "logs/vm.log",
+            "logs/launch.log",
+        ):
             self.assertIn(path, paths)
         self.assertEqual(len(sizes), len(paths))
         for size in sizes:
@@ -2223,8 +2290,17 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertIsNotNone(path)
         with zipfile.ZipFile(path) as archive:
             saved = json.loads(archive.read("preflight.json").decode("utf-8"))
+            history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
+            names = archive.namelist()
         self.assertTrue(saved["ok"])
         self.assertEqual(saved["lines"], lines)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["lines"], lines)
+        self.assertTrue(history[0]["all_apps"])
+        self.assertEqual([item["path"] for item in manifest["files"]], names)
+        self.assertEqual(clipboard["note"], "No clipboard status has been saved yet.")
         self.assert_clean_console()
 
     def test_readiness_panel_shows_failed_check_and_copies_failed_report(self):
@@ -2247,7 +2323,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.page.wait_for_selector("#preflight-card")
         self.page.locator('button[data-action="run-preflight"]').click()
         self.page.wait_for_function(
-            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 8"
+            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 10"
         )
         failed = self.page.locator("#preflight-card .preflight-line.is-fail")
         self.assertEqual(failed.count(), 2)
@@ -2257,23 +2333,29 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             "FAIL Clipboard paste (pbpaste): pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
             failed_texts,
         )
-        self.assertEqual(self.page.locator('#preflight-card .preflight-line[data-status="pass"]').count(), 6)
+        self.assertEqual(self.page.locator('#preflight-card .preflight-line[data-status="pass"]').count(), 8)
         self.assertEqual(self.page.locator('#preflight-card .preflight-line[data-status="fail"]').count(), 2)
         self.assertIn("Not ready: one or more checks failed.", self.page.locator("#preflight-card .preflight-summary").inner_text())
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 2 checked · 2 passed · 0 failed",
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-failure-row").count(), 0)
 
         self.page.locator('button[data-action="copy-preflight-report"]').click()
         self.page.wait_for_function(
             "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
         )
         report = self.page.evaluate("() => navigator.clipboard.readText()")
-        self.assertIn("- Result: FAIL (6 passed, 2 failed)", report)
+        self.assertIn("- Apps: 2 checked, 2 passed, 0 failed", report)
+        self.assertIn("- Result: FAIL (8 passed, 2 failed)", report)
         self.assertIn("- [ ] FAIL Clipboard copy (pbcopy): pbcopy is not available on the Mac.", report)
         self.assertIn(
             "- [ ] FAIL Clipboard paste (pbpaste): pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
             report,
         )
         self.assertIn(f"- [x] PASS Host reachable: {self.HOST}:22 answered.", report)
-        self.assertEqual(report.count("- [x] PASS "), 6)
+        self.assertEqual(report.count("- [x] PASS "), 8)
         self.assertEqual(report.count("- [ ] FAIL "), 2)
         self.assertNotIn("- [x] FAIL", report)
         self.assert_clean_console()
@@ -2329,7 +2411,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         selector = self.page.locator("#preflight-app")
         self.assertEqual(
             selector.locator("option").all_inner_texts(),
-            ["All apps (Mac connection checks)", "Second App", "Test App"],
+            ["All apps", "Second App", "Test App"],
         )
         self.assertEqual(
             selector.locator("option").evaluate_all("(options) => options.map((option) => option.value)"),
@@ -2362,15 +2444,22 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         )
 
         self.page.select_option("#preflight-app", "")
-        self.page.wait_for_function("() => document.querySelector('#preflight-card [data-action=\"run-preflight\"]')?.textContent.includes('Check Mac connection')")
+        self.page.wait_for_function("() => document.querySelector('#preflight-card [data-action=\"run-preflight\"]')?.textContent.includes('Check all apps')")
         self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 10")
         self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 3")
         lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
         self.assertIn("PASS Free disk space: 200.0 MB free.", lines)
+        self.assertIn("PASS Second App: fits this Mac.", lines)
+        self.assertIn("PASS Test App: fits this Mac.", lines)
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 2 checked · 2 passed · 0 failed",
+        )
         targets = self.page.locator("#preflight-card .preflight-history-target").all_inner_texts()
         self.assertEqual(targets, ["All apps", "Second App", "Test App"])
         counts = self.page.locator("#preflight-card .preflight-history-count").all_inner_texts()
-        self.assertEqual(counts, ["8 passed", "8 passed", "8 passed"])
+        self.assertEqual(counts, ["10 passed", "8 passed", "8 passed"])
         dates = self.page.locator("#preflight-card .preflight-history-date").all_inner_texts()
         self.assertTrue(all(date.strip() for date in dates))
         self.assertEqual(
@@ -2378,6 +2467,9 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             3,
         )
         saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 3)
+        self.assertTrue(saved[0]["all_apps"])
+        self.assertEqual(saved[0]["app_summary"], {"total": 2, "passed": 2, "failed": 0, "failures": []})
         self.assertEqual(
             self.page.locator("#preflight-card .preflight-history-date").evaluate_all(
                 "(nodes) => nodes.map((node) => node.getAttribute('datetime'))"
@@ -2403,9 +2495,56 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         )
         all_report = self.page.evaluate("() => navigator.clipboard.readText()")
         self.assertEqual(all_report, saved[0]["report"])
+        self.assertTrue(all_report.startswith("## MacRunner readiness report\n\n- Apps: 2 checked, 2 passed, 0 failed\n"))
         self.assertNotIn("- App:", all_report)
-        self.assertIn("- Result: PASS (8 passed, 0 failed)", all_report)
+        self.assertIn("- Result: PASS (10 passed, 0 failed)", all_report)
         self.assertIn("- [x] PASS Free disk space: 200.0 MB free.", all_report)
+        self.assertIn("- [x] PASS Second App: fits this Mac.", all_report)
+        self.assertIn("- [x] PASS Test App: fits this Mac.", all_report)
+        self.assert_clean_console()
+
+    def test_all_apps_combined_report_shows_total_and_failure_list(self):
+        self.app.library.update_app("abcdef012345", min_macos="15.0")
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+        self.assertTrue(self.page.locator('button[data-action="run-preflight"]').inner_text().strip().endswith("Check all apps"))
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 10")
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 1")
+        reason = "This app needs macOS 15.0 or newer. The connected Mac has macOS 14.5."
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertEqual(lines[8:], ["PASS Second App: fits this Mac.", f"FAIL Test App: {reason}"])
+        failed = self.page.locator("#preflight-card .preflight-line.is-fail")
+        self.assertEqual(failed.count(), 1)
+        self.assertEqual(failed.inner_text(), f"FAIL Test App: {reason}")
+        total = self.page.locator("#preflight-card .preflight-app-total")
+        self.assertEqual(total.inner_text(), "All apps: 2 checked · 1 passed · 1 failed")
+        self.assertEqual(total.get_attribute("data-app-total"), "2")
+        self.assertEqual(total.get_attribute("data-app-passed"), "1")
+        self.assertEqual(total.get_attribute("data-app-failed"), "1")
+        failures = self.page.locator("#preflight-card .preflight-failures")
+        self.assertIn("Failed apps", failures.inner_text())
+        self.assertEqual(failures.locator(".preflight-failure-row").count(), 1)
+        self.assertEqual(failures.locator(".preflight-failure-row").inner_text(), f"Test App: {reason}")
+        self.assertIn("Not ready: one or more checks failed.", self.page.locator("#preflight-card .preflight-summary").inner_text())
+        row = self.page.locator("#preflight-card .preflight-history-row").nth(0)
+        self.assertEqual(row.locator(".preflight-history-target").inner_text(), "All apps")
+        self.assertEqual(row.locator(".preflight-history-count").inner_text(), "9 passed, 1 failed")
+        saved = json.loads((self.data_dir / "preflight_history.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["app_summary"]["failures"][0]["name"], "Test App")
+        self.assertIn("- Apps: 2 checked, 1 passed, 1 failed", saved[0]["report"])
+        self.assertIn(f"- Failed apps:\n  - Test App: {reason}", saved[0]["report"])
+        self.page.locator('button[data-action="copy-preflight-report"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertEqual(report, saved[0]["report"])
+        self.assertIn("- Result: FAIL (9 passed, 1 failed)", report)
         self.assert_clean_console()
 
     def test_library_queue_ui_runs_in_order_with_reasons(self):

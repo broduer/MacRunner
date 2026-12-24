@@ -98,7 +98,7 @@ const state = {
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
   preflight: { result: null, history: [], apps: [], appId: "", loading: false, running: false, error: "" },
-  bundlePreview: { data: null, loading: false, error: "" },
+  bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
   modal: null,
@@ -2147,6 +2147,17 @@ async function cleanStorage() {
 
 /* ---------- Preflight, support bundle preview, and install queue ---------- */
 
+function preflightFailureListHtml(appSummary) {
+  const failures = Array.isArray(appSummary?.failures) ? appSummary.failures : [];
+  if (!failures.length) return "";
+  const rows = failures.map((item) => {
+    const name = item?.name || item?.id || "App";
+    const reason = item?.reason || (Array.isArray(item?.reasons) ? item.reasons.join(" ") : "");
+    return `<li class="preflight-failure-row"><strong>${esc(name)}</strong>${reason ? `: ${esc(reason)}` : ""}</li>`;
+  }).join("");
+  return `<div class="preflight-failures" aria-label="Apps that failed"><strong>Failed apps</strong><ul>${rows}</ul></div>`;
+}
+
 function preflightResultHtml() {
   const result = state.preflight?.result;
   if (!result) {
@@ -2170,10 +2181,21 @@ function preflightResultHtml() {
       return `<li class="preflight-line ${ok ? "is-pass" : "is-fail"}" data-status="${ok ? "pass" : "fail"}"><span class="preflight-badge">${ok ? "PASS" : "FAIL"}</span> <span>${esc(rest)}</span></li>`;
     }).join("");
   }
+  const appSummary = result.app_summary && typeof result.app_summary === "object" ? result.app_summary : null;
+  const appTotals = appSummary
+    ? `All apps: ${Number(appSummary.total || 0)} checked · ${Number(appSummary.passed || 0)} passed · ${Number(appSummary.failed || 0)} failed`
+    : "";
   return `
     <div class="preflight-result ${result.ok ? "is-ok" : "is-error"}">
-      <div class="preflight-summary"><strong>${result.ok ? "Ready: all checks passed." : "Not ready: one or more checks failed."}</strong><span>${esc(fmtDateTime(result.generated_at))}</span></div>
+      <div class="preflight-summary">
+        <div class="preflight-summary-main">
+          <strong>${result.ok ? "Ready: all checks passed." : "Not ready: one or more checks failed."}</strong>
+          ${appSummary ? `<span class="preflight-app-total" data-app-total="${Number(appSummary.total || 0)}" data-app-passed="${Number(appSummary.passed || 0)}" data-app-failed="${Number(appSummary.failed || 0)}">${esc(appTotals)}</span>` : ""}
+        </div>
+        <span>${esc(fmtDateTime(result.generated_at))}</span>
+      </div>
       <ul class="preflight-lines">${items}</ul>
+      ${preflightFailureListHtml(appSummary)}
     </div>`;
 }
 
@@ -2197,6 +2219,7 @@ function preflightTargetText(result) {
 }
 
 function preflightAppText(result) {
+  if (result?.all_apps) return "All apps";
   const record = result?.app && typeof result.app === "object" ? result.app : null;
   return record ? String(record.name || record.id || "All apps") : "All apps";
 }
@@ -2243,24 +2266,24 @@ function preflightCardHtml() {
       <div class="backup-card-head">
         <div>
           <h2 id="readiness-title">Readiness</h2>
-          <p>Run the same Mac connection checks as <code>macrunner preflight</code>. Pick one app to include its limits, or check all apps with the Mac connection checks. Each check shows PASS or FAIL with one short line.</p>
+          <p>Run the Mac connection checks as <code>macrunner preflight</code>. Pick one app to check its limits, or check all apps with one Mac target. Each app gets one PASS or FAIL line, and failures are listed with the reason.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-sm" type="button" data-action="copy-preflight-report" ${!preflight.result ? "disabled" : ""}>${icon("copy")}Copy report</button>
-          <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}${selected ? "Check app" : "Check Mac connection"}`}</button>
+          <button class="btn btn-primary btn-sm" type="button" data-action="run-preflight" ${busy ? "disabled" : ""}>${preflight.running ? `<span class="spinner"></span>Checking…` : `${icon("plug")}${selected ? "Check app" : "Check all apps"}`}</button>
         </div>
       </div>
       <div class="preflight-target-row">
         <label for="preflight-app">Check for</label>
         <select class="input preflight-app-select" id="preflight-app" aria-label="App to check" ${busy ? "disabled" : ""}>
-          <option value="" ${preflight.appId ? "" : "selected"}>All apps (Mac connection checks)</option>
+          <option value="" ${preflight.appId ? "" : "selected"}>All apps</option>
           ${options}
         </select>
       </div>
       ${preflight.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(preflight.error)}</span></div>` : ""}
       ${preflightResultHtml()}
       ${preflightHistoryHtml()}
-      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last five reports in <code>preflight_history.json</code>. The latest result is saved in the support bundle as <code>preflight.json</code>.</p>
+      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last five reports in <code>preflight_history.json</code>. The latest report, the history file, and the last clipboard status are saved in the support bundle.</p>
     </section>`;
 }
 
@@ -2336,7 +2359,7 @@ async function loadPreflight({ silent = false } = {}) {
 async function runPreflight() {
   if (state.preflight.running) return;
   const app = preflightSelectedApp();
-  const payload = app ? { app_id: app.id } : {};
+  const payload = app ? { app_id: app.id } : { all_apps: true };
   state.preflight.running = true;
   state.preflight.error = "";
   refreshPreflightDom(true);
@@ -2345,8 +2368,8 @@ async function runPreflight() {
     state.preflight.result = data.result || null;
     applyPreflightMeta(data);
     const ok = Boolean(state.preflight.result?.ok);
-    const label = app ? ` for ${app.name}` : "";
-    toast(ok ? (app ? `Readiness check passed${label}.` : "Mac connection preflight passed.") : (app ? `Readiness check found a problem${label}.` : "Mac connection preflight found a problem."), ok ? "success" : "warn", 4500);
+    const label = app ? ` for ${app.name}` : " for all apps";
+    toast(ok ? `Readiness check passed${label}.` : `Readiness check found a problem${label}.`, ok ? "success" : "warn", 4500);
     loadBundlePreview({ silent: true });
   } catch (error) {
     state.preflight.error = error.message || "MacRunner could not check the Mac connection.";
@@ -2385,11 +2408,13 @@ function bundlePreviewCardHtml() {
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-bundle-preview" aria-label="Refresh support bundle preview" title="Refresh file list" ${preview.loading ? "disabled" : ""}>${preview.loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="open-support-folder">${icon("folder")}Open support folder</button>
           <a class="btn btn-primary btn-sm" href="${esc(data.download_url || "/api/support/bundle")}" download>${icon("download")}Download support bundle</a>
         </div>
       </div>
       <ul class="bundle-file-list">${files.map((file) => `<li class="bundle-file-row" data-bundle-file="${esc(file.path)}"><span class="bundle-file-path mono">${esc(file.path)}</span><span class="bundle-file-size">${esc(fmtBytes(file.size_bytes))}</span></li>`).join("")}</ul>
-      <p class="hint">${files.length} file${files.length === 1 ? "" : "s"}. Secrets are hidden before download.</p>
+      <p class="hint">${files.length} file${files.length === 1 ? "" : "s"}. Secrets are hidden before download. The manifest lists every file.</p>
+      ${preview.folder ? `<p class="hint bundle-folder-path">Support folder: <code>${esc(preview.folder)}</code></p>` : ""}
     </section>`;
 }
 
@@ -2397,10 +2422,26 @@ function refreshBundlePreviewDom(force = false) {
   const host = document.getElementById("runtime-bundle-host");
   if (!host) return;
   const preview = state.bundlePreview;
-  const sig = JSON.stringify([preview.data, preview.loading, preview.error]);
+  const sig = JSON.stringify([preview.data, preview.loading, preview.error, preview.folder]);
   if (!force && host.dataset.sig === sig) return;
   host.dataset.sig = sig;
   host.innerHTML = bundlePreviewCardHtml();
+}
+
+async function openSupportFolder() {
+  const button = document.querySelector('#bundle-preview-card button[data-action="open-support-folder"]');
+  if (button) button.disabled = true;
+  try {
+    const data = await api("/api/support/bundle/open-folder", { method: "POST", json: {} });
+    state.bundlePreview.folder = data.path || "";
+    refreshBundlePreviewDom(true);
+    toast(`Support folder opened: ${data.path || "support"}`, "success", 6000);
+  } catch (error) {
+    showError(error, "Could not open the support folder.");
+  } finally {
+    const current = document.querySelector('#bundle-preview-card button[data-action="open-support-folder"]');
+    if (current) current.disabled = false;
+  }
 }
 
 async function loadBundlePreview({ silent = false } = {}) {
@@ -5529,6 +5570,9 @@ async function handleDocumentClick(event) {
       break;
     case "refresh-bundle-preview":
       loadBundlePreview();
+      break;
+    case "open-support-folder":
+      openSupportFolder();
       break;
     case "queue-install":
       queueInstallApp(appId);
