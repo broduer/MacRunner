@@ -27,6 +27,11 @@ from macrunner.remote import CommandResult, RemoteError
 from macrunner.server import ACCESS_COOKIE, ACCESS_KEY_HEADER, AppContext, host_is_allowed, make_server
 from macrunner.util import AppError, now_iso
 
+try:
+    from .fake_startup import FakeStartupRegistry
+except ImportError:  # unittest discover -s tests
+    from fake_startup import FakeStartupRegistry
+
 
 class ServerTestBase(unittest.TestCase):
     def setUp(self):
@@ -111,6 +116,8 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"f-auto-start-vm", body)
         self.assertIn(b"f-auto-connect-display", body)
         self.assertIn(b"f-stop-vm-on-exit", body)
+        self.assertIn(b"f-start-at-sign-in", body)
+        self.assertIn(b"Start MacRunner at Windows sign-in", body)
         self.assertIn(b"/api/support/bundle", body)
         self.assertIn(b"Download support bundle", body)
         self.assertIn(b"/api/support/bundle/preview", body)
@@ -1204,51 +1211,105 @@ class OfflineImportAndProxyApiTests(ServerTestBase):
 
 class DailyUseSettingsApiTests(ServerTestBase):
     def test_daily_use_settings_defaults_update_and_validation(self):
-        status, _headers, settings = self.json_request("GET", "/api/settings")
-        self.assertEqual(status, 200)
-        runtime = settings["runtime"]
-        self.assertFalse(runtime["auto_start_vm"])
-        self.assertFalse(runtime["auto_connect_display"])
-        self.assertFalse(runtime["stop_vm_on_exit"])
+        registry = FakeStartupRegistry()
+        tray_sync = mock.Mock()
+        self.app.tray_sync = tray_sync
+        with mock.patch("macrunner.startup.default_registry", return_value=registry):
+            status, _headers, settings = self.json_request("GET", "/api/settings")
+            self.assertEqual(status, 200)
+            runtime = settings["runtime"]
+            self.assertFalse(runtime["auto_start_vm"])
+            self.assertFalse(runtime["auto_connect_display"])
+            self.assertFalse(runtime["stop_vm_on_exit"])
+            self.assertFalse(runtime["start_at_sign_in"])
+            self.assertTrue(settings["startup"]["supported"])
+            self.assertFalse(settings["startup"]["registered"])
+            self.assertFalse(settings["startup"]["matches"])
+            self.assertEqual(settings["startup"]["value_name"], "MacRunner")
+            self.assertIn("serve --tray --no-browser", settings["startup"]["command"])
+            self.assertIsNone(registry.value)
 
-        status, _headers, data = self.json_request(
-            "PUT",
-            "/api/settings",
-            {
-                "runtime": {
-                    "auto_start_vm": True,
-                    "auto_connect_display": True,
-                    "stop_vm_on_exit": True,
-                }
-            },
-        )
-        self.assertEqual(status, 200, data)
-        runtime = data["runtime"]
-        self.assertTrue(runtime["auto_start_vm"])
-        self.assertTrue(runtime["auto_connect_display"])
-        self.assertTrue(runtime["stop_vm_on_exit"])
-        stored = self.app.config_store.load()["runtime"]
-        self.assertTrue(stored["auto_start_vm"])
-        self.assertTrue(stored["auto_connect_display"])
-        self.assertTrue(stored["stop_vm_on_exit"])
+            status, _headers, data = self.json_request(
+                "PUT",
+                "/api/settings",
+                {
+                    "runtime": {
+                        "auto_start_vm": True,
+                        "auto_connect_display": True,
+                        "stop_vm_on_exit": True,
+                        "start_at_sign_in": True,
+                    }
+                },
+            )
+            self.assertEqual(status, 200, data)
+            runtime = data["runtime"]
+            self.assertTrue(runtime["auto_start_vm"])
+            self.assertTrue(runtime["auto_connect_display"])
+            self.assertTrue(runtime["stop_vm_on_exit"])
+            self.assertTrue(runtime["start_at_sign_in"])
+            self.assertTrue(data["startup"]["registered"])
+            self.assertTrue(data["startup"]["matches"])
+            self.assertEqual(registry.value, data["startup"]["command"])
+            tray_sync.assert_called_once_with(True)
+            stored = self.app.config_store.load()["runtime"]
+            self.assertTrue(stored["auto_start_vm"])
+            self.assertTrue(stored["auto_connect_display"])
+            self.assertTrue(stored["stop_vm_on_exit"])
+            self.assertTrue(stored["start_at_sign_in"])
 
-        status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"auto_connect_display": False}})
-        self.assertEqual(status, 200, data)
-        runtime = data["runtime"]
-        self.assertTrue(runtime["auto_start_vm"])
-        self.assertFalse(runtime["auto_connect_display"])
-        self.assertTrue(runtime["stop_vm_on_exit"])
+            status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"auto_connect_display": False}})
+            self.assertEqual(status, 200, data)
+            runtime = data["runtime"]
+            self.assertTrue(runtime["auto_start_vm"])
+            self.assertFalse(runtime["auto_connect_display"])
+            self.assertTrue(runtime["stop_vm_on_exit"])
+            self.assertTrue(runtime["start_at_sign_in"])
+            self.assertEqual(registry.value, data["startup"]["command"])
+            self.assertEqual(tray_sync.call_args_list[-1], mock.call(True))
 
-        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit"):
-            for value in ("yes", 1, None):
-                with self.subTest(field=field, value=value):
-                    status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {field: value}})
-                    self.assertEqual(status, 400)
-                    self.assertEqual(data["error"]["code"], "invalid_settings")
-        stored = self.app.config_store.load()["runtime"]
-        self.assertTrue(stored["auto_start_vm"])
-        self.assertFalse(stored["auto_connect_display"])
-        self.assertTrue(stored["stop_vm_on_exit"])
+            for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit", "start_at_sign_in"):
+                for value in ("yes", 1, None):
+                    with self.subTest(field=field, value=value):
+                        status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {field: value}})
+                        self.assertEqual(status, 400)
+                        self.assertEqual(data["error"]["code"], "invalid_settings")
+            stored = self.app.config_store.load()["runtime"]
+            self.assertTrue(stored["auto_start_vm"])
+            self.assertFalse(stored["auto_connect_display"])
+            self.assertTrue(stored["stop_vm_on_exit"])
+            self.assertTrue(stored["start_at_sign_in"])
+
+            status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"start_at_sign_in": False}})
+            self.assertEqual(status, 200, data)
+            self.assertFalse(data["runtime"]["start_at_sign_in"])
+            self.assertFalse(data["startup"]["registered"])
+            self.assertIsNone(registry.value)
+            self.assertFalse(self.app.config_store.load()["runtime"]["start_at_sign_in"])
+            self.assertTrue(self.app.config_store.load()["runtime"]["auto_start_vm"])
+            self.assertEqual([call.args[0] for call in tray_sync.call_args_list], [True, True, False])
+
+    def test_start_at_sign_in_failures_do_not_save_the_setting(self):
+        unsupported = FakeStartupRegistry(supported=False)
+        with mock.patch("macrunner.startup.default_registry", return_value=unsupported):
+            status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"start_at_sign_in": True}})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "startup_unsupported")
+        self.assertIn("Windows only", data["error"]["message"])
+        self.assertFalse(self.app.config_store.load()["runtime"]["start_at_sign_in"])
+        self.assertEqual(unsupported.calls, [])
+
+        failing = FakeStartupRegistry(write_error=OSError("access denied"))
+        tray_sync = mock.Mock()
+        self.app.tray_sync = tray_sync
+        with mock.patch("macrunner.startup.default_registry", return_value=failing):
+            status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {"start_at_sign_in": True}})
+        self.assertEqual(status, 500)
+        self.assertEqual(data["error"]["code"], "startup_failed")
+        self.assertIn("access denied", data["error"]["message"])
+        self.assertFalse(self.app.config_store.load()["runtime"]["start_at_sign_in"])
+        self.assertIsNone(failing.value)
+        self.assertFalse((self.data_dir / "config.json").exists())
+        tray_sync.assert_not_called()
 
 
 class NewFeatureApiTests(ServerTestBase):

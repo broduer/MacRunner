@@ -56,8 +56,14 @@ class WindowsScriptFileTests(unittest.TestCase):
         self.assertIn("download a checked copy", text)
         self.assertIn("[switch]$NoRegister", text)
         self.assertIn("Get-NetTCPConnection", text)
-        self.assertIn("Get-NetTCPConnection", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
-        self.assertIn("$scriptDir -ieq $installDir", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
+        uninstall = (ROOT / "uninstall.ps1").read_text(encoding="ascii")
+        self.assertIn("Get-NetTCPConnection", uninstall)
+        self.assertIn("$scriptDir -ieq $installDir", uninstall)
+        self.assertIn('args = sys.argv[1:] or ["serve"]', text)
+        self.assertIn('code = main(args)', text)
+        self.assertIn('if code and "--tray" not in args:', text)
+        self.assertIn("CurrentVersion\\Run", uninstall)
+        self.assertIn('Remove-ItemProperty -Path $runKey -Name "MacRunner"', uninstall)
 
     def test_smoke_test_covers_required_checks(self):
         text = (ROOT / "smoke-test.ps1").read_text(encoding="ascii")

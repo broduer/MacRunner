@@ -445,12 +445,31 @@ class BrowserUiTests(BrowserTestBase):
             self.assert_clean_console()
 
     def test_daily_use_settings_ui(self):
+        class UnsupportedRegistry:
+            def supported(self) -> bool:
+                return False
+
+            def read(self):
+                raise AssertionError("read must not run")
+
+            def write(self, _command):
+                raise AssertionError("write must not run")
+
+            def delete(self):
+                raise AssertionError("delete must not run")
+
+        startup_patch = mock.patch("macrunner.startup.default_registry", return_value=UnsupportedRegistry())
+        startup_patch.start()
+        self.addCleanup(startup_patch.stop)
         self.open_app()
         self.page.locator('a.nav-item[href="#/runtime"]').click()
         self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
         self.page.wait_for_selector("#f-auto-start-vm")
         for selector in ("#f-auto-start-vm", "#f-auto-connect-display", "#f-stop-vm-on-exit"):
             self.assertFalse(self.page.locator(selector).is_checked(), selector)
+        self.page.wait_for_selector("#f-start-at-sign-in")
+        self.assertTrue(self.page.locator("#f-start-at-sign-in").is_disabled())
+        self.assertIn("Windows only", self.page.locator("#f-start-at-sign-in").locator("xpath=ancestor::div[@class='daily-option']").inner_text())
 
         self.page.locator("#f-auto-start-vm").check()
         self.page.locator("#f-auto-connect-display").check()
@@ -474,6 +493,51 @@ class BrowserUiTests(BrowserTestBase):
         self.assertTrue(runtime["auto_connect_display"])
         self.page.wait_for_function("() => document.querySelector('#f-stop-vm-on-exit')?.checked === false")
         self.assert_clean_console()
+
+    def test_start_at_sign_in_setting_saves_with_windows_registry(self):
+        class FakeRegistry:
+            def __init__(self) -> None:
+                self.value = None
+                self.writes = []
+
+            def supported(self) -> bool:
+                return True
+
+            def read(self):
+                return self.value
+
+            def write(self, command: str) -> None:
+                self.writes.append(command)
+                self.value = command
+
+            def delete(self) -> None:
+                self.value = None
+
+        registry = FakeRegistry()
+        with mock.patch("macrunner.startup.default_registry", return_value=registry):
+            self.open_app()
+            self.page.locator('a.nav-item[href="#/runtime"]').click()
+            self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+            self.page.wait_for_selector("#f-start-at-sign-in")
+            self.assertFalse(self.page.locator("#f-start-at-sign-in").is_disabled())
+            self.assertFalse(self.page.locator("#f-start-at-sign-in").is_checked())
+            self.assertIn("tray", self.page.locator("#f-start-at-sign-in").locator("xpath=ancestor::div[@class='daily-option']").inner_text())
+
+            self.page.locator("#f-start-at-sign-in").check()
+            self.page.locator("#save-settings-btn").click()
+            self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Runtime settings saved.')")
+            _wait_until(lambda: self.app.config_store.load()["runtime"]["start_at_sign_in"] is True, label="sign-in setting saved")
+            self.assertIsNotNone(registry.value)
+            self.assertIn("serve --tray --no-browser", registry.value)
+            self.page.wait_for_function("() => document.querySelector('#f-start-at-sign-in')?.checked === true")
+            self.assertIn("tray icon and sign-in item update when you save", self.page.locator("#f-start-at-sign-in").locator("xpath=ancestor::div[@class='daily-option']").inner_text())
+
+            self.page.locator("#f-start-at-sign-in").uncheck()
+            self.page.locator("#save-settings-btn").click()
+            _wait_until(lambda: self.app.config_store.load()["runtime"]["start_at_sign_in"] is False, label="sign-in setting removed")
+            self.assertIsNone(registry.value)
+            self.page.wait_for_function("() => document.querySelector('#f-start-at-sign-in')?.checked === false")
+            self.assert_clean_console()
 
     def _open_setup_dialog(self):
         self.page.locator('button[data-action="open-vm-setup"]').first.click()

@@ -30,6 +30,11 @@ from macrunner.qemu import QemuManager
 from macrunner.runtime import RuntimeManager
 from macrunner.util import AppError, OperationGate
 
+try:
+    from .fake_startup import FakeStartupRegistry
+except ImportError:  # unittest discover -s tests
+    from fake_startup import FakeStartupRegistry
+
 
 class FakeProvisioner:
     def __init__(self, running: bool = False):
@@ -37,6 +42,25 @@ class FakeProvisioner:
 
     def is_running(self) -> bool:
         return self.running
+
+
+class FakeTray:
+    def __init__(self, *, on_open, on_exit, icon_path=None, tooltip="", start_error: Exception | None = None, **kwargs):
+        self.on_open = on_open
+        self.on_exit = on_exit
+        self.icon_path = icon_path
+        self.tooltip = tooltip
+        self.start_error = start_error
+        self.started = 0
+        self.stopped = 0
+
+    def start(self) -> None:
+        if self.start_error is not None:
+            raise self.start_error
+        self.started += 1
+
+    def stop(self) -> None:
+        self.stopped += 1
 
 
 class OperationGateTests(unittest.TestCase):
@@ -2107,6 +2131,227 @@ class ServeCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             stop_vm.assert_not_called()
 
+    def test_cmd_serve_tray_flag_starts_tray_without_browser_and_wires_callbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            trays: list[FakeTray] = []
+
+            def make_tray(**kwargs):
+                tray = FakeTray(**kwargs)
+                trays.append(tray)
+                return tray
+
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=False, allow_remote=False, tray=True)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch.object(cli, "tray_supported", return_value=True), mock.patch.object(
+                cli, "tray_icon_path", return_value=Path("favicon.ico")
+            ), mock.patch.object(cli, "create_tray", side_effect=make_tray), mock.patch.object(cli, "_open_browser"
+            ) as browser, mock.patch.object(cli.threading, "Timer") as timer, mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+                self.assertEqual(len(trays), 1)
+                trays[0].on_open()
+                browser.assert_called_once_with("http://127.0.0.1:3847/?key=run-key")
+                trays[0].on_exit()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not httpd.shutdown.called:
+                    time.sleep(0.01)
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            self.assertIn("in the tray", out.getvalue())
+            tray = trays[0]
+            self.assertEqual(tray.started, 1)
+            self.assertGreaterEqual(tray.stopped, 1)
+            self.assertEqual(tray.icon_path, Path("favicon.ico"))
+            self.assertIn("MacRunner", tray.tooltip)
+            timer.assert_not_called()
+            browser.assert_called_once_with("http://127.0.0.1:3847/?key=run-key")
+            self.assertTrue(httpd.shutdown.called)
+            httpd.server_close.assert_called_once()
+            self.assertFalse((Path(tmp) / "server_state.json").exists())
+
+    def test_cmd_serve_sign_in_setting_repairs_registry_starts_vm_and_tray(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"start_at_sign_in": True, "auto_start_vm": True}})
+            registry = FakeStartupRegistry()
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            trays: list[FakeTray] = []
+
+            def make_tray(**kwargs):
+                tray = FakeTray(**kwargs)
+                trays.append(tray)
+                return tray
+
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False, tray=True)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch("macrunner.startup.default_registry", return_value=registry), mock.patch.object(
+                cli, "tray_supported", return_value=True
+            ), mock.patch.object(cli, "create_tray", side_effect=make_tray), mock.patch.object(
+                cli, "_open_browser"
+            ) as browser, mock.patch.object(cli.threading, "Timer") as timer, mock.patch.object(
+                RuntimeManager, "start_vm", return_value={"already_running": False}
+            ) as start_vm, mock.patch.object(QemuManager, "status", return_value={"running": False}), mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            self.assertIsNotNone(registry.value)
+            self.assertIn("serve --tray --no-browser", registry.value)
+            self.assertIn("python", registry.value.lower())
+            start_vm.assert_called_once_with()
+            self.assertIn("Started the macOS VM automatically.", out.getvalue())
+            self.assertEqual(len(trays), 1)
+            self.assertEqual(trays[0].started, 1)
+            self.assertGreaterEqual(trays[0].stopped, 1)
+            timer.assert_not_called()
+            browser.assert_not_called()
+
+    def test_cmd_serve_with_sign_in_setting_still_opens_browser_and_tray(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry()
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            trays: list[FakeTray] = []
+
+            def make_tray(**kwargs):
+                tray = FakeTray(**kwargs)
+                trays.append(tray)
+                return tray
+
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=False, allow_remote=False, tray=False)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch("macrunner.startup.default_registry", return_value=registry), mock.patch.object(
+                cli, "tray_supported", return_value=True
+            ), mock.patch.object(cli, "create_tray", side_effect=make_tray), mock.patch.object(
+                cli, "_open_browser"
+            ) as browser, mock.patch.object(cli.threading, "Timer") as timer, mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            timer.assert_called_once_with(0.5, browser, args=("http://127.0.0.1:3847/?key=run-key",))
+            timer.return_value.start.assert_called_once_with()
+            self.assertEqual(len(trays), 1)
+            self.assertEqual(trays[0].started, 1)
+            self.assertIsNotNone(registry.value)
+
+    def test_cmd_serve_settings_sync_updates_tray_while_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            trays: list[FakeTray] = []
+            captured: dict[str, object] = {}
+
+            def make_tray(**kwargs):
+                tray = FakeTray(**kwargs)
+                trays.append(tray)
+                return tray
+
+            def make_server(*_args, app_context=None, **_kwargs):
+                captured["context"] = app_context
+                return httpd
+
+            def serve_and_change_settings(*_args, **_kwargs):
+                context = captured["context"]
+                self.assertIsNotNone(context.tray_sync)
+                self.assertEqual(len(trays), 0)
+                context.tray_sync(True)
+                self.assertEqual(len(trays), 1)
+                self.assertEqual(trays[0].started, 1)
+                context.tray_sync(True)
+                self.assertEqual(len(trays), 1)
+                context.tray_sync(False)
+                self.assertEqual(trays[0].stopped, 1)
+                context.tray_sync(True)
+                self.assertEqual(len(trays), 2)
+                self.assertEqual(trays[1].started, 1)
+                raise KeyboardInterrupt()
+
+            httpd.serve_forever.side_effect = serve_and_change_settings
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False, tray=False)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", side_effect=make_server
+            ), mock.patch.object(cli, "tray_supported", return_value=True), mock.patch.object(
+                cli, "tray_icon_path", return_value=None
+            ), mock.patch.object(cli, "create_tray", side_effect=make_tray), mock.patch.object(
+                cli, "_open_browser"
+            ) as browser, mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(len(trays), 2)
+            self.assertEqual(trays[0].started, 1)
+            self.assertEqual(trays[0].stopped, 1)
+            self.assertEqual(trays[1].started, 1)
+            self.assertGreaterEqual(trays[1].stopped, 1)
+            browser.assert_not_called()
+            httpd.server_close.assert_called_once()
+
+    def test_cmd_serve_auto_tray_failure_warns_but_keeps_serving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry()
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False, tray=False)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch("macrunner.startup.default_registry", return_value=registry), mock.patch.object(
+                cli, "tray_supported", return_value=True
+            ), mock.patch.object(
+                cli, "create_tray", side_effect=AppError("no tray on this desktop", code="tray_failed")
+            ), mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertIn("Warning: no tray on this desktop", err.getvalue())
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+            httpd.server_close.assert_called_once()
+
+    def test_cmd_serve_sign_in_registry_error_warns_but_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ConfigStore(Path(tmp)).update({"runtime": {"start_at_sign_in": True}})
+            registry = FakeStartupRegistry(write_error=OSError("access denied"))
+            httpd = self._serve_httpd()
+            out, err = io.StringIO(), io.StringIO()
+            args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=True, allow_remote=False)
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch("macrunner.startup.default_registry", return_value=registry), mock.patch.object(
+                cli, "tray_supported", return_value=False
+            ), mock.patch("signal.signal"), redirect_stdout(out), redirect_stderr(err):
+                code = cli.cmd_serve(args)
+            self.assertEqual(code, 0)
+            self.assertIn("Warning: MacRunner could not update the Windows sign-in list", err.getvalue())
+            self.assertIn("access denied", err.getvalue())
+            self.assertIn("http://127.0.0.1:3847/?key=run-key", out.getvalue())
+
+    def test_cmd_serve_tray_flag_needs_windows_and_cleans_up_on_start_failure(self):
+        args = SimpleNamespace(host="127.0.0.1", port=3847, no_browser=False, allow_remote=False, tray=True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+            cli, "tray_supported", return_value=False
+        ), mock.patch.object(cli, "make_server") as make:
+            with self.assertRaises(AppError) as ctx:
+                cli.cmd_serve(args)
+            self.assertEqual(ctx.exception.code, "tray_unsupported")
+            make.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd = self._serve_httpd()
+            failing = FakeTray(on_open=lambda: None, on_exit=lambda: None, start_error=AppError("tray start failed", code="tray_failed"))
+            with mock.patch.dict(os.environ, {"MACRUNNER_HOME": tmp}), mock.patch.object(
+                cli, "make_server", return_value=httpd
+            ), mock.patch.object(cli, "tray_supported", return_value=True), mock.patch.object(
+                cli, "create_tray", return_value=failing
+            ), mock.patch("signal.signal"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(AppError) as ctx:
+                    cli.cmd_serve(args)
+            self.assertEqual(ctx.exception.code, "tray_failed")
+            httpd.server_close.assert_called_once()
+            self.assertFalse((Path(tmp) / "server_state.json").exists())
+
     def test_cmd_serve_reuses_existing_server_with_access_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "server_state.json"
@@ -2193,8 +2438,13 @@ class CliParserTests(unittest.TestCase):
         self.assertEqual(args.host, "127.0.0.1")
         self.assertFalse(args.allow_remote)
         self.assertFalse(args.no_browser)
+        self.assertFalse(args.tray)
         args = parser.parse_args(["serve", "--host", "0.0.0.0", "--allow-remote", "--port", "3001", "--no-browser"])
         self.assertEqual((args.host, args.allow_remote, args.port, args.no_browser), ("0.0.0.0", True, 3001, True))
+        self.assertFalse(args.tray)
+        tray_args = parser.parse_args(["serve", "--tray", "--no-browser"])
+        self.assertTrue(tray_args.tray)
+        self.assertTrue(tray_args.no_browser)
 
     def test_new_commands_parse(self):
         parser = build_parser()

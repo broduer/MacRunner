@@ -111,6 +111,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg["runtime"]["auto_start_vm"])
         self.assertFalse(cfg["runtime"]["auto_connect_display"])
         self.assertFalse(cfg["runtime"]["stop_vm_on_exit"])
+        self.assertFalse(cfg["runtime"]["start_at_sign_in"])
         self.assertEqual(qemu["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertEqual(DEFAULT_CONFIG["runtime"]["qemu"]["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertNotIn("Penryn", DEFAULT_CPU_MODEL)
@@ -179,17 +180,20 @@ class ConfigTests(unittest.TestCase):
                     "auto_start_vm": True,
                     "auto_connect_display": True,
                     "stop_vm_on_exit": True,
+                    "start_at_sign_in": True,
                 }
             }
         )
         self.assertTrue(cfg["runtime"]["auto_start_vm"])
         self.assertTrue(cfg["runtime"]["auto_connect_display"])
         self.assertTrue(cfg["runtime"]["stop_vm_on_exit"])
+        self.assertTrue(cfg["runtime"]["start_at_sign_in"])
         partial = normalize_config({"runtime": {"auto_connect_display": False}}, cfg)
         self.assertTrue(partial["runtime"]["auto_start_vm"])
         self.assertFalse(partial["runtime"]["auto_connect_display"])
         self.assertTrue(partial["runtime"]["stop_vm_on_exit"])
-        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit"):
+        self.assertTrue(partial["runtime"]["start_at_sign_in"])
+        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit", "start_at_sign_in"):
             for value in ("true", 1, 0, None, [], {}):
                 with self.subTest(field=field, value=value):
                     with self.assertRaises(ConfigError):
@@ -385,6 +389,40 @@ class ConfigStoreTests(unittest.TestCase):
             self.assertFalse((root / "config.json").exists())
             (root / "config.json").write_text("{not valid json")
             self.assertEqual(ConfigStore(root).load()["runtime"]["mode"], "qemu")
+
+    def test_update_rolls_back_when_after_save_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ConfigStore(root)
+            store.update({"runtime": {"auto_start_vm": True}})
+            seen: list[tuple[bool, bool]] = []
+
+            def fail(new_config, previous):
+                seen.append((new_config["runtime"]["start_at_sign_in"], previous["runtime"]["start_at_sign_in"]))
+                raise ConfigError("registry locked")
+
+            with self.assertRaises(ConfigError):
+                store.update({"runtime": {"start_at_sign_in": True}}, after_save=fail)
+            self.assertEqual(seen, [(True, False)])
+            loaded = store.load()
+            self.assertTrue(loaded["runtime"]["auto_start_vm"])
+            self.assertFalse(loaded["runtime"]["start_at_sign_in"])
+            on_disk = json.loads((root / "config.json").read_text())
+            self.assertTrue(on_disk["runtime"]["auto_start_vm"])
+            self.assertFalse(on_disk["runtime"]["start_at_sign_in"])
+            self.assertFalse(ConfigStore(root).load()["runtime"]["start_at_sign_in"])
+
+    def test_update_does_not_call_after_save_when_the_write_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ConfigStore(root)
+            after_save = mock.Mock()
+            with mock.patch("macrunner.config.atomic_write_json", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    store.update({"runtime": {"start_at_sign_in": True}}, after_save=after_save)
+            after_save.assert_not_called()
+            self.assertFalse(store.load()["runtime"]["start_at_sign_in"])
+            self.assertFalse((root / "config.json").exists())
 
 
 class QemuCommandTests(unittest.TestCase):
