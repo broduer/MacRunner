@@ -187,6 +187,59 @@ class PreflightManagerTests(unittest.TestCase):
         saved = json.loads((self.data_dir / "preflight.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, result)
         self.assertEqual(self.manager.last_result(), result)
+        report = result["report"]
+        self.assertTrue(report.startswith("## MacRunner readiness report\n"))
+        self.assertIn(f"- Target: remote tester@{HOST}:22", report)
+        self.assertIn("- Result: PASS (8 passed, 0 failed)", report)
+        self.assertIn(f"- App: Test App ({APP_ID})", report)
+        for line in result["lines"]:
+            self.assertIn(f"- [x] {line}", report)
+        self.assertEqual(sum(1 for line in report.splitlines() if line.startswith("- [")), 8)
+        self.assertNotIn("- [ ]", report)
+
+    def test_report_text_lists_failed_checks_for_verification(self):
+        host = FakeHost(result=CommandResult(0, probe_stdout(pbcopy="missing", pbpaste="missing"), ""))
+        result = self._run(host, None)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["summary"], {"passed": 6, "failed": 2})
+        report = result["report"]
+        self.assertIn(f"- Target: remote tester@{HOST}:22", report)
+        self.assertIn("- Result: FAIL (6 passed, 2 failed)", report)
+        self.assertIn(f"- [x] PASS Host reachable: {HOST}:22 answered.", report)
+        self.assertIn("- [ ] FAIL Clipboard copy (pbcopy): pbcopy is not available on the Mac.", report)
+        self.assertIn("- [ ] FAIL Clipboard paste (pbpaste): pbpaste is not available on the Mac.", report)
+        self.assertNotIn("- [x] FAIL", report)
+        self.assertNotIn("- [ ] PASS", report)
+        self.assertEqual(sum(1 for line in report.splitlines() if line.startswith("- [")), 8)
+        self.assertTrue(report.endswith("\n"))
+
+    def test_last_result_backfills_report_for_an_old_saved_result(self):
+        old_result = {
+            "generated_at": "2026-01-01T00:00:00Z",
+            "ok": False,
+            "summary": {"passed": 0, "failed": 1},
+            "lines": ["FAIL Host reachable: Could not reach the Mac."],
+            "checks": [
+                {
+                    "id": "host_reachable",
+                    "label": "Host reachable",
+                    "ok": False,
+                    "status": "fail",
+                    "message": "Could not reach the Mac.",
+                    "line": "FAIL Host reachable: Could not reach the Mac.",
+                }
+            ],
+            "target": {"mode": "remote", "host": HOST, "port": 22, "user": "tester"},
+        }
+        (self.data_dir / "preflight.json").write_text(json.dumps(old_result), encoding="utf-8")
+        loaded = self.manager.last_result()
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["checks"], old_result["checks"])
+        self.assertIn("## MacRunner readiness report", loaded["report"])
+        self.assertIn(f"- Target: remote tester@{HOST}:22", loaded["report"])
+        self.assertIn("- Result: FAIL (0 passed, 1 failed)", loaded["report"])
+        self.assertIn("- [ ] FAIL Host reachable: Could not reach the Mac.", loaded["report"])
 
     def test_missing_app_runs_generic_checks_without_app_limits(self):
         host = FakeHost(result=CommandResult(0, probe_stdout(version="15.1", free_kb=1024 * 1024), ""))

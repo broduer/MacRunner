@@ -1195,6 +1195,93 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertEqual(self.page.locator("#vnc-target canvas").count(), 1)
         self.assert_clean_console()
 
+    def test_display_clipboard_refresh_status_shows_fresh_state(self):
+        self.host.mac_clipboard_text = "fresh from SSH"
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        self.assertRegex(line.inner_text(), r"^Mac clipboard refreshed (just now|\d+s ago)\.$")
+        self.assertIn("is-fresh", line.get_attribute("class"))
+        self.assert_clean_console()
+
+    def test_display_clipboard_refresh_status_shows_stale_state(self):
+        self.host.mac_clipboard_text = "fresh from SSH"
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        reads_before = self.host.clipboard_reads
+
+        def slow_read() -> str:
+            self.host.clipboard_reads += 1
+            gate.wait(8)
+            return "slow text"
+
+        self.host.read_clipboard = slow_read
+        _wait_until(
+            lambda: self.host.clipboard_reads > reads_before,
+            timeout=8000,
+            label="slow background clipboard refresh",
+        )
+        self.page.evaluate(
+            """() => {
+                const realNow = Date.now.bind(Date);
+                window.__macrunnerRealDateNow = realNow;
+                Date.now = () => realNow() + 12000;
+            }"""
+        )
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'stale'",
+            timeout=3000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        self.assertIn("Mac clipboard refresh is stale. Last refreshed", line.inner_text())
+        self.assertIn("is-stale", line.get_attribute("class"))
+
+        gate.set()
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=3000,
+        )
+        self.page.evaluate("() => { if (window.__macrunnerRealDateNow) Date.now = window.__macrunnerRealDateNow; }")
+        self.assert_clean_console()
+
+    def test_display_clipboard_refresh_status_shows_failed_state(self):
+        self.host.clipboard_read_error = RemoteError("SSH login was rejected.")
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'failed'",
+            timeout=8000,
+        )
+        line = self.page.locator("#vnc-clipboard-refresh")
+        failed_text = line.inner_text()
+        self.assertIn("Refresh failed:", failed_text)
+        self.assertIn("SSH login was rejected.", failed_text)
+        self.assertIn("is-failed", line.get_attribute("class"))
+
+        self.host.clipboard_read_error = None
+        self.host.mac_clipboard_text = "back online"
+        self.page.wait_for_function(
+            "() => document.getElementById('vnc-clipboard-refresh')?.dataset.refreshState === 'fresh'",
+            timeout=8000,
+        )
+        self.assertNotIn("Refresh failed", line.inner_text())
+        self.assertIn("Mac clipboard refreshed", line.inner_text())
+        self.console_errors.clear()
+        self.assert_clean_console()
+
     def test_display_clipboard_shortcut_opens_panel(self):
         self._connect_display()
         self.assertFalse(self.page.locator("#vnc-clipboard-panel").is_visible())
@@ -1306,6 +1393,91 @@ class BrowserScreenTests(BrowserTestBase):
         self.assertTrue(self.page.locator("#vnc-clipboard-history-box").is_visible())
         self.assertEqual(self.page.locator(".vnc-clipboard-history-item").count(), 0)
         self.assertEqual(self.page.locator("#vnc-clipboard-history-list").inner_text(), "No recent entries yet.")
+        self.assert_clean_console()
+
+    def test_display_clipboard_history_keyboard_delete_and_focus_outline(self):
+        self._connect_display()
+        self.page.locator('[data-action="toggle-vnc-clipboard"]').click()
+        self.page.wait_for_selector("#vnc-clipboard-panel:not([hidden])")
+        self.page.locator("#vnc-clipboard-history-enabled").check()
+        expected: list[str] = []
+        for text in ("first", "second", "third"):
+            self.page.locator("#vnc-clipboard-text").fill(text)
+            self.page.locator('[data-action="send-to-mac"]').click()
+            expected.append(text)
+            _wait_until(lambda want=tuple(expected): tuple(self.host.clipboard_texts) == want, label=f"history send {text}")
+            self.page.wait_for_function("() => !document.querySelector('[data-action=\"send-to-mac\"]').disabled")
+        items = self.page.locator(".vnc-clipboard-history-item")
+        self.assertEqual(items.all_inner_texts(), ["third", "second", "first"])
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-delete").count(), 3)
+        self.assertIn("Focus a history entry, then use Up and Down to select", self.page.locator("#vnc-clipboard-panel").inner_text())
+
+        self.page.locator(".vnc-clipboard-history-item").nth(0).focus()
+        self.page.keyboard.press("ArrowDown")
+
+        def active_info() -> dict:
+            return self.page.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const style = getComputedStyle(el);
+                    return {
+                        className: el?.className || "",
+                        index: el?.dataset?.index || "",
+                        text: el?.textContent || "",
+                        outlineStyle: style.outlineStyle,
+                        outlineWidth: style.outlineWidth,
+                        outlineColor: style.outlineColor,
+                    };
+                }"""
+            )
+
+        active = active_info()
+        self.assertIn("vnc-clipboard-history-item", active["className"])
+        self.assertEqual(active["index"], "1")
+        self.assertEqual(active["text"], "second")
+        self.assertEqual(active["outlineStyle"], "solid")
+        self.assertEqual(active["outlineWidth"], "2px")
+        self.assertNotIn("rgba(0, 0, 0, 0)", active["outlineColor"])
+
+        self.page.keyboard.press("ArrowDown")
+        self.assertEqual(active_info()["text"], "first")
+        self.page.keyboard.press("ArrowDown")
+        self.assertEqual(active_info()["text"], "first")
+        self.page.keyboard.press("ArrowUp")
+        active = active_info()
+        self.assertEqual(active["text"], "second")
+        self.assertEqual(active["outlineStyle"], "solid")
+
+        self.page.keyboard.press("Tab")
+        active = active_info()
+        self.assertIn("vnc-clipboard-history-delete", active["className"])
+        self.assertEqual(active["index"], "1")
+        self.assertEqual(active["outlineStyle"], "solid")
+        self.page.keyboard.press("Shift+Tab")
+        self.assertIn("vnc-clipboard-history-item", active_info()["className"])
+
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.locator("#vnc-clipboard-text").input_value(), "second")
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "Put a recent entry in the box.")
+        self.assertEqual(self.page.evaluate("() => document.activeElement?.id"), "vnc-clipboard-text")
+
+        self.page.locator(".vnc-clipboard-history-item").nth(1).focus()
+        self.page.keyboard.press("Delete")
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").all_inner_texts(), ["third", "first"])
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "Deleted a recent entry.")
+        active = active_info()
+        self.assertEqual(active["text"], "first")
+        self.assertEqual(active["outlineStyle"], "solid")
+
+        self.page.locator(".vnc-clipboard-history-delete").nth(0).click()
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").all_inner_texts(), ["first"])
+        self.assertEqual(self.page.locator("#vnc-clipboard-status").text_content(), "Deleted a recent entry.")
+
+        self.page.locator(".vnc-clipboard-history-item").first.focus()
+        self.page.keyboard.press("Delete")
+        self.assertEqual(self.page.locator(".vnc-clipboard-history-item").count(), 0)
+        self.assertEqual(self.page.locator("#vnc-clipboard-history-list").inner_text(), "No recent entries yet.")
+        self.assertEqual(self.page.evaluate("() => document.activeElement?.id"), "vnc-clipboard-text")
         self.assert_clean_console()
 
     def test_display_clipboard_paste_from_pc_validation_and_escape(self):
@@ -1859,10 +2031,14 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             self._sock_patch.stop()
 
     def test_runtime_preflight_and_bundle_preview_list_lines_files_and_sizes(self):
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
         self.open_app()
         self.page.locator('a.nav-item[href="#/runtime"]').click()
         self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
         self.page.wait_for_selector("#preflight-card")
+        self.assertIn("Readiness", self.page.locator("#readiness-title").inner_text())
+        self.assertIn("macrunner preflight", self.page.locator("#preflight-card").inner_text())
+        self.assertTrue(self.page.locator('button[data-action="copy-preflight-report"]').is_disabled())
         self.page.wait_for_selector("#bundle-preview-card .bundle-file-row")
         self.assertIn("Secrets are hidden", self.page.locator("#bundle-preview-card").inner_text())
 
@@ -1884,7 +2060,24 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
                 "PASS Clipboard paste (pbpaste): pbpaste read the Mac clipboard over SSH.",
             ],
         )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-badge").all_inner_texts(), ["PASS"] * 8)
+        self.assertIn("Ready: all checks passed.", self.page.locator("#preflight-card .preflight-summary").inner_text())
         self.assertTrue((self.data_dir / "preflight.json").is_file())
+
+        copy_button = self.page.locator('button[data-action="copy-preflight-report"]')
+        self.assertTrue(copy_button.is_enabled())
+        copy_button.click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertTrue(report.startswith("## MacRunner readiness report\n"))
+        self.assertIn(f"- Target: remote tester@{self.HOST}:22", report)
+        self.assertIn("- Result: PASS (8 passed, 0 failed)", report)
+        for line in lines:
+            self.assertIn(f"- [x] {line}", report)
+        self.assertNotIn("- [ ]", report)
+        self.assertTrue(report.endswith("\n"))
 
         rows = self.page.locator("#bundle-preview-card .bundle-file-row")
         paths = [rows.nth(index).locator(".bundle-file-path").inner_text() for index in range(rows.count())]
@@ -1906,6 +2099,99 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             saved = json.loads(archive.read("preflight.json").decode("utf-8"))
         self.assertTrue(saved["ok"])
         self.assertEqual(saved["lines"], lines)
+        self.assert_clean_console()
+
+    def test_readiness_panel_shows_failed_check_and_copies_failed_report(self):
+        self.install_host.preflight_output = (
+            f"{PREFLIGHT_MARKER}\n"
+            "OS=Darwin\n"
+            "VERSION=14.5\n"
+            "ARCH=arm64\n"
+            "CPU=Apple M2\n"
+            "FREE_KB=204800\n"
+            "APPS=ok\n"
+            "PBCOPY=missing\n"
+            "PBPASTE=fail\n"
+            f"{PREFLIGHT_END}\n"
+        )
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card")
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('#preflight-card .preflight-line').length === 8"
+        )
+        failed = self.page.locator("#preflight-card .preflight-line.is-fail")
+        self.assertEqual(failed.count(), 2)
+        failed_texts = failed.all_inner_texts()
+        self.assertIn("FAIL Clipboard copy (pbcopy): pbcopy is not available on the Mac.", failed_texts)
+        self.assertIn(
+            "FAIL Clipboard paste (pbpaste): pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
+            failed_texts,
+        )
+        self.assertEqual(self.page.locator('#preflight-card .preflight-line[data-status="pass"]').count(), 6)
+        self.assertEqual(self.page.locator('#preflight-card .preflight-line[data-status="fail"]').count(), 2)
+        self.assertIn("Not ready: one or more checks failed.", self.page.locator("#preflight-card .preflight-summary").inner_text())
+
+        self.page.locator('button[data-action="copy-preflight-report"]').click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertIn("- Result: FAIL (6 passed, 2 failed)", report)
+        self.assertIn("- [ ] FAIL Clipboard copy (pbcopy): pbcopy is not available on the Mac.", report)
+        self.assertIn(
+            "- [ ] FAIL Clipboard paste (pbpaste): pbpaste is available, but it could not read the Mac clipboard. Check that the Mac has an active user session.",
+            report,
+        )
+        self.assertIn(f"- [x] PASS Host reachable: {self.HOST}:22 answered.", report)
+        self.assertEqual(report.count("- [x] PASS "), 6)
+        self.assertEqual(report.count("- [ ] FAIL "), 2)
+        self.assertNotIn("- [x] FAIL", report)
+        self.assert_clean_console()
+
+    def test_readiness_panel_backfills_and_copies_an_old_saved_report(self):
+        old_result = {
+            "generated_at": "2026-01-01T00:00:00Z",
+            "ok": False,
+            "summary": {"passed": 0, "failed": 1},
+            "lines": ["FAIL Host reachable: Could not reach the old Mac."],
+            "checks": [
+                {
+                    "id": "host_reachable",
+                    "label": "Host reachable",
+                    "ok": False,
+                    "status": "fail",
+                    "message": "Could not reach the old Mac.",
+                    "line": "FAIL Host reachable: Could not reach the old Mac.",
+                }
+            ],
+            "target": {"mode": "remote", "host": "old-mac.example.test", "port": 22, "user": "tester"},
+        }
+        (self.data_dir / "preflight.json").write_text(json.dumps(old_result), encoding="utf-8")
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#preflight-card .preflight-line")
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-line").all_inner_texts(),
+            ["FAIL Host reachable: Could not reach the old Mac."],
+        )
+        self.assertEqual(self.page.locator("#preflight-card .preflight-badge").inner_text(), "FAIL")
+        copy_button = self.page.locator('button[data-action="copy-preflight-report"]')
+        self.assertTrue(copy_button.is_enabled())
+        copy_button.click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Readiness report copied.')"
+        )
+        report = self.page.evaluate("() => navigator.clipboard.readText()")
+        self.assertIn("## MacRunner readiness report", report)
+        self.assertIn("- Target: remote tester@old-mac.example.test:22", report)
+        self.assertIn("- Result: FAIL (0 passed, 1 failed)", report)
+        self.assertIn("- [ ] FAIL Host reachable: Could not reach the old Mac.", report)
         self.assert_clean_console()
 
     def test_library_queue_ui_runs_in_order_with_reasons(self):
