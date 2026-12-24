@@ -380,6 +380,21 @@ img, svg { display: block; }
 .vnc-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .vnc-hint { color: #8fa9c4; font-size: 12px; line-height: 1.4; }
 .vnc-tools { display: inline-flex; gap: 7px; margin-left: auto; }
+.vnc-clipboard { display: flex; flex-direction: column; gap: 9px; padding: 12px 13px; border-radius: 14px; border: 1px solid rgba(154, 198, 240, 0.2); background: rgba(255, 255, 255, 0.06); }
+.vnc-clipboard[hidden] { display: none; }
+.vnc-clipboard-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.vnc-clipboard-head strong { display: block; color: #eaf2fb; font-size: 13px; font-weight: 650; }
+.vnc-clipboard-head span { display: block; margin-top: 2px; color: #9fb8d1; font-size: 12px; line-height: 1.45; }
+.vnc-clipboard-text { width: 100%; min-height: 84px; padding: 10px 12px; resize: vertical; border-radius: 11px; border: 1px solid rgba(154, 198, 240, 0.26); background: rgba(4, 14, 26, 0.55); color: #f2f8ff; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; }
+.vnc-clipboard-text::placeholder { color: #7f9ab5; }
+.vnc-clipboard-text:focus { outline: 2px solid rgba(111, 193, 255, 0.55); outline-offset: 1px; border-color: rgba(111, 193, 255, 0.7); }
+.vnc-clipboard-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.vnc-clipboard-status { flex: 1 1 220px; min-height: 16px; color: #9fb8d1; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.vnc-clipboard-status.is-success { color: #8ee6c2; }
+.vnc-clipboard-status.is-warn { color: #ffd18a; }
+.vnc-clipboard-status.is-error { color: #ffa08e; }
+.vnc-clipboard-status.is-info { color: #a9c6e4; }
+.vnc-clipboard-buttons { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-left: auto; }
 .stage-card:fullscreen { border-radius: 0; width: 100vw; height: 100vh; padding: 14px; }
 .stage-card:fullscreen .vnc-screen { min-height: 0; }
 
@@ -1098,6 +1113,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
   .guide-card, .prose-card { padding: 19px 18px 20px; }
   .vnc-tools { width: 100%; }
   .vnc-tools .btn { flex: 1; }
+  .vnc-clipboard-buttons { width: 100%; margin-left: 0; }
+  .vnc-clipboard-buttons .btn { flex: 1; }
 }
 @media (max-width: 440px) {
   .main { padding: 22px 14px 52px; }

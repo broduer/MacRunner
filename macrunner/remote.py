@@ -24,6 +24,7 @@ REMOTE_REL_RE = re.compile(r"^\.macrunner/[A-Za-z0-9._/-]{1,120}$")
 FINGERPRINT_RE = re.compile(r"^[a-f0-9]{64}$")
 RUNNING_RE = re.compile(r"Applications/MacRunner/([a-f0-9]{12})/")
 MAX_REMOTE_ERROR = 700
+MAX_CLIPBOARD_CHARS = 64000
 APP_LIST_MARKER = "MACRUNNER_APPS_V1"
 APP_LIST_END = "MACRUNNER_APPS_END"
 MAX_MAC_APPS = 300
@@ -280,6 +281,23 @@ class MacHost:
             proc.stdout.decode("utf-8", "replace"),
             proc.stderr.decode("utf-8", "replace"),
         )
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Put plain text on the Mac clipboard with pbcopy."""
+        script = (
+            "command -v pbcopy >/dev/null 2>&1 || "
+            "{ echo 'MACRUNNER_ERROR:pbcopy is not available on the Mac.' >&2; exit 127; }\n"
+            f"printf '%s' {shell_quote(text)} | pbcopy\n"
+        )
+        result = self.run(script, timeout=20)
+        if result.returncode != 0:
+            combined = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if "MACRUNNER_ERROR:" in combined:
+                raise RemoteError(parse_remote_error(result))
+            raw = (result.stderr or result.stdout or "").strip()
+            if raw:
+                raise RemoteError(friendly_ssh_error(raw, self.host, self.port))
+            raise RemoteError("The Mac did not accept the clipboard text. Check that pbcopy works in Terminal on the Mac.")
 
     def upload(
         self,

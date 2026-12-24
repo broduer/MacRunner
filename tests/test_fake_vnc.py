@@ -93,6 +93,22 @@ class FakeVncServerTests(unittest.TestCase):
         sock.close()
         _wait_until(lambda: self.server.snapshot()["active_connections"] == 0)
 
+    def test_client_cut_text_records_clipboard_payloads(self):
+        sock = self._connect()
+        _wait_until(lambda: self.server.snapshot()["handshakes"] == 1)
+
+        text = b"sw_vers && echo 'secret'"
+        sock.sendall(struct.pack(">B3xI", 6, len(text)) + text)
+        extended = b"\x00\xffbinary"
+        sock.sendall(struct.pack(">B3xi", 6, -len(extended)) + extended)
+
+        _wait_until(
+            lambda: self.server.snapshot()["clipboard"] == [text.decode("latin-1")]
+            and self.server.snapshot()["clipboard_extended"] == [extended]
+        )
+        sock.close()
+        _wait_until(lambda: self.server.snapshot()["active_connections"] == 0)
+
     def test_server_accepts_a_new_connection_and_bad_client_closes_cleanly(self):
         bad = socket.create_connection((self.server.host, self.server.port), timeout=3.0)
         self.addCleanup(bad.close)

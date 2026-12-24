@@ -22,7 +22,7 @@ from macrunner.backups import FREE_SPACE_MARGIN, VMBackupManager
 from macrunner.installqueue import InstallQueueManager
 from macrunner.preflight import PREFLIGHT_END, PREFLIGHT_MARKER
 from macrunner.provision import SetupCanceled, VmProvisioner
-from macrunner.remote import CommandResult
+from macrunner.remote import MAX_CLIPBOARD_CHARS, CommandResult, RemoteError
 from macrunner.server import ACCESS_COOKIE, ACCESS_KEY_HEADER, AppContext, host_is_allowed, make_server
 from macrunner.util import AppError, now_iso
 
@@ -119,6 +119,10 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"/api/install/queue", body)
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
+        self.assertIn(b"/api/display/clipboard", body)
+        self.assertIn(b"Send to Mac", body)
+        self.assertIn(b"Paste from PC", body)
+        self.assertIn(b"vnc-clipboard-panel", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
@@ -1980,6 +1984,65 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
                 self.assertIn("code", data["error"])
         status, _headers, data = self.json_request("GET", "/api/install/queue", auth=False)
         self.assertEqual(status, 401)
+
+
+class DisplayClipboardApiTests(ServerTestBase):
+    def setUp(self):
+        super().setUp()
+        self.sent: list[str] = []
+        host = SimpleNamespace(copy_to_clipboard=self.sent.append)
+        self.app.runtime.get_host = lambda *args, **kwargs: host
+
+    def test_clipboard_api_sends_long_multiline_text_once(self):
+        text = "sudo softwareupdate --install-rosetta --agree-to-license\n" + "x" * 20000 + "\nKey: 'ABC-123' \U0001f511"
+        self.assertLessEqual(len(text), MAX_CLIPBOARD_CHARS)
+        status, _headers, data = self.json_request("POST", "/api/display/clipboard", {"text": text})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["characters"], len(text))
+        self.assertEqual(self.sent, [text])
+
+    def test_clipboard_api_accepts_the_maximum_length(self):
+        text = "x" * MAX_CLIPBOARD_CHARS
+        status, _headers, data = self.json_request("POST", "/api/display/clipboard", {"text": text})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.sent, [text])
+
+    def test_clipboard_api_rejects_empty_non_text_null_and_too_long_values(self):
+        cases = (
+            ({}, "Enter text to send to the Mac clipboard."),
+            ({"text": ""}, "Enter text to send to the Mac clipboard."),
+            ({"text": " \n\t "}, "Enter text to send to the Mac clipboard."),
+            ({"text": 42}, "Enter text to send to the Mac clipboard."),
+            ({"text": "bad\x00text"}, "null character"),
+            ({"text": "x" * (MAX_CLIPBOARD_CHARS + 1)}, "64,000 characters or fewer"),
+        )
+        for payload, fragment in cases:
+            with self.subTest(payload=str(payload)[:40]):
+                status, _headers, data = self.json_request("POST", "/api/display/clipboard", payload)
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["code"], "bad_request")
+                self.assertIn(fragment, data["error"]["message"])
+        self.assertEqual(self.sent, [])
+
+    def test_clipboard_api_reports_remote_failure(self):
+        def fail(text):
+            raise RemoteError("SSH login was rejected. Check the user name.")
+
+        self.app.runtime.get_host = lambda *args, **kwargs: SimpleNamespace(copy_to_clipboard=fail)
+        status, _headers, data = self.json_request("POST", "/api/display/clipboard", {"text": "secret"})
+        self.assertEqual(status, 502)
+        self.assertEqual(data["error"]["code"], "remote_error")
+        self.assertEqual(
+            data["error"]["message"],
+            "Could not copy the text to the Mac clipboard. SSH login was rejected. Check the user name.",
+        )
+
+    def test_clipboard_api_requires_the_access_key(self):
+        status, _headers, data = self.json_request("POST", "/api/display/clipboard", {"text": "secret"}, auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(data["error"]["code"], "access_key_required")
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":
