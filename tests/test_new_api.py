@@ -550,6 +550,61 @@ class CliTests(ApiTestBase):
         self.assertEqual(cleanup.ids, ["tools-cache", "stale-tmp"])
         self.assertIn("cleanup", cli.COMMANDS)
 
+    def test_cli_vm_import_command(self):
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["vm", "import", "C:/VMs/MacRunner", "--macos", "tahoe", "--json"])
+        self.assertEqual(parsed.command, "vm")
+        self.assertEqual(parsed.vm_command, "import")
+        self.assertEqual(parsed.folder, "C:/VMs/MacRunner")
+        self.assertEqual(parsed.macos, "tahoe")
+        self.assertTrue(parsed.json)
+
+        state = {
+            "status": "done",
+            "ready": True,
+            "macos_version": "sequoia",
+            "macos_label": "macOS Sequoia (15)",
+            "disk_gb": 96,
+            "message": "Your macOS VM is ready from imported files. Click Start VM, then connect to the display.",
+        }
+        context = mock.Mock()
+        context.provisioner.import_existing.return_value = state
+        context.config_store.load.return_value = {
+            "runtime": {"qemu": {"disk_image": "C:\\VMs\\existing\\macOS.qcow2", "qemu_dir": "C:\\VMs\\existing\\tools\\qemu"}}
+        }
+        out = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(out):
+            code = cli.main(["vm", "import", "C:/VMs/existing", "--macos", "sequoia"])
+        self.assertEqual(code, 0)
+        context.provisioner.import_existing.assert_called_once_with("C:/VMs/existing", macos_version="sequoia")
+        text = out.getvalue()
+        self.assertIn("Imported VM files: macOS Sequoia (15) (96 GB disk).", text)
+        self.assertIn("macOS.qcow2", text)
+        self.assertIn("Click Start VM", text)
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(out):
+            code = cli.main(["vm", "import", "C:/VMs/existing", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue()), state)
+        context.provisioner.import_existing.assert_called_with("C:/VMs/existing", macos_version=None)
+
+        context.provisioner.import_existing.side_effect = AppError("The import folder is missing required VM files: OpenCore.img.", code="import_incomplete")
+        out = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stdout(out):
+            code = cli.main(["vm", "import", "C:/VMs/bad", "--json"])
+        self.assertEqual(code, 1)
+        error = json.loads(out.getvalue())
+        self.assertFalse(error["ok"])
+        self.assertEqual(error["error"]["code"], "import_incomplete")
+        self.assertIn("OpenCore.img", error["error"]["message"])
+
+        err = io.StringIO()
+        with mock.patch.object(cli, "_context", return_value=context), redirect_stderr(err):
+            code = cli.main(["vm", "import", "C:/VMs/bad"])
+        self.assertEqual(code, 1)
+        self.assertIn("OpenCore.img", err.getvalue())
+
     def test_app_context_close_closes_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             context = AppContext(Path(tmp))

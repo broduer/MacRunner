@@ -93,6 +93,29 @@ macrunner vm setup-status
 
 The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, stop, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
 
+### Restricted networks and offline import
+
+For a restricted network that allows downloads only through an HTTP proxy:
+
+1. Open **Runtime** and find the **Downloads and proxy** card under **On this PC**.
+2. Enter the **HTTP proxy URL** as `http://host:port`. Only HTTP proxy URLs are supported; HTTPS downloads use CONNECT through that proxy. Do not put credentials in the URL.
+3. Optional: enter a **Proxy user name** and **Proxy password**. Set both or leave both empty. The password is kept in local `config.json` and is hidden from settings, diagnostics, and logs. Leave the password blank to keep the saved one, or tick **Remove the saved proxy password and user name** to remove saved credentials.
+4. Optional: set a **Proxy bypass list** of host names, IP addresses, or suffixes separated by commas or spaces, for example `localhost, 127.0.0.1, .corp.example`. Use `*` to bypass the proxy for all hosts.
+5. Click **Save changes**, then run **Prepare macOS VM** as usual.
+
+With no proxy URL, MacRunner uses the normal system network settings. The proxy applies to QEMU, 7-Zip, OpenCore, and the Apple recovery image downloads.
+
+For a PC with no Internet access, import existing VM files instead. This does not download anything:
+
+1. Open **Prepare macOS VM** and find **Already have VM files?**.
+2. Enter the path to a MacRunner data folder (with `vm\` and `tools\qemu\`), or to a VM folder with `macOS.qcow2`, `OpenCore.img`, `BaseSystem.img`, optional `OVMF_CODE.fd` and `OVMF_VARS.fd`, and QEMU in `tools\qemu\`, `qemu\`, or installed on the PC.
+3. Click **Import VM files**. Or use the command line:
+   ```
+   macrunner vm import "C:\VMs\MacRunner" --macos sonoma
+   ```
+
+Import validates the files and uses them in place. It does not copy, move, delete, or download them. It checks that `macOS.qcow2` is a qcow2 disk, saves absolute paths in `config.json`, sets the default Apple OSK if none is set, and creates `OVMF_VARS.fd` in `<data folder>\vm` when the folder has none. Setup becomes ready at once. Stop the VM first; import is refused while the VM is running or while setup, a backup, a restore, or another VM operation is active. The macOS version comes from `--macos` (or the version selected in the dialog), then `vm\recovery.json`, then the saved version, then macOS Sonoma.
+
 ### What each step does
 
 | Step | What MacRunner does | Where files go |
@@ -260,10 +283,12 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
+| Setup cannot connect on a restricted network | Set an HTTP proxy in **Runtime → Downloads and proxy** and check the proxy URL, user name, and password. HTTPS downloads use CONNECT through the proxy. Check the bypass list if a download should go direct. If the PC has no Internet access, use **Import VM files** with existing VM files. |
+| Import VM files says files are missing or the disk is not qcow2 | Select a folder that contains `macOS.qcow2` (a qcow2 disk), `OpenCore.img`, `BaseSystem.img`, QEMU, and OVMF firmware, or a MacRunner data folder with `vm\` and `tools\qemu\`. MacRunner does not delete or replace files during import. |
 | A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then click **Get app from Mac** and choose the installed app (or run `macrunner return-app <App>`). A ZIP or `.app` build from the vendor is faster when available. |
 | Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
 
-The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.
+The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files.
 
 ## 8. Uninstall
 

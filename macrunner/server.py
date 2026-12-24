@@ -245,7 +245,7 @@ class AppContext:
             "generated_at": now_iso(),
             "version": __version__,
             "redacted": True,
-            "note": "The Apple OSK, private SSH key, and uploaded files are not included.",
+            "note": "The Apple OSK, proxy password, private SSH key, and uploaded files are not included.",
             "platform": {
                 "system": platform.system(),
                 "release": platform.release(),
@@ -291,9 +291,11 @@ class AppContext:
 
     def settings_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
+        redacted = self.config_store.redacted()
         setup_state = self.provisioner.status(cfg=cfg)
         return {
-            "runtime": self.config_store.redacted()["runtime"],
+            "runtime": redacted["runtime"],
+            "network": redacted["network"],
             "tools": {
                 "dmg_reader": dmg_tool_label(data_dir=self.data_dir) or "",
                 "sevenzip": find_7zip(self.data_dir) or "",
@@ -789,6 +791,18 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 state = app.provisioner.start(macos_version, disk_gb, force)
                 app.runtime.invalidate()
                 self._send_json(202, {"ok": True, "setup": state})
+                return
+            if path == "/api/runtime/vm/import":
+                body = self._read_optional_json()
+                folder = body.get("path", body.get("folder"))
+                if not isinstance(folder, str):
+                    raise AppError("path is required.", code="bad_request")
+                macos_version = body.get("macos_version")
+                if macos_version is not None and not isinstance(macos_version, str):
+                    raise AppError("Choose macOS Sonoma, Sequoia, or Tahoe.", code="invalid_macos_version")
+                state = app.provisioner.import_existing(folder, macos_version=macos_version or None)
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "setup": state})
                 return
             if path == "/api/runtime/vm/setup/cancel":
                 state = app.provisioner.cancel()

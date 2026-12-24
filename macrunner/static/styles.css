@@ -839,6 +839,15 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .setup-version-note { color: var(--ink-2); font-size: 11.5px; line-height: 1.42; }
 .setup-version-badge { align-self: flex-start; margin-top: 3px; padding: 2px 7px; border-radius: 999px; background: var(--blue-50); color: var(--blue-700); font-size: 10.5px; font-weight: 700; }
 .setup-disk-row { margin-top: 0; }
+.setup-import { display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; border: 1px dashed var(--line-strong); border-radius: 13px; background: #f9fbfe; }
+.setup-import-head { display: flex; flex-direction: column; gap: 2px; }
+.setup-import-head strong { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+.setup-import-head span { color: var(--ink-2); font-size: 12px; line-height: 1.45; }
+.setup-import-row { display: flex; gap: 8px; align-items: stretch; }
+.setup-import-row .input { flex: 1; min-width: 0; }
+.setup-import-row .btn { flex: none; white-space: nowrap; }
+.setup-import .hint { margin: 0; }
+@media (max-width: 560px) { .setup-import-row { flex-direction: column; } }
 .setup-included { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .setup-included li { display: flex; align-items: flex-start; gap: 6px; color: var(--ink-2); font-size: 12.5px; line-height: 1.45; }
 .setup-included .icon { width: 14px; height: 14px; margin-top: 2px; color: var(--mint); stroke-width: 2.3; }

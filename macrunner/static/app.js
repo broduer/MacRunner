@@ -101,6 +101,7 @@ const state = {
   vmSetup: null,
   vmSetupForm: null,
   vmSetupError: "",
+  vmSetupImportPath: "",
   setupTimer: null,
   sshKey: null,
   backups: null,
@@ -914,6 +915,18 @@ function vmSetupFormHtml(setup) {
         </div>
       </div>
       <label class="checkbox-field"><input type="checkbox" id="setup-force" ${form.force ? "checked" : ""}> <span>Download QEMU, OpenCore, and the recovery image again. Your existing macOS disk is kept.</span></label>
+    </div>
+    <div class="setup-import">
+      <div class="setup-import-head">
+        <strong>Already have VM files?</strong>
+        <span>Use an existing MacRunner data folder or VM folder on this PC. MacRunner uses the files in place and does not download anything.</span>
+      </div>
+      <div class="setup-import-row">
+        <label class="sr-only" for="setup-import-path">Existing VM folder</label>
+        <input class="input mono" id="setup-import-path" type="text" value="${esc(state.vmSetupImportPath || "")}" placeholder="C:\\Users\\you\\MacRunner" autocomplete="off" ${isBusy("import-vm") ? "disabled" : ""}>
+        <button class="btn btn-soft" type="button" data-action="import-vm-files" ${isBusy("import-vm") ? "disabled" : ""}>${isBusy("import-vm") ? `<span class="spinner"></span>Importing…` : `${icon("folder")}Import VM files`}</button>
+      </div>
+      <span class="hint">Needs macOS.qcow2, OpenCore.img, BaseSystem.img, and QEMU/OVMF files. The macOS version selected above is saved for the imported VM.</span>
     </div>`;
 }
 
@@ -1066,6 +1079,7 @@ async function loadVmSetup({ silent = true } = {}) {
 
 async function openVmSetupModal() {
   state.vmSetupError = "";
+  state.vmSetupImportPath = "";
   if (!state.vmSetup) await loadVmSetup({ silent: true });
   if (!state.vmSetup) {
     toast("MacRunner could not read the VM setup state. Try again.", "error");
@@ -1097,6 +1111,38 @@ async function startVmSetupFromForm() {
     toast(state.vmSetupError, "error");
   } finally {
     setBusy("start-setup", false);
+    renderVmSetupModal();
+    refreshRuntimeSetupCard();
+  }
+}
+
+async function importVmFiles() {
+  if (isBusy("import-vm")) return;
+  const input = document.getElementById("setup-import-path");
+  const folder = String(input?.value || state.vmSetupImportPath || "").trim();
+  state.vmSetupImportPath = folder;
+  if (!folder) {
+    state.vmSetupError = "Enter the folder that holds the existing VM files.";
+    renderVmSetupModal();
+    const node = document.getElementById("setup-import-path");
+    if (node) node.focus();
+    return;
+  }
+  const version = document.querySelector('input[name="setup-macos"]:checked')?.value || ensureVmSetupForm().macos_version;
+  state.vmSetupError = "";
+  setBusy("import-vm", true);
+  renderVmSetupModal();
+  try {
+    const data = await api("/api/runtime/vm/import", { method: "POST", json: { path: folder, macos_version: version } });
+    state.vmSetup = data.setup;
+    state.vmSetupImportPath = "";
+    await handleVmSetupFinished(data.setup);
+    renderVmSetupModal();
+  } catch (error) {
+    state.vmSetupError = error.message || "MacRunner could not import the VM files.";
+    toast(state.vmSetupError, "error");
+  } finally {
+    setBusy("import-vm", false);
     renderVmSetupModal();
     refreshRuntimeSetupCard();
   }
@@ -2599,6 +2645,7 @@ function runtimeFormHtml() {
   const ssh = rt.ssh;
   const remote = rt.remote_vnc;
   const q = rt.qemu;
+  const net = state.settings?.network || {};
   const remoteHidden = mode !== "remote";
   const qemuHidden = mode !== "qemu";
   return `
@@ -2681,6 +2728,23 @@ function runtimeFormHtml() {
               </div>
             </div>
           </details>
+        </section>
+
+        <section class="form-card" data-mode-panel="qemu" ${qemuHidden ? "hidden" : ""}>
+          <div class="form-card-head">
+            <h2>Downloads and proxy</h2>
+            <p>Use an HTTP proxy for Prepare macOS VM downloads on a restricted network. Offline import does not use the network.</p>
+          </div>
+          <div class="field-grid">
+            ${runtimeField({ id: "f-proxy-url", label: "HTTP proxy URL", value: net.proxy_url || "", optional: true, mono: true, placeholder: "http://proxy.example.com:8080", hint: "Only http:// proxy URLs are supported. HTTPS downloads use CONNECT through this proxy. Leave empty to use the system network settings." })}
+            ${runtimeField({ id: "f-no-proxy", label: "Proxy bypass list", value: net.no_proxy || "", optional: true, mono: true, placeholder: "localhost, 127.0.0.1, .corp.example", hint: "Host names, IP addresses, or suffixes that connect directly. Separate them with commas." })}
+            ${runtimeField({ id: "f-proxy-username", label: "Proxy user name", value: net.proxy_username || "", optional: true, hint: "Set both the user name and password, or leave both empty." })}
+            ${runtimeField({ id: "f-proxy-password", label: "Proxy password", value: "", type: "password", optional: true, placeholder: net.proxy_password_configured ? "Saved — leave blank to keep it" : "Optional proxy password", hint: "Stored only in your local MacRunner config and hidden from settings, diagnostics, and logs." })}
+            <div class="field span-2">
+              ${net.proxy_password_configured ? `<label class="checkbox-field"><input type="checkbox" id="f-clear-proxy-password"><span>Remove the saved proxy password and user name.</span></label>` : ""}
+              <span class="hint">When this PC cannot reach Apple or the QEMU download server directly, set an HTTP proxy here. On a fully offline PC, use Import VM files in the Prepare macOS VM window.</span>
+            </div>
+          </div>
         </section>
 
         <section class="form-card">
@@ -3284,6 +3348,7 @@ function collectRuntimeForm() {
   const mode = document.querySelector('input[name="runtime-mode"]:checked')?.value || state.formMode || "qemu";
   return {
     clear_osk: Boolean(document.getElementById("f-clear-osk")?.checked),
+    clear_proxy_password: Boolean(document.getElementById("f-clear-proxy-password")?.checked),
     runtime: {
       mode,
       ssh: {
@@ -3316,6 +3381,12 @@ function collectRuntimeForm() {
         backup_keep: val("f-backup-keep"),
         backup_max_gb: val("f-backup-max-gb"),
       },
+    },
+    network: {
+      proxy_url: val("f-proxy-url").trim(),
+      proxy_username: val("f-proxy-username").trim(),
+      proxy_password: val("f-proxy-password"),
+      no_proxy: val("f-no-proxy").trim(),
     },
   };
 }
@@ -4727,6 +4798,9 @@ async function handleDocumentClick(event) {
     case "start-vm-setup":
       startVmSetupFromForm();
       break;
+    case "import-vm-files":
+      importVmFiles();
+      break;
     case "cancel-vm-setup":
       cancelVmSetup();
       break;
@@ -4888,6 +4962,8 @@ function handleDocumentInput(event) {
     if (list) list.innerHTML = macAppListHtml();
     const foot = document.getElementById("modal-foot");
     if (foot) foot.innerHTML = macAppPickerFooterHtml();
+  } else if (target.id === "setup-import-path") {
+    state.vmSetupImportPath = target.value;
   } else if (target.closest?.("#runtime-form")) {
     state.settingsDirty = true;
     updateDirtyNote();

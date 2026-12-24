@@ -674,6 +674,26 @@ def _cmd_vm_setup(context: AppContext, args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_vm_import(context: AppContext, args: argparse.Namespace) -> int:
+    try:
+        state = context.provisioner.import_existing(args.folder, macos_version=args.macos)
+    except AppError as exc:
+        if not args.json:
+            raise
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, indent=2, ensure_ascii=False))
+        return 1
+    if args.json:
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        return 0
+    qemu = context.config_store.load()["runtime"]["qemu"]
+    print(f"Imported VM files: {state['macos_label']} ({state['disk_gb']} GB disk).")
+    print(f"  Disk: {qemu['disk_image']}")
+    print(f"  QEMU: {qemu['qemu_dir']}")
+    print(f"\n{state['message']}")
+    print("Next: run `macrunner vm start`, then open the MacRunner web app and click Connect display.")
+    return 0
+
+
 def _cmd_vm_setup_status(context: AppContext, args: argparse.Namespace) -> int:
     state = context.provisioner.status()
     if args.json:
@@ -859,6 +879,8 @@ def cmd_vm(args: argparse.Namespace) -> int:
         return _cmd_vm_disk(context, args)
     if action == "setup":
         return _cmd_vm_setup(context, args)
+    if action == "import":
+        return _cmd_vm_import(context, args)
     if action == "setup-status":
         return _cmd_vm_setup_status(context, args)
     if action == "start":
@@ -1004,6 +1026,11 @@ def build_parser() -> argparse.ArgumentParser:
     vm_setup.add_argument("--force", action="store_true", help="Download tools and recovery image again; the existing macOS disk is kept")
     vm_setup.add_argument("--json", action="store_true", help="Print the final setup state as JSON")
     vm_setup.set_defaults(func=cmd_vm)
+    vm_import = vm_sub.add_parser("import", help="Use existing VM files in place, without downloading")
+    vm_import.add_argument("folder", help="MacRunner data folder (with vm/ and tools/qemu/) or VM folder with macOS.qcow2, OpenCore.img, BaseSystem.img, and QEMU/OVMF files")
+    vm_import.add_argument("--macos", choices=("sonoma", "sequoia", "tahoe"), default=None, help="macOS version for the imported VM (default: recovery.json, saved setting, or Sonoma)")
+    vm_import.add_argument("--json", action="store_true", help="Print the final setup state as JSON")
+    vm_import.set_defaults(func=cmd_vm)
     vm_setup_status = vm_sub.add_parser("setup-status", help="Show the VM setup steps and readiness")
     vm_setup_status.add_argument("--json", action="store_true", help="Print JSON")
     vm_setup_status.set_defaults(func=cmd_vm)

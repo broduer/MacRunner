@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from macrunner.macrecovery import RecoveryError
 from macrunner.opencore import OPENCORE_MEMBERS, OPENCORE_SAMPLE_MEMBER, OVMF_VARS_SIZE
 from macrunner.power import PowerRequest
 from macrunner.qemu import QemuManager
+from macrunner.util import OperationGate
 from macrunner.provision import (
     DEFAULT_DISK_GB,
     DEFAULT_MACOS_VERSION,
@@ -151,7 +153,7 @@ def install_fake_qemu(prov: VmProvisioner) -> None:
 
 
 def make_fake_fetch(calls: list, *, fail: bool = False, fail_message: str = "Apple's recovery server is busy. Try again later."):
-    def fake_fetch(destination, board_id, mlb="00000000000000000", os_type="default", *, progress=None, cancel_event=None, timeout=60.0):
+    def fake_fetch(destination, board_id, mlb="00000000000000000", os_type="default", *, progress=None, cancel_event=None, timeout=60.0, opener=None):
         calls.append({"dest": str(destination), "board": board_id, "mlb": mlb, "os_type": os_type})
         if cancel_event is not None and cancel_event.is_set():
             raise RecoveryError("The macOS download was canceled.")
@@ -726,7 +728,7 @@ class SevenZipInstallTests(ProvisionTestBase):
         calls = []
         fake_run_tool = self._make_fake_tool(calls)
 
-        def fake_resolve():
+        def fake_resolve(opener=None):
             self.assertTrue((prov.tools_dir / "7zip" / "7z.exe").is_file())
             self.assertTrue((prov.tools_dir / "7zip" / "7z.dll").is_file())
             return qemu_release
@@ -1131,7 +1133,7 @@ class FullSetupTests(ProvisionTestBase):
         part_path = self.prov.vm_dir / "BaseSystem.dmg.part"
         part_path.parent.mkdir(parents=True, exist_ok=True)
 
-        def failing_fetch(destination, board_id, mlb="00000000000000000", os_type="default", *, progress=None, cancel_event=None, timeout=60.0):
+        def failing_fetch(destination, board_id, mlb="00000000000000000", os_type="default", *, progress=None, cancel_event=None, timeout=60.0, opener=None):
             destination.parent.mkdir(parents=True, exist_ok=True)
             part_path.write_bytes(b"verified pieces")
             raise RecoveryError("The macOS download ended early.", code="recovery_failed")
@@ -1215,6 +1217,183 @@ class FullSetupTests(ProvisionTestBase):
         self.assertIn("Existing macOS disk kept (Force did not erase it).", messages["disk"])
         self.assertIn("existing Apple OSK was kept", messages["configure"])
         self.assertEqual([step["status"] for step in status["steps"]], ["done"] * 5)
+
+
+class ImportExistingVmTests(ProvisionTestBase):
+    def _make_source(
+        self,
+        *,
+        include_qemu=True,
+        recovery=None,
+        vars_file=True,
+        disk_header=None,
+        name="existing",
+    ) -> Path:
+        root = self.data_dir / name
+        vm = root / "vm"
+        vm.mkdir(parents=True)
+        header = bytearray(72)
+        header[0:4] = b"QFI\xfb"
+        struct.pack_into(">I", header, 4, 3)
+        struct.pack_into(">Q", header, 24, 72 * 1024 ** 3)
+        (vm / "macOS.qcow2").write_bytes(disk_header if disk_header is not None else bytes(header) + b"disk data")
+        (vm / "OpenCore.img").write_bytes(b"opencore" * 64)
+        (vm / "BaseSystem.img").write_bytes(b"installer" * 128)
+        if vars_file:
+            (vm / "OVMF_VARS.fd").write_bytes(b"VARS" * 32)
+        if recovery is not None:
+            (vm / "recovery.json").write_text(json.dumps(recovery), encoding="utf-8")
+        if include_qemu:
+            qdir = root / "tools" / "qemu"
+            (qdir / "share").mkdir(parents=True)
+            (qdir / provision._qemu_image_name()).write_bytes(b"fake qemu")
+            (qdir / "qemu-img").write_bytes(b"fake qemu-img")
+            (qdir / "share" / "edk2-x86_64-code.fd").write_bytes(b"CODE" * 32)
+        return root
+
+    def test_import_data_folder_in_place_defaults_and_state(self):
+        root = self._make_source(vars_file=False, recovery={"macos_version": "tahoe"})
+        vm = root / "vm"
+        disk_before = (vm / "macOS.qcow2").read_bytes()
+        with mock.patch.object(provision, "fetch_recovery_image", side_effect=AssertionError("network used")) as fetch, mock.patch.object(
+            provision, "resolve_qemu_release", side_effect=AssertionError("network used")
+        ) as resolve:
+            state = self.prov.import_existing(str(root))
+        self.assertFalse(fetch.called)
+        self.assertFalse(resolve.called)
+        self.assertEqual(state["status"], "done")
+        self.assertTrue(state["ready"])
+        self.assertFalse(state["running"])
+        self.assertEqual(state["macos_version"], "tahoe")
+        self.assertEqual(state["macos_label"], "macOS Tahoe (26)")
+        self.assertEqual(state["disk_gb"], 72)
+        self.assertTrue(all(step["status"] == "done" for step in state["steps"]))
+        self.assertIn("Imported existing VM files", state["logs"][0])
+        self.assertIn("Created OVMF_VARS.fd", state["logs"][0])
+
+        cfg = self.config_store.load()
+        qemu = cfg["runtime"]["qemu"]
+        self.assertEqual(cfg["runtime"]["mode"], "qemu")
+        self.assertEqual(qemu["qemu_dir"], str((root / "tools" / "qemu").resolve()))
+        self.assertEqual(qemu["disk_image"], str((vm / "macOS.qcow2").resolve()))
+        self.assertEqual(qemu["opencore_image"], str((vm / "OpenCore.img").resolve()))
+        self.assertEqual(qemu["installer_image"], str((vm / "BaseSystem.img").resolve()))
+        self.assertEqual(qemu["ovmf_code"], str((root / "tools" / "qemu" / "share" / "edk2-x86_64-code.fd").resolve()))
+        self.assertEqual(qemu["ovmf_vars"], str((self.prov.vm_dir / "OVMF_VARS.fd").resolve()))
+        self.assertEqual(qemu["disk_format"], "qcow2")
+        self.assertEqual(qemu["vm_macos_version"], "tahoe")
+        self.assertEqual(qemu["osk"], DEFAULT_OSK)
+        self.assertEqual((vm / "macOS.qcow2").read_bytes(), disk_before)
+        self.assertTrue((vm / "macOS.qcow2").is_file())
+        self.assertTrue((self.prov.vm_dir / "OVMF_VARS.fd").is_file())
+        self.assertEqual((self.prov.vm_dir / "OVMF_VARS.fd").stat().st_size, OVMF_VARS_SIZE)
+        stored = json.loads((self.prov.vm_dir / "setup_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["status"], "done")
+        self.assertTrue(self.prov.status()["ready"])
+
+    def test_import_direct_vm_folder_version_override_and_keep_existing(self):
+        root = self._make_source(recovery={"macos_version": "sonoma"})
+        vm = root / "vm"
+        custom_osk = "CUSTOM-OSK-" + "C" * 53
+        self.assertEqual(len(custom_osk), 64)
+        self.config_store.update({"runtime": {"qemu": {"osk": custom_osk, "vnc_port": 5910}}})
+        state = self.prov.import_existing(str(vm), macos_version="sequoia")
+        self.assertEqual(state["macos_version"], "sequoia")
+        cfg = self.config_store.load()
+        qemu = cfg["runtime"]["qemu"]
+        self.assertEqual(qemu["disk_image"], str((vm / "macOS.qcow2").resolve()))
+        self.assertEqual(qemu["opencore_image"], str((vm / "OpenCore.img").resolve()))
+        self.assertEqual(qemu["installer_image"], str((vm / "BaseSystem.img").resolve()))
+        self.assertEqual(qemu["ovmf_vars"], str((vm / "OVMF_VARS.fd").resolve()))
+        self.assertEqual(qemu["qemu_dir"], str((root / "tools" / "qemu").resolve()))
+        self.assertEqual(qemu["osk"], custom_osk)
+        self.assertEqual(qemu["vnc_port"], 5910)
+        self.assertFalse(self.prov.vm_dir.joinpath("OVMF_VARS.fd").exists())
+
+    def test_import_flat_vm_folder_with_sibling_qemu(self):
+        root = self._make_source(include_qemu=False, vars_file=True)
+        vm = root / "vm"
+        flat = self.data_dir / "flat-vm"
+        flat.mkdir()
+        for name in ("macOS.qcow2", "OpenCore.img", "BaseSystem.img", "OVMF_VARS.fd"):
+            (flat / name).write_bytes((vm / name).read_bytes())
+        qdir = flat / "qemu"
+        (qdir / "share").mkdir(parents=True)
+        (qdir / provision._qemu_image_name()).write_bytes(b"fake qemu")
+        (qdir / "qemu-img").write_bytes(b"fake qemu-img")
+        (qdir / "share" / "edk2-x86_64-code.fd").write_bytes(b"CODE" * 32)
+        state = self.prov.import_existing(str(flat))
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["qemu_dir"], str(qdir.resolve()))
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["disk_image"], str((flat / "macOS.qcow2").resolve()))
+
+    def test_import_validation_does_not_change_config(self):
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing(str(self.data_dir / "missing"))
+        self.assertEqual(ctx.exception.code, "import_source_missing")
+        self.assertEqual(ctx.exception.status, 400)
+
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing("")
+        self.assertEqual(ctx.exception.code, "import_path_required")
+
+        root = self._make_source()
+        vm = root / "vm"
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing(str(root), macos_version="ventura")
+        self.assertEqual(ctx.exception.code, "invalid_macos_version")
+
+        (vm / "OpenCore.img").unlink()
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing(str(root))
+        self.assertEqual(ctx.exception.code, "import_incomplete")
+        self.assertIn("OpenCore.img", ctx.exception.message)
+
+        (vm / "OpenCore.img").write_bytes(b"opencore" * 64)
+        (vm / "BaseSystem.img").write_bytes(b"")
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing(str(root))
+        self.assertEqual(ctx.exception.code, "import_incomplete")
+        self.assertIn("empty", ctx.exception.message)
+
+        (vm / "BaseSystem.img").write_bytes(b"installer" * 128)
+        (vm / "macOS.qcow2").write_bytes(b"not a qcow2 disk")
+        with self.assertRaises(VmProvisionError) as ctx:
+            self.prov.import_existing(str(root))
+        self.assertEqual(ctx.exception.code, "disk_invalid")
+
+        no_qemu = self._make_source(include_qemu=False, name="no-qemu")
+        with mock.patch.object(self.prov, "_external_qemu", return_value=None):
+            with self.assertRaises(VmProvisionError) as ctx:
+                self.prov.import_existing(str(no_qemu))
+        self.assertEqual(ctx.exception.code, "import_qemu_missing")
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["disk_image"], "")
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["qemu_dir"], "")
+        self.assertFalse(self.prov.vm_dir.joinpath("OVMF_VARS.fd").exists())
+
+    def test_import_blocks_running_vm_and_busy_gate(self):
+        root = self._make_source()
+        with mock.patch.object(self.prov, "qemu", mock.Mock(status=lambda config=None: {"running": True})):
+            with self.assertRaises(VmProvisionError) as ctx:
+                self.prov.import_existing(str(root))
+        self.assertEqual(ctx.exception.code, "vm_running")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["disk_image"], "")
+
+        gate = OperationGate()
+        prov = VmProvisioner(self.data_dir, self.config_store, gate=gate)
+        self.assertTrue(gate.acquire("backup"))
+        try:
+            with self.assertRaises(VmProvisionError) as ctx:
+                prov.import_existing(str(root))
+            self.assertEqual(ctx.exception.code, "vm_busy")
+            self.assertEqual(ctx.exception.status, 409)
+        finally:
+            gate.release("backup")
+        self.assertEqual(self.config_store.load()["runtime"]["qemu"]["disk_image"], "")
+        state = prov.import_existing(str(root))
+        self.assertEqual(state["status"], "done")
+        self.assertIsNone(gate.owner())
 
 
 class CancelAndBusyTests(unittest.TestCase):

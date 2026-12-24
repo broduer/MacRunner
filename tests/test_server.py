@@ -98,12 +98,16 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"backupsStorage", body)
         self.assertIn(b"f-backup-keep", body)
         self.assertIn(b"backup-tag-ok", body)
+        self.assertIn(b"f-proxy-url", body)
+        self.assertIn(b"setup-import-path", body)
+        self.assertIn(b"import-vm-files", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(b".setup-steps", body)
         self.assertIn(b".first-boot-step.is-current", body)
         self.assertIn(b".backup-note-warn", body)
+        self.assertIn(b".setup-import", body)
 
     def test_static_traversal_and_missing_routes(self):
         for path in (
@@ -991,6 +995,173 @@ class FakeQemuLifecycleTests(ServerTestBase):
         self.assertEqual(overview["runtime"]["summary"], "VM stopped")
 
 
+class OfflineImportAndProxyApiTests(ServerTestBase):
+    def _make_import_folder(self) -> Path:
+        root = self.data_dir / "existing-vm"
+        vm = root / "vm"
+        vm.mkdir(parents=True)
+        disk = vm / "macOS.qcow2"
+        disk.write_bytes(b"QFI\xfb" + b"\x00" * 20 + (96 * 1024 ** 3).to_bytes(8, "big") + b"disk")
+        (vm / "OpenCore.img").write_bytes(b"opencore" * 64)
+        (vm / "BaseSystem.img").write_bytes(b"installer" * 128)
+        qdir = root / "tools" / "qemu"
+        (qdir / "share").mkdir(parents=True)
+        (qdir / provision._qemu_image_name()).write_bytes(b"fake qemu")
+        (qdir / "qemu-img").write_bytes(b"fake qemu-img")
+        (qdir / "share" / "edk2-x86_64-code.fd").write_bytes(b"CODE" * 32)
+        return root
+
+    def test_proxy_settings_are_redacted_saved_and_cleared(self):
+        status, _headers, settings = self.json_request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(settings["network"], {"proxy_url": "", "proxy_username": "", "proxy_password": "", "no_proxy": "", "proxy_password_configured": False})
+
+        secret = "PROXY-SECRET-value"
+        payload = {
+            "runtime": {},
+            "network": {
+                "proxy_url": "http://127.0.0.1:8080",
+                "proxy_username": "alice",
+                "proxy_password": secret,
+                "no_proxy": "localhost, .corp.example",
+            },
+        }
+        status, _headers, data = self.json_request("PUT", "/api/settings", payload)
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(secret, json.dumps(data))
+        self.assertEqual(data["network"]["proxy_url"], "http://127.0.0.1:8080")
+        self.assertEqual(data["network"]["proxy_username"], "alice")
+        self.assertEqual(data["network"]["proxy_password"], "")
+        self.assertTrue(data["network"]["proxy_password_configured"])
+        self.assertEqual(data["network"]["no_proxy"], "localhost, .corp.example")
+        self.assertEqual(self.app.config_store.load()["network"]["proxy_password"], secret)
+
+        status, _headers, _raw = self.request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret.encode(), _raw)
+        status, _headers, _raw = self.request("GET", "/api/diagnostics")
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret.encode(), _raw)
+        diagnostics = json.loads(_raw.decode("utf-8"))
+        self.assertEqual(diagnostics["settings"]["network"]["proxy_password"], "")
+        self.assertTrue(diagnostics["settings"]["network"]["proxy_password_configured"])
+        self.assertIn("proxy password", diagnostics["note"])
+
+        keep = {
+            "runtime": {},
+            "network": {
+                "proxy_url": "http://127.0.0.1:8080",
+                "proxy_username": "alice",
+                "proxy_password": "",
+                "no_proxy": "localhost",
+            },
+        }
+        status, _headers, data = self.json_request("PUT", "/api/settings", keep)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["network"]["proxy_password_configured"])
+        self.assertEqual(self.app.config_store.load()["network"]["proxy_password"], secret)
+
+        clear = {"runtime": {}, "network": {"proxy_url": "http://127.0.0.1:8080", "proxy_username": "alice", "proxy_password": ""}, "clear_proxy_password": True}
+        status, _headers, data = self.json_request("PUT", "/api/settings", clear)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["network"]["proxy_username"], "")
+        self.assertEqual(data["network"]["proxy_password"], "")
+        self.assertFalse(data["network"]["proxy_password_configured"])
+        self.assertEqual(self.app.config_store.load()["network"]["proxy_password"], "")
+
+        for network in (
+            {"proxy_url": "https://proxy.example:8080"},
+            {"proxy_url": "http://proxy.example:8080/path"},
+            {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice"},
+            {"proxy_url": "http://proxy.example:8080", "no_proxy": "bad/host"},
+        ):
+            with self.subTest(network=network):
+                status, _headers, data = self.json_request("PUT", "/api/settings", {"runtime": {}, "network": network})
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["code"], "invalid_settings")
+
+    def test_import_existing_vm_api_flow(self):
+        root = self._make_import_folder()
+        disk_before = (root / "vm" / "macOS.qcow2").read_bytes()
+        status, _headers, data = self.json_request(
+            "POST",
+            "/api/runtime/vm/import",
+            {"path": str(root), "macos_version": "sequoia"},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        setup = data["setup"]
+        self.assertEqual(setup["status"], "done")
+        self.assertTrue(setup["ready"])
+        self.assertEqual(setup["macos_version"], "sequoia")
+        self.assertEqual(setup["disk_gb"], 96)
+        self.assertTrue(all(step["status"] == "done" for step in setup["steps"]))
+        self.assertIn("Imported existing VM files", setup["logs"][0])
+
+        cfg = self.app.config_store.load()
+        qemu = cfg["runtime"]["qemu"]
+        self.assertEqual(qemu["disk_image"], str((root / "vm" / "macOS.qcow2").resolve()))
+        self.assertEqual(qemu["opencore_image"], str((root / "vm" / "OpenCore.img").resolve()))
+        self.assertEqual(qemu["installer_image"], str((root / "vm" / "BaseSystem.img").resolve()))
+        self.assertEqual(qemu["qemu_dir"], str((root / "tools" / "qemu").resolve()))
+        self.assertEqual(qemu["ovmf_code"], str((root / "tools" / "qemu" / "share" / "edk2-x86_64-code.fd").resolve()))
+        self.assertEqual(qemu["ovmf_vars"], str((self.data_dir / "vm" / "OVMF_VARS.fd").resolve()))
+        self.assertEqual(qemu["vm_macos_version"], "sequoia")
+        self.assertEqual(qemu["osk"], provision.DEFAULT_OSK)
+        self.assertEqual((root / "vm" / "macOS.qcow2").read_bytes(), disk_before)
+        self.assertTrue((root / "vm" / "macOS.qcow2").is_file())
+        self.assertTrue((self.data_dir / "vm" / "OVMF_VARS.fd").is_file())
+
+        status, _headers, settings = self.json_request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(settings["runtime"]["qemu"]["vm_macos_version"], "sequoia")
+        self.assertTrue(settings["vm_setup"]["ready"])
+        status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200)
+        self.assertTrue(overview["runtime"]["vm"]["setup_ready"])
+
+    def test_import_existing_vm_api_errors(self):
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": 5})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "bad_request")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(self.data_dir / "missing")})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "import_source_missing")
+
+        root = self._make_import_folder()
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(root), "macos_version": "ventura"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "invalid_macos_version")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(root), "macos_version": 5})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "invalid_macos_version")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(root), "macos_version": ""})
+        self.assertEqual(status, 200, data)
+
+        missing_root = self.data_dir / "incomplete"
+        (missing_root / "vm").mkdir(parents=True)
+        (missing_root / "vm" / "macOS.qcow2").write_bytes(b"QFI\xfb" + b"\x00" * 32)
+        config_before = self.app.config_store.load()
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(missing_root)})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "import_incomplete")
+        self.assertEqual(self.app.config_store.load(), config_before)
+
+        with mock.patch.object(self.app.qemu, "status", return_value={"running": True}):
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(root)})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "vm_running")
+
+        self.assertTrue(self.app.vm_gate.acquire("backup"))
+        try:
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/import", {"path": str(root)})
+            self.assertEqual(status, 409)
+            self.assertEqual(data["error"]["code"], "vm_busy")
+        finally:
+            self.app.vm_gate.release("backup")
 class NewFeatureApiTests(ServerTestBase):
     def _seed_disk(self) -> Path:
         disk = self.data_dir / "vm" / "macOS.qcow2"

@@ -15,7 +15,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
    - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries winget when it is available; if 7-Zip is still missing, VM setup downloads a checked copy automatically;
    - installs `smoke-test.cmd`, which checks Python, 7-Zip, WHPX, and VM setup readiness;
    - starts MacRunner and opens its private access link in your browser. The link has a random access key for this run.
-3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run.
+3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run. On a restricted network, set an HTTP proxy in **Runtime → Downloads and proxy** first. With no network, use **Import VM files** in the same dialog to select existing MacRunner VM files.
 4. When setup finishes, click **Start VM**, then **Connect to display**. The first boot shows the OpenCore boot menu: choose the macOS installer entry to open **macOS Recovery**. In Disk Utility, erase the largest disk (the QEMU HARDDISK) as APFS with GUID Partition Map, then install macOS.
 5. After macOS starts, create your macOS user (for example `macrunner`). Turn on **Remote Login** in System Settings → General → Sharing and add your SSH public key to `~/.ssh/authorized_keys` inside the VM. Set the same user name and your private key path in Runtime → Mac login.
 6. Drop a `.dmg`, `.zip`, or `.app` onto **Install an app**. Start it from **Library**.
@@ -30,7 +30,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
   Then restart your PC. You can also use **Turn Windows features on or off**. Run `macrunner doctor` to check your PC.
 - 8 GB of RAM or more (the VM uses 8 GB and 4 CPU cores by default).
 - About 20 GB of free disk space. The 80 GB QEMU disk grows only as macOS uses it.
-- Internet access for the first setup: QEMU is about 190 MB, 7-Zip is about 2 MB if 7-Zip is missing, and the Apple recovery image is about 750 MB.
+- Internet access for the first setup: QEMU is about 190 MB, 7-Zip is about 2 MB if 7-Zip is missing, and the Apple recovery image is about 750 MB. On a restricted network, use an HTTP proxy; with no network, import existing VM files instead.
 
 ### Check your PC with the smoke test
 
@@ -57,6 +57,36 @@ The **Prepare macOS VM** button (or `macrunner vm setup`) runs these steps:
 Progress, logs, and errors are shown in the app and in `macrunner vm setup-status`. You can close the window while setup runs, cancel it, or run it again later; finished downloads are reused, and verified pieces of an interrupted macOS recovery download are kept for the next run. On Windows, MacRunner asks Windows to stay awake while setup, a backup or restore, or the VM is active, then releases the request when all are idle. This blocks automatic sleep only; the screen can still turn off. To change options after setup, open the setup dialog, expand **Setup details, options, and log**, pick the options, and click **Prepare again**. Stop the VM first: setup refuses to run while the VM is on.
 
 Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. On Windows, missing 7-Zip is not a warning because setup downloads a checked copy during the QEMU step. If that download or check fails, setup stops and shows the error. A verified MSI is reused if unpacking or startup fails, and an interrupted transfer resumes from its partial file when the server supports it. The macOS recovery download also resumes from its verified chunks when the server supports byte ranges; if the server does not, the saved verified chunks are still kept and checked again.
+
+## Restricted networks and offline import
+
+### HTTP proxy for setup downloads
+
+Open **Runtime → Downloads and proxy** and set:
+
+- **HTTP proxy URL:** `http://host:port`. Only HTTP proxy URLs are supported. HTTPS downloads use CONNECT through the same proxy. Do not put a user name or password in the URL.
+- **Proxy user name** and **proxy password:** optional. Set both, or leave both empty. The password is stored only in your local `config.json`, is hidden from settings, diagnostics, and logs, and is kept when you leave the password field empty while saving other settings. Tick **Remove the saved proxy password and user name** to clear the saved credentials.
+- **Proxy bypass list:** optional host names, IP addresses, or suffixes that connect directly, separated by commas or spaces, such as `localhost, 127.0.0.1, .corp.example`. `*` bypasses the proxy for all hosts.
+
+This proxy is used for QEMU, 7-Zip, OpenCore, and Apple recovery image downloads. With no proxy URL, MacRunner uses the normal system network settings.
+
+### Import existing VM files (offline setup)
+
+When this PC has no Internet access, use VM files that already exist on this PC or a local drive:
+
+1. Open **Runtime → Prepare macOS VM**.
+2. In **Already have VM files?**, enter the folder path and click **Import VM files**.
+3. Or run:
+   ```
+   python -m macrunner vm import "C:\VMs\MacRunner" --macos sonoma --json
+   ```
+
+The folder can be:
+
+- a MacRunner data folder with `vm\` and `tools\qemu\`, or
+- a VM folder with `macOS.qcow2`, `OpenCore.img`, `BaseSystem.img`, optional `OVMF_CODE.fd` and `OVMF_VARS.fd`, and QEMU in a sibling `tools\qemu\` or `qemu\` folder (or installed on the PC).
+
+MacRunner checks the files, uses them in place, and does not copy, move, delete, or download them. It verifies that `macOS.qcow2` is a qcow2 disk, saves absolute paths in `config.json`, sets the default Apple OSK if none is set, and creates `OVMF_VARS.fd` in `<data folder>\vm` if the folder has none. Setup becomes ready at once. The VM must be stopped, and no setup, backup, restore, or other VM operation can be active. The macOS version comes from `--macos` (or the selected version in the dialog), then `vm\recovery.json`, then the saved version, then macOS Sonoma.
 
 ## Optional: Remote Mac
 
@@ -109,7 +139,7 @@ The **Data folder** card on the Runtime page scans safe, disposable locations: s
 
 ## Diagnostics
 
-Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, private SSH keys, and uploaded files. It helps when you ask for support.
+Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
 
 ## Install sources
 
@@ -144,6 +174,7 @@ Every install attempt is saved as a plain-text log under `<data folder>/logs/ins
 python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--allow-remote] [--no-browser]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
+python -m macrunner vm import <folder> [--macos sonoma|sequoia|tahoe] [--json]
 python -m macrunner vm start | stop [--timeout SECONDS] | status | logs | command
 python -m macrunner vm backup list [--json]
 python -m macrunner vm backup create [--label NAME] [--json]

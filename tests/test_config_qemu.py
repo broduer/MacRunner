@@ -107,6 +107,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(qemu["disk_format"], "qcow2")
         self.assertEqual(qemu["backup_keep"], 5)
         self.assertEqual(qemu["backup_max_gb"], 0)
+        self.assertEqual(cfg["network"], {"proxy_url": "", "proxy_username": "", "proxy_password": "", "no_proxy": ""})
         self.assertEqual(qemu["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertEqual(DEFAULT_CONFIG["runtime"]["qemu"]["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertNotIn("Penryn", DEFAULT_CPU_MODEL)
@@ -167,6 +168,94 @@ class ConfigTests(unittest.TestCase):
             normalize_config({"runtime": {"qemu": {"osk": 12345}}}, cfg)
         with self.assertRaises(ConfigError):
             normalize_config({"runtime": {"qemu": {"osk": "A" * 257}}})
+
+    def test_proxy_settings_and_redaction(self):
+        cfg = normalize_config(
+            {
+                "runtime": {},
+                "network": {
+                    "proxy_url": " http://Proxy.Example:8080/ ",
+                    "proxy_username": " alice ",
+                    "proxy_password": " secret value ",
+                    "no_proxy": "Localhost, .Corp.Example",
+                },
+            }
+        )
+        self.assertEqual(cfg["network"]["proxy_url"], "http://proxy.example:8080")
+        self.assertEqual(cfg["network"]["proxy_username"], "alice")
+        self.assertEqual(cfg["network"]["proxy_password"], " secret value ")
+        self.assertEqual(cfg["network"]["no_proxy"], "localhost, .corp.example")
+        redacted = redact_config(cfg)
+        self.assertEqual(redacted["network"]["proxy_password"], "")
+        self.assertTrue(redacted["network"]["proxy_password_configured"])
+        self.assertNotIn("secret value", json.dumps(redacted))
+        self.assertEqual(cfg["network"]["proxy_password"], " secret value ")
+        self.assertNotIn("proxy_password_configured", cfg["network"])
+
+        kept = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": "", "no_proxy": "localhost"}},
+            cfg,
+        )
+        self.assertEqual(kept["network"]["proxy_password"], " secret value ")
+        self.assertEqual(kept["network"]["no_proxy"], "localhost")
+        changed = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "bob", "proxy_password": ""}},
+            cfg,
+        )
+        self.assertEqual(changed["network"]["proxy_username"], "bob")
+        self.assertEqual(changed["network"]["proxy_password"], " secret value ")
+        cleared = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": ""}},
+            cfg,
+            clear_proxy_password=True,
+        )
+        self.assertEqual(cleared["network"]["proxy_username"], "")
+        self.assertEqual(cleared["network"]["proxy_password"], "")
+        self.assertFalse(redact_config(cleared)["network"]["proxy_password_configured"])
+        no_proxy_cfg = normalize_config({"runtime": {}, "network": {"proxy_url": ""}}, cfg)
+        self.assertEqual(no_proxy_cfg["network"]["proxy_url"], "")
+        self.assertEqual(no_proxy_cfg["network"]["proxy_username"], "")
+        self.assertEqual(no_proxy_cfg["network"]["proxy_password"], "")
+        self.assertEqual(no_proxy_cfg["network"]["no_proxy"], "localhost, .corp.example")
+
+        bad_networks = {
+            "https scheme": {"proxy_url": "https://proxy.example:8080"},
+            "credentials in url": {"proxy_url": "http://alice:secret@proxy.example:8080"},
+            "path": {"proxy_url": "http://proxy.example:8080/path"},
+            "username only": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice"},
+            "password only": {"proxy_url": "http://proxy.example:8080", "proxy_password": "secret"},
+            "bad bypass": {"proxy_url": "http://proxy.example:8080", "no_proxy": "bad/host"},
+            "username type": {"proxy_username": 5},
+            "password type": {"proxy_password": 5},
+            "no_proxy type": {"no_proxy": 5},
+            "url type": {"proxy_url": 5},
+        }
+        for label, network in bad_networks.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ConfigError):
+                    normalize_config({"runtime": {}, "network": network})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.update(
+                {
+                    "runtime": {},
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "saved-secret",
+                        "no_proxy": "localhost",
+                    },
+                }
+            )
+            self.assertNotIn("saved-secret", json.dumps(store.redacted()))
+            self.assertEqual(store.load()["network"]["proxy_password"], "saved-secret")
+            store.update({"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": ""}})
+            self.assertEqual(store.load()["network"]["proxy_password"], "saved-secret")
+            store.update({"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080"}, "clear_proxy_password": True})
+            self.assertEqual(store.load()["network"]["proxy_username"], "")
+            self.assertEqual(store.load()["network"]["proxy_password"], "")
+            self.assertFalse(store.redacted()["network"]["proxy_password_configured"])
 
     def test_redaction(self):
         cfg = normalize_config({"runtime": {"qemu": {"osk": TEST_OSK}}})

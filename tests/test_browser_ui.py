@@ -71,6 +71,7 @@ class FakeSetupProvisioner:
     def __init__(self, vm_dir: Path, *, ready: bool = False):
         self.vm_dir = Path(vm_dir)
         self.start_calls: list[dict[str, Any]] = []
+        self.import_calls: list[dict[str, Any]] = []
         self.cancel_calls = 0
         self.status_calls = 0
         self._lock = threading.RLock()
@@ -170,6 +171,26 @@ class FakeSetupProvisioner:
             self._message = "VM setup finished."
             self._finished_at = now_iso()
             self._logs.append("10:00:05 VM setup finished.")
+        return self._state()
+
+    def import_existing(self, folder: str, *, macos_version: str | None = None) -> dict[str, Any]:
+        self.import_calls.append({"folder": str(folder), "macos_version": macos_version})
+        with self._lock:
+            self._macos_version = macos_version or self._macos_version
+            self._disk_gb = 96
+            self._ready = True
+            self._status = "done"
+            self._message = "Your macOS VM is ready from imported files. Click Start VM, then connect to the display."
+            self._started_at = self._started_at or now_iso()
+            self._finished_at = now_iso()
+            self._current_step = None
+            self._error = None
+            self._logs.append("10:00:00 Imported existing VM files.")
+            for step in self._steps:
+                step["status"] = "done"
+                step["message"] = "Imported."
+                step["detail"] = "Ready."
+                step["progress"] = None
         return self._state()
 
     def cancel(self) -> dict[str, Any]:
@@ -418,6 +439,53 @@ class BrowserUiTests(BrowserTestBase):
             "() => document.querySelector('#stage-body')?.textContent.includes('Your macOS VM is ready.')",
             timeout=5000,
         )
+        self.assert_clean_console()
+
+    def test_proxy_settings_and_offline_import_ui(self):
+        self.open_app()
+        self._open_setup_dialog()
+        self.page.fill("#setup-import-path", "C:\\VMs\\MacRunner")
+        self.page.locator('[data-action="import-vm-files"]').click()
+        _wait_until(lambda: len(self.setup.import_calls) == 1, label="import call")
+        self.assertEqual(self.setup.import_calls[0]["folder"], "C:\\VMs\\MacRunner")
+        self.assertIn(self.setup.import_calls[0]["macos_version"], ("sonoma", "sequoia", "tahoe"))
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-body')?.textContent.includes('Your macOS VM is ready.')",
+            timeout=5000,
+        )
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            "() => document.querySelector('#stage-body')?.textContent.includes('Your macOS VM is ready.')",
+            timeout=5000,
+        )
+
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#f-proxy-url")
+        self.page.fill("#f-proxy-url", "http://127.0.0.1:8080")
+        self.page.fill("#f-proxy-username", "alice")
+        self.page.fill("#f-proxy-password", "browser-secret")
+        self.page.fill("#f-no-proxy", "localhost, 127.0.0.1")
+        self.page.locator("#save-settings-btn").click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#f-proxy-password')?.getAttribute('placeholder')?.includes('Saved')",
+            timeout=5000,
+        )
+        saved = self.app.config_store.load()["network"]
+        self.assertEqual(saved["proxy_url"], "http://127.0.0.1:8080")
+        self.assertEqual(saved["proxy_username"], "alice")
+        self.assertEqual(saved["proxy_password"], "browser-secret")
+        self.assertEqual(saved["no_proxy"], "localhost, 127.0.0.1")
+        self.assertEqual(self.page.locator("#f-clear-proxy-password").count(), 1)
+        self.assertNotIn("browser-secret", self.page.locator("#page").inner_text())
+
+        self.page.locator("#f-clear-proxy-password").check()
+        self.page.locator("#save-settings-btn").click()
+        self.page.wait_for_function("() => !document.querySelector('#f-clear-proxy-password')", timeout=5000)
+        saved = self.app.config_store.load()["network"]
+        self.assertEqual(saved["proxy_username"], "")
+        self.assertEqual(saved["proxy_password"], "")
         self.assert_clean_console()
 
     def test_vm_setup_cancel_flow(self):

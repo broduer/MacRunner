@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .net import normalize_no_proxy, normalize_proxy_url
 from .util import AppError, HOST_RE, SSH_USER_RE, atomic_write_json, read_json
 
 DEFAULT_CPU_MODEL = "Skylake-Client,-hle,-rtm,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check"
@@ -58,6 +59,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "backup_keep": DEFAULT_BACKUP_KEEP,
             "backup_max_gb": 0,
         },
+    },
+    "network": {
+        "proxy_url": "",
+        "proxy_username": "",
+        "proxy_password": "",
+        "no_proxy": "",
     },
 }
 
@@ -130,7 +137,20 @@ def _host(value: Any, field: str) -> str:
     return value
 
 
-def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_osk: bool = False) -> dict[str, Any]:
+def _proxy_credential(value: Any, field: str, *, limit: int, strip: bool) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ConfigError(f"{field} must be text.")
+    text = value.strip() if strip else value
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ConfigError(f"{field} contains an invalid character.")
+    if len(text) > limit:
+        raise ConfigError(f"{field} is too long (limit {limit} characters).")
+    return text
+
+
+def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_osk: bool = False, clear_proxy_password: bool = False) -> dict[str, Any]:
     """Validate a full or partial config and merge it with previous values."""
     if not isinstance(raw, dict):
         raise ConfigError("Settings must be a JSON object.")
@@ -144,6 +164,31 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
     qemu_in = runtime_in.get("qemu") if isinstance(runtime_in.get("qemu"), dict) else {}
 
     prev_qemu = base.get("runtime", {}).get("qemu", {})
+    network_in = merged.get("network") if isinstance(merged.get("network"), dict) else {}
+    prev_network = base.get("network") if isinstance(base.get("network"), dict) else {}
+    try:
+        proxy_url = normalize_proxy_url(network_in.get("proxy_url", ""))
+        no_proxy = normalize_no_proxy(network_in.get("no_proxy", ""))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+    proxy_username = _proxy_credential(network_in.get("proxy_username", ""), "Proxy user name", limit=256, strip=True)
+    raw_password = network_in.get("proxy_password", "")
+    if clear_proxy_password:
+        proxy_username = ""
+        proxy_password = ""
+    elif raw_password is None:
+        proxy_password = str(prev_network.get("proxy_password") or "")
+    elif not isinstance(raw_password, str):
+        raise ConfigError("Proxy password must be text.")
+    elif raw_password.strip():
+        proxy_password = _proxy_credential(raw_password, "Proxy password", limit=512, strip=False)
+    else:
+        proxy_password = str(prev_network.get("proxy_password") or "")
+    if not proxy_url:
+        proxy_username = ""
+        proxy_password = ""
+    elif bool(proxy_username) != bool(proxy_password):
+        raise ConfigError("Set both the proxy user name and password, or leave both empty.")
     osk = qemu_in.get("osk", "")
     if clear_osk:
         osk_value = ""
@@ -216,6 +261,12 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
                 "backup_max_gb": _float(qemu_in.get("backup_max_gb", 0), "Backup storage limit", 0, MAX_BACKUP_MAX_GB),
             },
         },
+        "network": {
+            "proxy_url": proxy_url,
+            "proxy_username": proxy_username,
+            "proxy_password": proxy_password,
+            "no_proxy": no_proxy,
+        },
     }
     return normalized
 
@@ -250,6 +301,11 @@ def redact_config(config: dict[str, Any]) -> dict[str, Any]:
     qemu = result["runtime"]["qemu"]
     qemu["osk"] = ""
     qemu["osk_configured"] = bool(config["runtime"]["qemu"].get("osk"))
+    network = result.setdefault("network", {})
+    raw_network = config.get("network") if isinstance(config, dict) else {}
+    raw_network = raw_network if isinstance(raw_network, dict) else {}
+    network["proxy_password"] = ""
+    network["proxy_password_configured"] = bool(raw_network.get("proxy_password"))
     return result
 
 
@@ -278,7 +334,8 @@ class ConfigStore:
             if "runtime" not in payload:
                 raise ConfigError("runtime is required.")
             clear_osk = bool(payload.get("clear_osk"))
-            new_config = normalize_config(payload, current, clear_osk=clear_osk)
+            clear_proxy_password = bool(payload.get("clear_proxy_password"))
+            new_config = normalize_config(payload, current, clear_osk=clear_osk, clear_proxy_password=clear_proxy_password)
             atomic_write_json(self.path, new_config)
             self._config = new_config
             return copy.deepcopy(new_config)
