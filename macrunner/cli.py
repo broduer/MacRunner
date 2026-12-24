@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from . import APP_NAME, __version__
+from . import APP_NAME, __version__, startup
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
 from .server import (
@@ -28,6 +28,7 @@ from .server import (
     make_server,
 )
 from .sshkey import ensure_ssh_key
+from .tray import TrayController, create_tray, tray_icon_path, tray_supported
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
@@ -209,9 +210,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
         url = _existing_server_link(state, host, port)
         if url:
             print(f"{APP_NAME} is already running at {url}")
-            if not args.no_browser:
+            if not args.no_browser and not getattr(args, "tray", False):
                 _open_browser(url)
             return 0
+    cfg = _lifecycle_config(context)
+    runtime_cfg = cfg.get("runtime") if cfg else None
+    runtime_cfg = runtime_cfg if isinstance(runtime_cfg, dict) else {}
+    sign_in_enabled = bool(runtime_cfg.get("start_at_sign_in"))
+    tray_requested = bool(getattr(args, "tray", False))
+    if tray_requested and not tray_supported():
+        raise AppError("The MacRunner tray icon is available on Windows only.", code="tray_unsupported")
+    if sign_in_enabled:
+        sign_in_result = startup.sync_start_at_sign_in(True, strict=False)
+        if sign_in_result.get("error"):
+            print(f"Warning: {sign_in_result['error']}", file=sys.stderr, flush=True)
+        elif not sign_in_result.get("supported"):
+            print("Warning: Starting MacRunner at Windows sign-in is available on Windows only.", file=sys.stderr, flush=True)
+    want_tray = tray_requested or (sign_in_enabled and tray_supported())
     try:
         httpd = make_server(host, port, app_context=context, allow_remote=allow_remote)
     except OSError as exc:
@@ -220,7 +235,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             url = _existing_server_link(fallback_state, host, port)
             if url:
                 print(f"{APP_NAME} is already running at {url}")
-                if not args.no_browser:
+                if not args.no_browser and not getattr(args, "tray", False):
                     _open_browser(url)
                 return 0
             _print_error(f"Port {port} is already in use by another program. Use --port to choose another port.")
@@ -247,13 +262,29 @@ def cmd_serve(args: argparse.Namespace) -> int:
     print(f"Data folder: {context.data_dir}", flush=True)
     _auto_start_vm(context)
     print("Press Ctrl+C to stop MacRunner.", flush=True)
-    if not args.no_browser and not os.environ.get("MACRUNNER_NO_BROWSER"):
+    if not tray_requested and not args.no_browser and not os.environ.get("MACRUNNER_NO_BROWSER"):
         timer = threading.Timer(0.5, _open_browser, args=(url,))
         timer.daemon = True
         timer.start()
 
+    tray_controller: TrayController | None = None
+
     def request_shutdown(*_signal_args: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()
+        if tray_controller is not None:
+            tray_controller.stop()
+
+    if tray_supported():
+        tray_controller = TrayController(
+            on_open=lambda: _open_browser(url),
+            on_exit=request_shutdown,
+            icon_path=tray_icon_path(),
+            tooltip=f"{APP_NAME} - click to open",
+            forced=tray_requested and not sign_in_enabled,
+            supported=True,
+            factory=create_tray,
+        )
+        context.tray_sync = tray_controller.sync
 
     try:
         import signal
@@ -266,10 +297,27 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except Exception:
         pass
     try:
+        if want_tray and tray_controller is not None:
+            try:
+                tray_controller.sync(sign_in_enabled)
+                print("MacRunner is in the tray. Open it from the tray icon or press Ctrl+C to stop.", flush=True)
+            except AppError as exc:
+                if tray_requested:
+                    raise
+                print(f"Warning: {exc.message}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                if tray_requested:
+                    raise AppError(f"MacRunner could not show the tray icon: {exc}", code="tray_failed") from None
+                print(f"Warning: MacRunner could not show the tray icon: {exc}", file=sys.stderr, flush=True)
         httpd.serve_forever(poll_interval=0.3)
     except KeyboardInterrupt:
         print("\nStopping MacRunner…", flush=True)
     finally:
+        if tray_controller is not None:
+            try:
+                tray_controller.stop()
+            except Exception:
+                pass
         _stop_vm_on_exit(context)
         httpd.server_close()
         current = read_json(state_path, None)
@@ -1074,6 +1122,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=int(os.environ.get("MACRUNNER_PORT", str(DEFAULT_PORT))), help=f"Port to listen on (default: {DEFAULT_PORT})")
     serve.add_argument("--allow-remote", action="store_true", help="Allow listening on a non-local address such as 0.0.0.0. The access key is still required.")
     serve.add_argument("--no-browser", action="store_true", help="Do not open the web browser")
+    serve.add_argument("--tray", action="store_true", help="Keep MacRunner in the Windows tray and do not open the browser")
     serve.set_defaults(func=cmd_serve)
 
     install = sub.add_parser("install", help="Install a .dmg, .zip, or .app into the library")

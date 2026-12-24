@@ -16,13 +16,13 @@ import traceback
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__
+from . import __version__, startup
 from .backups import BACKUP_ID_RE, VMBackupManager
 from .clipboard import handle_clipboard_api
-from .config import ConfigStore, ConfigError
+from .config import ConfigError, ConfigStore
 from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
 from .firstboot import build_first_boot_state
@@ -160,6 +160,7 @@ class AppContext:
         ensure_dir(self.data_dir)
         ensure_dir(self.data_dir / "tmp")
         self.config_store = ConfigStore(self.data_dir)
+        self.tray_sync: Callable[[bool], None] | None = None
         self.library = Library(self.data_dir)
         self.install_logs = InstallLogStore(self.data_dir)
         self.installer = Installer(self.library, self.data_dir, log_store=self.install_logs)
@@ -263,6 +264,7 @@ class AppContext:
             },
             "runtime": runtime_state,
             "settings": settings,
+            "startup": startup.startup_status(),
             "doctor": doctor,
             "vm_setup": setup_state,
             "qemu_command": self.qemu.command_preview(cfg),
@@ -347,12 +349,42 @@ class AppContext:
             "dmg_reader_ready": bool(extractor),
         }
 
+    def sync_tray(self, enabled: bool) -> None:
+        callback = self.tray_sync
+        if callback is None:
+            return
+        try:
+            callback(bool(enabled))
+        except Exception:
+            LOG.warning("MacRunner could not update the tray icon.", exc_info=True)
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ConfigError("Settings must be a JSON object.")
+        if "runtime" not in payload:
+            raise ConfigError("runtime is required.")
+
+        def apply_sign_in(new_config: dict[str, Any], previous: dict[str, Any]) -> None:
+            old_enabled = bool(previous["runtime"].get("start_at_sign_in"))
+            new_enabled = bool(new_config["runtime"].get("start_at_sign_in"))
+            if new_enabled:
+                if new_enabled != old_enabled or startup.startup_status().get("supported"):
+                    startup.sync_start_at_sign_in(True, strict=True)
+            elif old_enabled:
+                startup.sync_start_at_sign_in(False, strict=True)
+
+        updated = self.config_store.update(payload, after_save=apply_sign_in)
+        self.runtime.config_changed()
+        self.sync_tray(bool(updated["runtime"].get("start_at_sign_in")))
+        return self.settings_payload()
+
     def settings_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
         redacted = self.config_store.redacted()
         setup_state = self.provisioner.status(cfg=cfg)
         return {
             "runtime": redacted["runtime"],
+            "startup": startup.startup_status(),
             "network": redacted["network"],
             "tools": {
                 "dmg_reader": dmg_tool_label(data_dir=self.data_dir) or "",
@@ -1039,12 +1071,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._handle_upload(match.group(1), query)
                 return
             if path == "/api/settings":
-                body = self._read_json()
-                if "runtime" not in body:
-                    raise ConfigError("runtime is required.")
-                app.config_store.update(body)
-                app.runtime.config_changed()
-                self._send_json(200, app.settings_payload())
+                self._send_json(200, app.update_settings(self._read_json()))
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 

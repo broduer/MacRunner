@@ -2968,6 +2968,8 @@ function runtimeFormHtml() {
   const remote = rt.remote_vnc;
   const q = rt.qemu;
   const net = state.settings?.network || {};
+  const startup = state.settings?.startup || {};
+  const startupSupported = Boolean(startup.supported);
   const remoteHidden = mode !== "remote";
   const qemuHidden = mode !== "qemu";
   return `
@@ -3086,6 +3088,21 @@ function runtimeFormHtml() {
             <div class="daily-option">
               <label class="checkbox-field"><input type="checkbox" id="f-stop-vm-on-exit" ${rt.stop_vm_on_exit ? "checked" : ""}><span>Stop the VM when MacRunner exits</span></label>
               <span class="hint">Ask macOS to shut down cleanly when the MacRunner server stops with Ctrl+C or a normal stop signal. A forced kill cannot run this cleanup.</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-card">
+          <div class="form-card-head">
+            <h2>Windows sign-in and tray</h2>
+            <p>Keep MacRunner ready after sign-in without keeping the browser open.</p>
+          </div>
+          <div class="daily-options">
+            <div class="daily-option">
+              <label class="checkbox-field"><input type="checkbox" id="f-start-at-sign-in" ${rt.start_at_sign_in ? "checked" : ""} ${startupSupported ? "" : "disabled"}><span>Start MacRunner at Windows sign-in and keep it in the tray</span></label>
+              <span class="hint">${startupSupported
+                ? `Adds MacRunner to your Windows sign-in items. At sign-in, MacRunner starts without a browser window and shows a tray icon. The tray menu opens MacRunner or exits cleanly. In local VM mode, turn on Start the VM when MacRunner opens to boot the VM at sign-in. Open MacRunner from the tray to show the page and connect the display. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner.${startup.registered && !startup.matches ? " The saved sign-in entry points to an old location. Save again to repair it." : ""}`
+                : "Windows only. This setting is available when MacRunner runs on Windows."}</span>
             </div>
           </div>
         </section>
@@ -3719,6 +3736,7 @@ function collectRuntimeForm() {
       auto_start_vm: Boolean(document.getElementById("f-auto-start-vm")?.checked),
       auto_connect_display: Boolean(document.getElementById("f-auto-connect-display")?.checked),
       stop_vm_on_exit: Boolean(document.getElementById("f-stop-vm-on-exit")?.checked),
+      start_at_sign_in: Boolean(document.getElementById("f-start-at-sign-in")?.checked),
       ssh: {
         host: val("f-remote-host").trim(),
         port: val("f-remote-port"),

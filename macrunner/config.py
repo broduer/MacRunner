@@ -9,7 +9,7 @@ import re
 import shlex
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .net import normalize_no_proxy, normalize_proxy_url
 from .util import AppError, HOST_RE, SSH_USER_RE, atomic_write_json, read_json
@@ -31,6 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_start_vm": False,
         "auto_connect_display": False,
         "stop_vm_on_exit": False,
+        "start_at_sign_in": False,
         "ssh": {
             "host": "",
             "port": 22,
@@ -220,6 +221,7 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
     auto_start_vm = _bool(runtime_in.get("auto_start_vm", False), "Auto-start VM")
     auto_connect_display = _bool(runtime_in.get("auto_connect_display", False), "Auto-connect display")
     stop_vm_on_exit = _bool(runtime_in.get("stop_vm_on_exit", False), "Stop VM on exit")
+    start_at_sign_in = _bool(runtime_in.get("start_at_sign_in", False), "Start at sign-in")
     vnc_port = _int(qemu_in.get("vnc_port", 5905), "VNC display port", 5900, 5999)
     ssh_port = _int(qemu_in.get("ssh_port", 2222), "VM SSH port", 1, 65535)
     qmp_port = _int(qemu_in.get("qmp_port", 4444), "QMP port", 1, 65535)
@@ -244,6 +246,7 @@ def normalize_config(raw: Any, previous: dict[str, Any] | None = None, *, clear_
             "auto_start_vm": auto_start_vm,
             "auto_connect_display": auto_connect_display,
             "stop_vm_on_exit": stop_vm_on_exit,
+            "start_at_sign_in": start_at_sign_in,
             "ssh": {
                 "host": _host(ssh_in.get("host", ""), "Mac host"),
                 "port": _int(ssh_in.get("port", 22), "SSH port", 1, 65535),
@@ -341,7 +344,12 @@ class ConfigStore:
                     self._config = normalize_config({})
             return copy.deepcopy(self._config)
 
-    def update(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def update(
+        self,
+        payload: dict[str, Any],
+        *,
+        after_save: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ConfigError("Settings must be a JSON object.")
         with self._lock:
@@ -351,8 +359,22 @@ class ConfigStore:
             clear_osk = bool(payload.get("clear_osk"))
             clear_proxy_password = bool(payload.get("clear_proxy_password"))
             new_config = normalize_config(payload, current, clear_osk=clear_osk, clear_proxy_password=clear_proxy_password)
+            existed = self.path.is_file()
             atomic_write_json(self.path, new_config)
             self._config = new_config
+            if after_save is not None:
+                try:
+                    after_save(copy.deepcopy(new_config), copy.deepcopy(current))
+                except Exception:
+                    try:
+                        if existed:
+                            atomic_write_json(self.path, current)
+                        else:
+                            self.path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self._config = current
+                    raise
             return copy.deepcopy(new_config)
 
     def redacted(self) -> dict[str, Any]:

@@ -401,8 +401,9 @@ if sys.stdout is None or sys.stderr is None:
 from macrunner.cli import main
 
 if __name__ == "__main__":
-    code = main(["serve"])
-    if code:
+    args = sys.argv[1:] or ["serve"]
+    code = main(args)
+    if code and "--tray" not in args:
         try:
             import ctypes
 
