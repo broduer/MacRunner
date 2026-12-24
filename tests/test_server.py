@@ -554,6 +554,7 @@ class SetupApiTests(ServerTestBase):
         vm_setup = overview["vm_setup"]
         self.assertEqual(vm_setup["status"], "idle")
         self.assertFalse(vm_setup["ready"])
+        self.assertIsNone(overview["preflight"]["latest_all_apps"])
         self.assertNotIn("logs", vm_setup)
         self.assertNotIn("steps", vm_setup)
         self.assertEqual([item["id"] for item in vm_setup["macos_versions"]], ["sonoma", "sequoia", "tahoe"])
@@ -1866,6 +1867,7 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             "diagnostics.json",
             "preflight.json",
             "preflight_history.json",
+            "all_apps_history.json",
             "clipboard_status.json",
             "logs/setup.log",
             "logs/vm.log",
@@ -1906,8 +1908,61 @@ class PreflightQueuePreviewApiTests(ServerTestBase):
             names = archive.namelist()
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
         self.assertEqual([item["path"] for item in manifest["files"]], names)
-        for path in ("manifest.json", "preflight_history.json", "clipboard_status.json"):
+        for path in ("manifest.json", "preflight_history.json", "all_apps_history.json", "clipboard_status.json"):
             self.assertIn(path, names)
+        all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
+        self.assertEqual(all_apps_row["entry_count"], 0)
+
+    def test_overview_shows_latest_all_apps_summary_and_updates_after_recheck(self):
+        status, _headers, overview = self.json_request("GET", "/api/overview")
+        self.assertEqual(status, 200, overview)
+        self.assertIsNone(overview["preflight"]["latest_all_apps"])
+
+        self._seed_app("abcdef012345", "Test App")
+        self._seed_app("abcdef012346", "Future App", min_macos="15.0")
+        calls: list[str] = []
+
+        def run(script: str, timeout: int = 30) -> CommandResult:
+            calls.append(script)
+            return CommandResult(0, self._probe(), "")
+
+        host = SimpleNamespace(run=run)
+        with mock.patch("macrunner.preflight.create_connection"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            status, _headers, data = self.json_request("POST", "/api/runtime/preflight", {"all_apps": True})
+            self.assertEqual(status, 200, data)
+            result = data["result"]
+            self.assertEqual(len(calls), 1)
+
+            status, _headers, overview = self.json_request("GET", "/api/overview")
+            self.assertEqual(status, 200, overview)
+            latest = overview["preflight"]["latest_all_apps"]
+            self.assertIsNotNone(latest)
+            self.assertEqual(latest["generated_at"], result["generated_at"])
+            self.assertEqual(latest["lines"], result["lines"])
+            self.assertEqual(latest["app_summary"]["total"], 2)
+            self.assertEqual(latest["app_summary"]["passed"], 1)
+            self.assertEqual(latest["app_summary"]["failed"], 1)
+            self.assertEqual([item["name"] for item in latest["app_summary"]["failures"]], ["Future App"])
+            self.assertFalse(latest.get("recheck_failed", False))
+
+            self.app.library.update_app("abcdef012346", min_macos="13.0")
+            status, _headers, data = self.json_request(
+                "POST", "/api/runtime/preflight", {"all_apps": True, "app_ids": ["abcdef012346"]}
+            )
+            self.assertEqual(status, 200, data)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(data["result"]["recheck_failed"])
+            self.assertTrue(data["result"]["ok"])
+
+            status, _headers, overview = self.json_request("GET", "/api/overview")
+            latest = overview["preflight"]["latest_all_apps"]
+            self.assertTrue(latest["recheck_failed"])
+            self.assertTrue(latest["ok"])
+            self.assertEqual(latest["app_summary"]["total"], 1)
+            self.assertEqual(latest["app_summary"]["passed"], 1)
+            self.assertEqual(latest["app_summary"]["failed"], 0)
 
     def test_all_apps_preflight_api_runs_one_probe_and_keeps_one_history_entry(self):
         self._seed_app("abcdef012345", "Test App")

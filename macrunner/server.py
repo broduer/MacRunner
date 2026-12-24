@@ -364,6 +364,7 @@ class AppContext:
             app["running"] = app["id"] in running
         extractor = dmg_tool_label(data_dir=self.data_dir)
         first_boot = self.first_boot_payload(setup_state=setup_state, status=status)
+        all_apps_history = self.preflight.all_apps_history()
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -379,6 +380,9 @@ class AppContext:
             "first_boot": first_boot,
             "extractor": extractor or "",
             "dmg_reader_ready": bool(extractor),
+            "preflight": {
+                "latest_all_apps": all_apps_history[0] if all_apps_history else None,
+            },
         }
 
     def sync_tray(self, enabled: bool) -> None:

@@ -442,6 +442,7 @@ class BrowserUiTests(BrowserTestBase):
                 "diagnostics.json",
                 "preflight.json",
                 "preflight_history.json",
+                "all_apps_history.json",
                 "clipboard_status.json",
                 "logs/setup.log",
                 "logs/vm.log",
@@ -452,6 +453,9 @@ class BrowserUiTests(BrowserTestBase):
             self.assertEqual(manifest["file_count"], len(names))
             self.assertEqual([item["path"] for item in manifest["files"]], archive.namelist())
             self.assertEqual(json.loads(archive.read("preflight_history.json").decode("utf-8")), [])
+            self.assertEqual(json.loads(archive.read("all_apps_history.json").decode("utf-8")), [])
+            all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
+            self.assertEqual(all_apps_row["entry_count"], 0)
             clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
             self.assertIn("No clipboard status has been saved yet.", clipboard["note"])
         self.assertEqual(
@@ -2305,6 +2309,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
             "diagnostics.json",
             "preflight.json",
             "preflight_history.json",
+            "all_apps_history.json",
             "clipboard_status.json",
             "logs/setup.log",
             "logs/vm.log",
@@ -2325,6 +2330,7 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         with zipfile.ZipFile(path) as archive:
             saved = json.loads(archive.read("preflight.json").decode("utf-8"))
             history = json.loads(archive.read("preflight_history.json").decode("utf-8"))
+            all_apps = json.loads(archive.read("all_apps_history.json").decode("utf-8"))
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             clipboard = json.loads(archive.read("clipboard_status.json").decode("utf-8"))
             names = archive.namelist()
@@ -2333,7 +2339,12 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["lines"], lines)
         self.assertTrue(history[0]["all_apps"])
+        self.assertEqual(len(all_apps), 1)
+        self.assertEqual(all_apps[0]["label"], "All apps")
+        self.assertEqual(all_apps[0]["lines"], lines)
         self.assertEqual([item["path"] for item in manifest["files"]], names)
+        all_apps_row = next(item for item in manifest["files"] if item["path"] == "all_apps_history.json")
+        self.assertEqual(all_apps_row["entry_count"], 1)
         self.assertEqual(clipboard["note"], "No clipboard status has been saved yet.")
         self.assert_clean_console()
 
@@ -2443,6 +2454,113 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertTrue(saved[0]["recheck_failed"])
         self.assertEqual(saved[0]["app_summary"]["total"], 1)
         self.assertEqual(saved[0]["app_summary"]["passed"], 1)
+        self.assert_clean_console()
+
+    def test_overview_all_apps_summary_shows_no_runs_yet(self):
+        self.open_app()
+        self.page.wait_for_selector("#overview-preflight-summary-card")
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertIn("All apps readiness", card.inner_text())
+        self.assertIn("No All apps run yet.", card.inner_text())
+        self.assertEqual(card.locator('button[data-action="recheck-overview-failed"]').count(), 0)
+        link = card.locator('a[href="#/runtime"]')
+        self.assertEqual(link.count(), 1)
+        self.assertIn("Run a readiness check", link.inner_text())
+        link.click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.assert_clean_console()
+
+    def test_overview_all_apps_summary_rechecks_failed_apps_and_opens_full_report(self):
+        self.app.library.update_app("abcdef012346", min_macos="15.0")
+        self.open_app()
+        self.page.wait_for_selector("#overview-preflight-summary-card")
+        self.assertIn("No All apps run yet.", self.page.locator("#overview-preflight-summary-card").inner_text())
+
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#preflight-card button[data-action="run-preflight"]')
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 10")
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 2 checked · 1 passed · 1 failed'"
+        )
+        self.assertEqual(self.install_host.preflight_calls, 1)
+
+        self.page.locator('a.nav-item[href="#/overview"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#page h1')?.textContent === 'Run Mac apps without leaving this PC.'"
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('#overview-preflight-summary-card .overview-allapps-failed')?.textContent === '1 failed'"
+        )
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertIn("Latest All apps readiness", card.inner_text())
+        self.assertEqual(card.locator(".overview-allapps-checked").inner_text(), "2 checked")
+        self.assertEqual(card.locator(".overview-allapps-passed").inner_text(), "1 passed")
+        self.assertEqual(card.locator(".overview-allapps-failed").inner_text(), "1 failed")
+        stored = json.loads((self.data_dir / "all_apps_history.json").read_text(encoding="utf-8"))
+        when = card.locator(".overview-allapps-time")
+        self.assertTrue(when.inner_text().strip())
+        self.assertEqual(when.get_attribute("datetime"), stored[0]["generated_at"])
+        button = card.locator('button[data-action="recheck-overview-failed"]')
+        self.assertEqual(button.count(), 1)
+        self.assertEqual(button.inner_text().strip(), "Recheck failed apps")
+        link = card.locator('a[data-action="open-overview-preflight-report"]')
+        self.assertEqual(link.count(), 1)
+        self.assertIn("Open full report", link.inner_text())
+        self.assertEqual(link.get_attribute("href"), "#/runtime")
+
+        self.install_host.preflight_output = self.PREFLIGHT_OUTPUT.replace("VERSION=14.5", "VERSION=15.0")
+        button.click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 9")
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Rechecked failed apps. All passed.')"
+        )
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertEqual(lines[-1], "PASS Second App: fits this Mac.")
+        self.assertEqual(self.install_host.preflight_calls, 2)
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-app-total").inner_text(),
+            "All apps: 1 checked · 1 passed · 0 failed",
+        )
+        self.assertEqual(
+            self.page.locator("#preflight-card .preflight-allapps-item").first.locator(".preflight-allapps-tag").inner_text(),
+            "Recheck",
+        )
+        stored = json.loads((self.data_dir / "all_apps_history.json").read_text(encoding="utf-8"))
+        self.assertTrue(stored[0]["recheck_failed"])
+
+        self.page.locator("#preflight-app").select_option("abcdef012345")
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card button[data-action=\"run-preflight\"]')?.textContent.includes('Check app')"
+        )
+        self.page.locator('button[data-action="run-preflight"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 8")
+        self.page.wait_for_function("() => !document.querySelector('#preflight-card .preflight-app-total')")
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-history-row').length === 3")
+
+        self.page.locator('a.nav-item[href="#/overview"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#page h1')?.textContent === 'Run Mac apps without leaving this PC.'"
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('#overview-preflight-summary-card .overview-allapps-failed')?.textContent === '0 failed'"
+        )
+        card = self.page.locator("#overview-preflight-summary-card")
+        self.assertEqual(card.locator('button[data-action="recheck-overview-failed"]').count(), 0)
+        self.assertEqual(card.locator(".preflight-allapps-tag").inner_text(), "Recheck")
+        self.assertEqual(card.locator(".overview-allapps-checked").inner_text(), "1 checked")
+        self.assertEqual(card.locator(".overview-allapps-passed").inner_text(), "1 passed")
+        card.locator('a[data-action="open-overview-preflight-report"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_function("() => document.querySelectorAll('#preflight-card .preflight-line').length === 9")
+        self.page.wait_for_function(
+            "() => document.querySelector('#preflight-card .preflight-app-total')?.textContent === 'All apps: 1 checked · 1 passed · 0 failed'"
+        )
+        lines = self.page.locator("#preflight-card .preflight-line").all_inner_texts()
+        self.assertEqual(lines[-1], "PASS Second App: fits this Mac.")
+        self.assertEqual(self.install_host.preflight_calls, 3)
         self.assert_clean_console()
 
     def test_readiness_panel_backfills_and_copies_an_old_saved_report(self):

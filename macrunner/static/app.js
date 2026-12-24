@@ -81,6 +81,7 @@ const CATEGORY_LABELS = {
 const state = {
   route: "overview",
   overview: null,
+  overviewRecheckBusy: false,
   settings: null,
   doctor: null,
   doctorLoading: false,
@@ -97,7 +98,7 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
-  preflight: { result: null, history: [], allAppsHistory: [], allAppsSelected: -1, apps: [], appId: "", loading: false, running: false, error: "" },
+  preflight: { result: null, history: [], allAppsHistory: [], allAppsSelected: -1, apps: [], appId: "", loading: false, running: false, pendingAllAppsReport: false, error: "" },
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
   launch: null,
@@ -2335,7 +2336,7 @@ function preflightCardHtml() {
       ${preflightResultHtml()}
       ${preflightAllAppsHistoryHtml()}
       ${preflightHistoryHtml()}
-      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last three All apps runs in <code>all_apps_history.json</code> and the last five reports in <code>preflight_history.json</code>. The latest report, <code>preflight_history.json</code>, and <code>clipboard_status.json</code> are saved in the support bundle.</p>
+      <p class="hint">Use <strong>Copy report</strong>, or <strong>Copy</strong> on a recent report, to copy plain Markdown text for <code>docs/VERIFICATION.md</code>. MacRunner keeps the last three All apps runs in <code>all_apps_history.json</code> and the last five reports in <code>preflight_history.json</code>. The latest report, <code>preflight_history.json</code>, <code>all_apps_history.json</code> (with run labels), and <code>clipboard_status.json</code> are saved in the support bundle.</p>
     </section>`;
 }
 
@@ -2418,11 +2419,14 @@ function refreshPreflightDom(force = false) {
 async function loadPreflight({ silent = false } = {}) {
   if (state.preflight.loading) return;
   state.preflight.loading = true;
+  const openLatestAllApps = Boolean(state.preflight.pendingAllAppsReport);
+  state.preflight.pendingAllAppsReport = false;
   try {
     const data = await api("/api/runtime/preflight");
     applyPreflightMeta(data);
     if (!state.preflight.running) {
-      state.preflight.result = data.result || null;
+      const latestAllApps = (state.preflight.allAppsHistory || [])[0] || null;
+      state.preflight.result = openLatestAllApps && latestAllApps ? latestAllApps : (data.result || null);
       const result = state.preflight.result;
       if (result?.all_apps) {
         const index = (state.preflight.allAppsHistory || []).findIndex(
@@ -2432,6 +2436,7 @@ async function loadPreflight({ silent = false } = {}) {
       } else {
         state.preflight.allAppsSelected = -1;
       }
+      if (openLatestAllApps && latestAllApps) state.preflight.appId = "";
     }
     state.preflight.error = "";
   } catch (error) {
@@ -2462,6 +2467,7 @@ async function submitPreflight(payload, { label = "", recheck = false } = {}) {
     } else {
       toast(ok ? `Readiness check passed${label}.` : `Readiness check found a problem${label}.`, ok ? "success" : "warn", 4500);
     }
+    await refreshOverview({ silent: true });
     loadBundlePreview({ silent: true });
   } catch (error) {
     state.preflight.error = error.message || failureMessage;
@@ -2860,6 +2866,87 @@ function overviewApps() {
   return apps;
 }
 
+function overviewPreflightSummaryHtml() {
+  const latest = state.overview?.preflight?.latest_all_apps;
+  const busy = Boolean(state.overviewRecheckBusy);
+  if (!latest || typeof latest !== "object") {
+    return `
+      <div class="overview-allapps-card is-empty" id="overview-preflight-summary-card">
+        <div class="overview-allapps-main">
+          <strong>All apps readiness</strong>
+          <span class="overview-allapps-empty">No All apps run yet. Check the Mac to see which apps fit.</span>
+        </div>
+        <div class="overview-allapps-actions">
+          <a class="text-link" href="#/runtime">Run a readiness check ${icon("arrow")}</a>
+        </div>
+      </div>`;
+  }
+  const appSummary = latest.app_summary && typeof latest.app_summary === "object" ? latest.app_summary : {};
+  const checked = Number(appSummary.total || 0);
+  const passed = Number(appSummary.passed || 0);
+  const failed = Number(appSummary.failed || 0);
+  const when = fmtDateTime(latest.generated_at);
+  const recheck = Boolean(latest.recheck_failed);
+  return `
+    <div class="overview-allapps-card ${failed ? "is-error" : "is-ok"}" id="overview-preflight-summary-card" data-checked="${checked}" data-passed="${passed}" data-failed="${failed}">
+      <div class="overview-allapps-main">
+        <strong>Latest All apps readiness${recheck ? ' <span class="preflight-allapps-tag">Recheck</span>' : ""}</strong>
+        <span class="overview-allapps-meta"><time class="overview-allapps-time" datetime="${esc(latest.generated_at || "")}">${esc(when)}</time><span aria-hidden="true"> · </span><span class="overview-allapps-checked" data-checked="${checked}">${checked} checked</span><span aria-hidden="true"> · </span><span class="overview-allapps-passed" data-passed="${passed}">${passed} passed</span><span aria-hidden="true"> · </span><span class="overview-allapps-failed${failed ? " is-error" : ""}" data-failed="${failed}">${failed} failed</span></span>
+      </div>
+      <div class="overview-allapps-actions">
+        ${failed > 0 ? `<button class="btn btn-ghost btn-sm" type="button" data-action="recheck-overview-failed" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Rechecking…` : `${icon("refresh")}Recheck failed apps`}</button>` : ""}
+        <a class="text-link overview-allapps-link" href="#/runtime" data-action="open-overview-preflight-report">Open full report ${icon("arrow")}</a>
+      </div>
+    </div>`;
+}
+
+function refreshOverviewPreflightSummary() {
+  const host = document.getElementById("overview-preflight-summary");
+  if (host) host.innerHTML = overviewPreflightSummaryHtml();
+}
+
+async function recheckFailedFromOverview() {
+  if (state.overviewRecheckBusy) return;
+  const latest = state.overview?.preflight?.latest_all_apps;
+  const failures = latest?.app_summary?.failures;
+  const ids = (Array.isArray(failures) ? failures : [])
+    .map((item) => String(item?.id || "").trim())
+    .filter(Boolean);
+  if (!ids.length) {
+    toast("There are no failed apps to recheck.", "warn");
+    return;
+  }
+  state.overviewRecheckBusy = true;
+  refreshOverviewPreflightSummary();
+  try {
+    const data = await api("/api/runtime/preflight", { method: "POST", json: { all_apps: true, app_ids: ids } });
+    state.preflight.result = data.result || null;
+    applyPreflightMeta(data);
+    state.preflight.allAppsSelected = state.preflight.result?.all_apps ? 0 : -1;
+    state.preflight.error = "";
+    state.preflight.pendingAllAppsReport = false;
+    const ok = Boolean(state.preflight.result?.ok);
+    toast(ok ? "Rechecked failed apps. All passed." : "Rechecked failed apps. Some still fail.", ok ? "success" : "warn", 4500);
+    await refreshOverview({ silent: true });
+    state.overviewRecheckBusy = false;
+    refreshOverviewPreflightSummary();
+    window.location.hash = "#/runtime";
+  } catch (error) {
+    state.overviewRecheckBusy = false;
+    refreshOverviewPreflightSummary();
+    showError(error, "MacRunner could not recheck the failed apps.");
+  }
+}
+
+function openOverviewPreflightReport() {
+  state.preflight.pendingAllAppsReport = true;
+  if (window.location.hash === "#/runtime") {
+    loadPreflight({ silent: true });
+  } else {
+    window.location.hash = "#/runtime";
+  }
+}
+
 function overviewHtml() {
   const apps = overviewApps();
   const runtime = state.overview?.runtime;
@@ -2915,6 +3002,7 @@ function overviewHtml() {
         <div><h2>Readiness</h2><p class="section-sub">What works now, and what still needs attention.</p></div>
         <div class="head-actions"><span class="doctor-summary" id="overview-doctor-summary">${doctorSummaryHtml(state.doctor)}</span><button class="btn btn-ghost btn-sm" type="button" data-action="refresh-doctor" data-doctor-button ${state.doctorLoading ? "disabled" : ""}>${state.doctorLoading ? `<span class="spinner"></span>Checking…` : `${icon("refresh")}Check again`}</button></div>
       </div>
+      <div id="overview-preflight-summary">${overviewPreflightSummaryHtml()}</div>
       <div id="overview-checks">${overviewChecksHtml()}</div>
     </section>`;
 }
@@ -3733,6 +3821,7 @@ function syncLive() {
   if (state.route === "overview") {
     refreshRuntimeCard();
     syncStage(false);
+    refreshOverviewPreflightSummary();
     refreshOverviewChecks();
     syncAppCards(document.getElementById("overview-apps") || document);
   } else if (state.route === "library") {
@@ -3788,6 +3877,7 @@ async function refreshOverview({ refresh = false, silent = false } = {}) {
     state.overview = data;
     state.bootError = null;
     state.pollFailures = 0;
+    refreshOverviewPreflightSummary();
     if (state.route === "runtime") refreshRuntimeLivePanel(false);
     return data;
   } catch (error) {
@@ -5677,6 +5767,13 @@ async function handleDocumentClick(event) {
     case "recheck-preflight-failed":
       recheckFailedApps();
       break;
+    case "recheck-overview-failed":
+      recheckFailedFromOverview();
+      break;
+    case "open-overview-preflight-report":
+      event.preventDefault();
+      openOverviewPreflightReport();
+      break;
     case "copy-preflight-report":
       copyPreflightReport();
       break;
@@ -6008,7 +6105,10 @@ function handleHashChange() {
   state.route = next;
   renderRoute();
   window.scrollTo({ top: 0, behavior: "auto" });
-  if (state.route === "overview") syncStage(true);
+  if (state.route === "overview") {
+    syncStage(true);
+    void refreshOverview({ silent: true });
+  }
   if (state.route === "runtime") loadVmLogs();
 }
 
