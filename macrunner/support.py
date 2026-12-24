@@ -188,6 +188,7 @@ def build_support_bundle(
     preflight: dict[str, Any] | None = None,
     preflight_history: list[dict[str, Any]] | None = None,
     all_apps_history: list[dict[str, Any]] | None = None,
+    all_apps_comparison: dict[str, Any] | None = None,
     clipboard_status: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
@@ -232,6 +233,12 @@ def build_support_bundle(
     all_apps_entry_count = len(labeled_all_apps)
     safe_all_apps = _redact_json_value(labeled_all_apps, config=config, secrets=secrets)
     all_apps_text = json.dumps(safe_all_apps, indent=2, ensure_ascii=False) + "\n"
+    if not isinstance(all_apps_comparison, dict):
+        from .preflight import compare_all_apps_runs
+
+        all_apps_comparison = compare_all_apps_runs(None, None)
+    safe_comparison = _redact_json_value(all_apps_comparison, config=config, secrets=secrets)
+    comparison_text = json.dumps(safe_comparison, indent=2, ensure_ascii=False) + "\n"
     clipboard_payload = (
         clipboard_status if isinstance(clipboard_status, dict) and clipboard_status else empty_clipboard_status()
     )
@@ -252,6 +259,7 @@ def build_support_bundle(
         "  preflight.json - latest Mac connection preflight result\n"
         "  preflight_history.json - recent Readiness reports, newest first (up to 5; [] when none yet)\n"
         "  all_apps_history.json - recent All apps runs, newest first (up to 3; [] when none yet), with a label on each run\n"
+        "  all_apps_comparison.json - new failures and fixed apps compared with the previous All apps run\n"
         "  clipboard_status.json - every clipboard panel state and change time, with the panel line at bundle time\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
@@ -271,6 +279,7 @@ def build_support_bundle(
         ("preflight.json", preflight_text),
         ("preflight_history.json", history_text),
         ("all_apps_history.json", all_apps_text),
+        ("all_apps_comparison.json", comparison_text),
         ("clipboard_status.json", clipboard_text),
         ("logs/setup.log", setup_text),
         ("logs/vm.log", vm_text),
@@ -287,6 +296,10 @@ def build_support_bundle(
             item: dict[str, Any] = {"path": entry, "size_bytes": len(text.encode("utf-8"))}
             if entry == "all_apps_history.json":
                 item["entry_count"] = all_apps_entry_count
+            if entry == "all_apps_comparison.json":
+                item["has_previous"] = bool(safe_comparison.get("has_previous"))
+                item["new_failure_count"] = len(safe_comparison.get("new_failures") or [])
+                item["fixed_count"] = len(safe_comparison.get("fixed") or [])
             entries.append(item)
         payload = {
             "generated_at": created,

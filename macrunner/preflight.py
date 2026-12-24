@@ -215,6 +215,93 @@ def evaluate_app_limits(record: dict[str, Any], probe: dict[str, str]) -> dict[s
     }
 
 
+def _failure_entries(run: dict[str, Any] | None) -> list[dict[str, str]]:
+    summary = run.get("app_summary") if isinstance(run, dict) else None
+    failures = summary.get("failures") if isinstance(summary, dict) else None
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in failures if isinstance(failures, list) else []:
+        if not isinstance(item, dict):
+            continue
+        app_id = str(item.get("id") or item.get("app_id") or "").strip()
+        name = str(item.get("name") or item.get("label") or app_id or "App").strip()
+        reason = item.get("reason") or item.get("reasons") or ""
+        if isinstance(reason, list):
+            reason = " ".join(str(part) for part in reason if part)
+        reason = str(reason).strip()
+        key = app_id or name
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append({"id": app_id, "name": name or app_id or "App", "reason": reason})
+    return entries
+
+
+def _passed_app_keys(run: dict[str, Any] | None) -> set[str]:
+    checks = run.get("checks") if isinstance(run, dict) else None
+    passed: set[str] = set()
+    for check in checks if isinstance(checks, list) else []:
+        if not isinstance(check, dict):
+            continue
+        ok = check.get("status") == "pass" if check.get("status") else bool(check.get("ok"))
+        if not ok:
+            continue
+        app_id = str(check.get("app_id") or "").strip()
+        name = str(check.get("name") or "").strip()
+        if app_id:
+            passed.add(app_id)
+        if name:
+            passed.add(name)
+    return passed
+
+
+def compare_all_apps_runs(latest: dict[str, Any] | None, previous: dict[str, Any] | None) -> dict[str, Any]:
+    """Compare the latest two All apps runs and list new failures and fixed apps."""
+    latest_run = latest if isinstance(latest, dict) else None
+    previous_run = previous if isinstance(previous, dict) else None
+    latest_summary = latest_run.get("app_summary") if latest_run else None
+    previous_summary = previous_run.get("app_summary") if previous_run else None
+    has_previous = isinstance(latest_summary, dict) and isinstance(previous_summary, dict)
+    comparison: dict[str, Any] = {
+        "has_previous": has_previous,
+        "latest_generated_at": str(latest_run.get("generated_at") or "") if latest_run else "",
+        "previous_generated_at": str(previous_run.get("generated_at") or "") if has_previous and previous_run else "",
+        "new_failures": [],
+        "fixed": [],
+        "lines": [],
+    }
+    if not has_previous:
+        return comparison
+    current_failures = _failure_entries(latest_run)
+    previous_failures = _failure_entries(previous_run)
+    previous_keys = {entry["id"] or entry["name"] for entry in previous_failures}
+    current_keys = {entry["id"] or entry["name"] for entry in current_failures}
+    new_failures = [
+        {"id": entry["id"], "name": entry["name"], "reason": entry["reason"]}
+        for entry in current_failures
+        if (entry["id"] or entry["name"]) not in previous_keys
+    ]
+    passed_keys = _passed_app_keys(latest_run)
+    fixed = [
+        {"id": entry["id"], "name": entry["name"]}
+        for entry in previous_failures
+        if (entry["id"] or entry["name"]) not in current_keys
+        and (entry["id"] in passed_keys or entry["name"] in passed_keys)
+    ]
+    lines: list[str] = []
+    for entry in new_failures:
+        line = f"New failure: {entry['name']}"
+        if entry["reason"]:
+            line += f": {entry['reason']}"
+        lines.append(line)
+    for entry in fixed:
+        lines.append(f"Fixed: {entry['name']}")
+    comparison["new_failures"] = new_failures
+    comparison["fixed"] = fixed
+    comparison["lines"] = lines
+    return comparison
+
+
 class PreflightManager:
     """Run connection and install readiness checks, then keep the latest result."""
 
@@ -277,6 +364,11 @@ class PreflightManager:
             merged.append(normalized)
         merged.sort(key=lambda item: str(item.get("generated_at") or ""), reverse=True)
         return merged[:PREFLIGHT_ALL_APPS_HISTORY_LIMIT]
+
+    def all_apps_comparison(self) -> dict[str, Any]:
+        """Return new failures and fixed apps for the latest two All apps runs."""
+        runs = self.all_apps_history()
+        return compare_all_apps_runs(runs[0] if runs else None, runs[1] if len(runs) > 1 else None)
 
     def _resolve_app(self, app_id: str | None) -> dict[str, Any] | None:
         if app_id in (None, ""):
