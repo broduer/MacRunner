@@ -127,6 +127,12 @@ The **VM disk** card on the Runtime page (or `macrunner vm disk-info | disk-chec
 
 App uploads use resumable chunks. If the connection drops, MacRunner asks the server how many bytes it already has and continues from that offset. **Cancel upload** stops the transfer and deletes the partial upload session. After the upload ends, installing runs as a background job, and the install dialog shows live progress and steps until the app is in the library.
 
+## Launching apps
+
+In local VM mode, **Launch** (or `macrunner launch <app>`) starts the macOS VM when it is stopped, waits for SSH, copies the app to the Mac when it is missing or changed, installs it, and opens it. The web UI opens a progress window with the current step, the copy percent, and the bytes copied. Choose **Hide** to keep the launch running while you use another page; a toast shows when it finishes. The command line prints the same steps and copy progress.
+
+Launch waits up to 180 seconds for SSH after the VM starts. It stops early when SSH login is rejected or when the VM stops before SSH is ready. If SSH does not answer in time, Launch shows a message about Remote Login and the SSH user and key in Runtime settings. A VM that is already running waits for SSH in the same way. Remote Mac mode still needs the Mac to be online; Launch does not start a remote Mac.
+
 ## File transfer with the Mac
 
 In remote mode, use the **File transfer** card on the Runtime page to send a file from this PC to a folder inside the Mac user's home (default `MacRunner`) or to download a file from the Mac through SSH. Downloads are prepared to a temporary file and removed after the browser fetches them. The same actions are `macrunner send <file> [--folder NAME]` and `macrunner receive <remote-path> [-o LOCAL]`.

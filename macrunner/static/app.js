@@ -95,6 +95,7 @@ const state = {
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
   installLogs: [],
+  launch: null,
   modal: null,
   lastFocus: null,
   pollFailures: 0,
@@ -3747,17 +3748,180 @@ function refreshAfterLibraryChange() {
   }
 }
 
+function launchPhaseLabel(phase) {
+  const labels = {
+    starting: "Starting launch",
+    starting_vm: "Starting the macOS VM",
+    waiting_ssh: "Waiting for macOS SSH",
+    checking: "Checking the app",
+    packing: "Packing the app",
+    copying: "Copying to the Mac",
+    installing: "Installing on the Mac",
+    launching: "Opening the app",
+    done: "Launched",
+    error: "Launch failed",
+  };
+  return labels[phase] || "Launching";
+}
+
+function launchPhaseHint(phase) {
+  const hints = {
+    starting: "Preparing the launch request.",
+    starting_vm: "The macOS VM can take a minute to start.",
+    waiting_ssh: "This can take a few minutes after a cold VM start.",
+    checking: "Checking whether the Mac already has this app.",
+    packing: "Compressing the app for transfer to the Mac.",
+    copying: "Preparing the copy to the Mac.",
+    installing: "Installing the app inside macOS.",
+    launching: "Opening the app on the Mac desktop.",
+  };
+  return hints[phase] || "Working on the launch.";
+}
+
+function launchModalTitle(entry) {
+  const name = entry?.appName || "the app";
+  if (entry?.error) return `Could not launch ${name}`;
+  if (entry?.job?.status === "done") return `Launched ${name}`;
+  return `Launching ${name}`;
+}
+
+function launchBodyHtml(entry) {
+  if (!entry) return "";
+  if (entry.error) {
+    return `<div class="job-error launch-error" role="alert">${esc(entry.error)}</div>`;
+  }
+  const job = entry.job || {};
+  const phase = job.phase || "starting";
+  const total = Math.max(0, Number(job.bytes_total) || 0);
+  const done = Math.max(0, Math.min(total || Number.MAX_SAFE_INTEGER, Number(job.bytes_done) || 0));
+  const copying = phase === "copying";
+  const unknownPhase = ["starting", "starting_vm", "waiting_ssh", "packing"].includes(phase);
+  let indeterminate = false;
+  let fraction = Math.max(0, Math.min(1, Number(job.progress) || 0));
+  if (copying) {
+    if (total > 0) fraction = done / total;
+    else indeterminate = true;
+  } else if (unknownPhase) {
+    indeterminate = true;
+  } else if (phase === "done") {
+    fraction = 1;
+  }
+  const percent = Math.round(fraction * 100);
+  const message = job.message || launchPhaseLabel(phase);
+  const detail = copying && total > 0
+    ? `${fmtBytes(done)} of ${fmtBytes(total)} copied to the Mac`
+    : launchPhaseHint(phase);
+  return `
+    <div class="launch-progress" role="status" aria-live="polite">
+      <div class="launch-progress-head">
+        <div class="launch-progress-copy">
+          <span class="launch-progress-phase">${esc(launchPhaseLabel(phase))}</span>
+          <strong>${esc(message)}</strong>
+        </div>
+        ${indeterminate ? "" : `<span class="launch-progress-percent">${percent}%</span>`}
+      </div>
+      <div class="progress ${indeterminate ? "is-indeterminate" : ""}" role="progressbar" aria-label="Launch progress" aria-valuemin="0" aria-valuemax="100" ${indeterminate ? "" : `aria-valuenow="${percent}"`}><span style="width:${indeterminate ? "" : `${percent}%`}"></span></div>
+      <div class="launch-progress-detail">${esc(detail)}</div>
+    </div>`;
+}
+
+function launchFooterHtml(entry) {
+  if (!entry || entry.error) {
+    return `<button class="btn btn-primary" type="button" data-action="close-modal">Close</button>`;
+  }
+  if (entry.job?.status === "done") {
+    return `<button class="btn btn-primary" type="button" data-action="close-modal">Close</button>`;
+  }
+  return `<button class="btn btn-ghost" type="button" data-action="close-modal">Hide</button>`;
+}
+
+function launchModalHtml(entry) {
+  return modalShell({
+    title: esc(launchModalTitle(entry)),
+    subtitle: "MacRunner starts the VM if needed, waits for SSH, copies the app, then opens it. You can hide this window while it runs.",
+    body: `<div id="launch-progress-host">${launchBodyHtml(entry)}</div>`,
+    footer: `<div id="launch-foot-host" class="launch-foot-actions">${launchFooterHtml(entry)}</div>`,
+  });
+}
+
+function openLaunchModal() {
+  if (!state.launch) return;
+  openModal(launchModalHtml(state.launch), {
+    type: "launch",
+    dismissible: true,
+    appId: state.launch.appId,
+  });
+}
+
+function updateLaunchModal() {
+  if (!state.launch || state.modal?.type !== "launch") return;
+  const title = document.getElementById("modal-title");
+  if (title) title.textContent = launchModalTitle(state.launch);
+  const body = document.getElementById("launch-progress-host");
+  if (body) body.innerHTML = launchBodyHtml(state.launch);
+  const foot = document.getElementById("launch-foot-host");
+  if (foot) foot.innerHTML = launchFooterHtml(state.launch);
+}
+
 async function launchApp(appId) {
   const app = findApp(appId);
   if (!app || isBusy(`launch:${appId}`) || isBusy(`quit:${appId}`)) return;
   if (state.modal?.type === "detail" && state.modal.appId === appId) closeModal({ force: true });
+  const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  state.launch = { token, appId, appName: app.name, job: null, error: "" };
   setBusy(`launch:${appId}`, true);
   syncAppCards();
   refreshRuntimeCard();
+  openLaunchModal();
+  const isActive = () => state.launch?.token === token;
   try {
-    const result = await api(`/api/apps/${encodeURIComponent(appId)}/launch`, { method: "POST" });
-    let message = `Launch request accepted for ${app.name}.`;
-    if (result.installed_now) message += " It was copied to the Mac first.";
+    const started = await api(`/api/apps/${encodeURIComponent(appId)}/launch`, {
+      method: "POST",
+      json: { background: true },
+    });
+    let job = started.job;
+    const jobId = job?.id;
+    if (!jobId) throw new Error("MacRunner did not start the launch job.");
+    if (isActive()) {
+      state.launch.job = job;
+      updateLaunchModal();
+    }
+    let pollFailures = 0;
+    while (job && job.status === "running") {
+      await sleep(300);
+      try {
+        const data = await api(`/api/launch/jobs/${encodeURIComponent(jobId)}`);
+        job = data.job;
+        pollFailures = 0;
+      } catch (error) {
+        pollFailures += 1;
+        if (pollFailures >= 4 || error.status === 404) throw error;
+        continue;
+      }
+      if (isActive()) {
+        state.launch.job = job;
+        updateLaunchModal();
+      }
+    }
+    if (!job || job.status !== "done") {
+      const failure = job?.error || {};
+      const error = new Error(failure.message || "The app could not be launched.");
+      error.code = failure.code || "launch_failed";
+      throw error;
+    }
+    const result = job.result || {};
+    if (isActive()) {
+      if (state.modal?.type === "launch") closeModal({ force: true });
+      state.launch = null;
+    }
+    let message = `Launched ${app.name}.`;
+    if (result.started_vm && result.installed_now) {
+      message = `Started the macOS VM, copied ${app.name} to the Mac, and launched it.`;
+    } else if (result.started_vm) {
+      message = `Started the macOS VM and launched ${app.name}.`;
+    } else if (result.installed_now) {
+      message = `Copied ${app.name} to the Mac and launched it.`;
+    }
     toast(message, "success", 5000);
     if (result.compatibility?.level === "warn" && result.compatibility.message) toast(result.compatibility.message, "warn", 6000);
     await refreshOverview({ silent: true });
@@ -3767,6 +3931,11 @@ async function launchApp(appId) {
       syncLive();
     }, 1800);
   } catch (error) {
+    if (isActive()) {
+      state.launch.error = error.message || "The app could not be launched.";
+      if (state.modal?.type === "launch") updateLaunchModal();
+      else if (!state.modal) openLaunchModal();
+    }
     showError(error, "The app could not be launched.");
   } finally {
     setBusy(`launch:${appId}`, false);

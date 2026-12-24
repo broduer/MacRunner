@@ -28,6 +28,7 @@ from .firstboot import build_first_boot_state
 from .installer import Installer
 from .installjobs import InstallJobManager
 from .installlogs import InstallLogStore
+from .launchjobs import LaunchJobManager
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
@@ -168,12 +169,14 @@ class AppContext:
         self.storage = StorageManager(self.data_dir, gate=self.vm_gate)
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
+        self.launch_jobs = LaunchJobManager(self.runtime)
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
             self.uploads.cleanup_stale()
             self.transfers.cleanup_stale()
             self.install_jobs.prune()
+            self.launch_jobs.prune()
         except (OSError, AppError):
             pass
         try:
@@ -704,6 +707,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 self._send_json(200, {"ok": True, "job": job})
                 return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})", path)
+            if match:
+                job = app.launch_jobs.status(match.group(1))
+                if job is None:
+                    raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
+                self._send_json(200, {"ok": True, "job": job})
+                return
             match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
             if match:
                 relative = (query.get("path") or [None])[0]
@@ -749,6 +759,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})/launch", path)
             if match:
                 self._require_app(match.group(1))
+                body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    job = app.launch_jobs.start(match.group(1))
+                    self._send_json(202, {"ok": True, "job": job})
+                    return
                 result = app.runtime.launch(match.group(1))
                 self._send_json(200, {"ok": True, **result})
                 return

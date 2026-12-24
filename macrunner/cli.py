@@ -319,7 +319,43 @@ def cmd_launch(args: argparse.Namespace) -> int:
     context = _context()
     record = _resolve_app(context, args.app)
     print(f"Launching {record['name']} on the Mac…")
-    result = context.runtime.launch(record["id"])
+
+    last_phase = ""
+    last_message = ""
+    last_bucket = -1
+
+    def show_progress(event: Any) -> None:
+        nonlocal last_phase, last_message, last_bucket
+        if not isinstance(event, dict):
+            return
+        phase = str(event.get("phase") or "")
+        message = str(event.get("message") or "")
+        if phase == "copying":
+            if last_phase != "copying":
+                last_phase = "copying"
+                last_bucket = -1
+                print(f"  {message or 'Copying to the Mac…'}", flush=True)
+            try:
+                done = int(event.get("bytes_done") or 0)
+                total = int(event.get("bytes_total") or 0)
+            except (TypeError, ValueError):
+                done = total = 0
+            if total > 0:
+                percent = max(0, min(100, int(done * 100 / total)))
+                bucket = percent // 10
+                if bucket != last_bucket:
+                    last_bucket = bucket
+                    print(f"  Copying to the Mac: {percent}% ({format_bytes(done)} of {format_bytes(total)})", flush=True)
+            return
+        if phase and (phase != last_phase or message != last_message):
+            last_phase = phase
+            last_message = message
+            if message:
+                print(f"  {message}", flush=True)
+
+    result = context.runtime.launch(record["id"], progress=show_progress)
+    if result.get("started_vm"):
+        print("  The macOS VM was started first.")
     if result.get("installed_now"):
         print("  The app was copied to the Mac first.")
     warning = (result.get("compatibility") or {}).get("message")

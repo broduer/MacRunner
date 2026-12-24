@@ -26,7 +26,7 @@ from macrunner.provision import (
     STEP_DEFS,
 )
 from macrunner.server import AppContext, make_server
-from macrunner.util import now_iso
+from macrunner.util import AppError, now_iso
 
 try:
     from .fake_vnc import FakeVncServer
@@ -592,6 +592,130 @@ class BrowserScreenTests(BrowserTestBase):
             lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
             label="fake VNC client close after reconnect",
         )
+        self.assert_clean_console()
+
+
+class BrowserLaunchProgressTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+        self.record = {
+            "id": "abcdef012345",
+            "name": "Test App",
+            "bundle_id": "com.example.test",
+            "bundle_name": "Test App.app",
+            "executable": "Test",
+            "fingerprint": "a" * 64,
+            "architectures": ["arm64"],
+            "min_macos": "13.0",
+            "size_bytes": 1024,
+            "version": "1.0",
+            "added_at": now_iso(),
+            "app_dir": "app",
+        }
+        staging = self.app.data_dir / "tmp" / "seed-browser-launch"
+        (staging / "Contents" / "MacOS").mkdir(parents=True)
+        (staging / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        (staging / "Contents" / "MacOS" / "Test").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.record = self.app.library.finalize_install(self.record["id"], staging, self.record)
+        self.at_ssh = threading.Event()
+        self.at_half = threading.Event()
+
+        def fake_launch(app_id, *, progress=None):
+            progress({"phase": "starting_vm", "message": "Starting the macOS VM…"})
+            progress({"phase": "waiting_ssh", "message": "Waiting for macOS SSH to answer…"})
+            self.at_ssh.wait(5)
+            progress(
+                {
+                    "phase": "copying",
+                    "message": "Copying Test App to the Mac…",
+                    "bytes_done": 5 * 1024 * 1024,
+                    "bytes_total": 10 * 1024 * 1024,
+                }
+            )
+            self.at_half.wait(5)
+            progress(
+                {
+                    "phase": "copying",
+                    "message": "Copying Test App to the Mac…",
+                    "bytes_done": 10 * 1024 * 1024,
+                    "bytes_total": 10 * 1024 * 1024,
+                }
+            )
+            progress({"phase": "installing", "message": "Installing Test App on the Mac…"})
+            progress({"phase": "launching", "message": "Opening Test App on the Mac…"})
+            return {
+                "app": self.record,
+                "installed_now": True,
+                "started_vm": True,
+                "compatibility": {"level": "ok", "message": ""},
+                "macos_compatibility": {"compatible": True, "message": ""},
+            }
+
+        self.app.runtime.launch = fake_launch
+
+    def test_launch_modal_shows_ssh_and_copy_progress_then_finishes(self):
+        self.open_app()
+        launch = self.page.locator('button[data-action="launch"]').first
+        launch.wait_for()
+        launch.click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Launching Test App'")
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-body')?.textContent.includes('Waiting for macOS SSH')"
+        )
+        self.assertIn("Waiting for macOS SSH to answer…", self.page.locator("#modal-body").inner_text())
+        self.assertIn("Hide", self.page.locator("#modal-foot").inner_text())
+        self.assertTrue(self.page.locator("#modal-body .progress.is-indeterminate").count())
+
+        self.at_ssh.set()
+        self.page.wait_for_function(
+            """() => {
+                const body = document.querySelector('#modal-body');
+                return body && body.textContent.includes('50%')
+                    && body.textContent.includes('5.0 MB of 10.0 MB copied to the Mac');
+            }"""
+        )
+        body_text = self.page.locator("#modal-body").inner_text()
+        self.assertIn("Copying Test App to the Mac…", body_text)
+        self.assertIn("50%", body_text)
+
+        self.at_half.set()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            "() => document.querySelector('#toast-root')?.textContent.includes('Started the macOS VM, copied Test App to the Mac, and launched it.')"
+        )
+        launch.wait_for()
+        self.page.wait_for_function(
+            "() => { const b = document.querySelector('button[data-action=\"launch\"]'); return b && !b.disabled && b.textContent.includes('Launch'); }"
+        )
+        self.assertIn("Launch", launch.inner_text())
+        self.assert_clean_console()
+
+    def test_launch_error_stays_in_modal_until_closed(self):
+        self.at_ssh.set()
+        self.at_half.set()
+
+        def failing_launch(app_id, *, progress=None):
+            progress({"phase": "waiting_ssh", "message": "Waiting for macOS SSH to answer…"})
+            raise AppError("SSH did not answer within 180 seconds.", code="ssh_timeout", status=504)
+
+        self.app.runtime.launch = failing_launch
+        self.open_app()
+        launch = self.page.locator('button[data-action="launch"]').first
+        launch.wait_for()
+        launch.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Could not launch Test App'")
+        self.assertIn("SSH did not answer within 180 seconds.", self.page.locator("#modal-body").inner_text())
+        self.assertIn("Close", self.page.locator("#modal-foot").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        launch.wait_for()
+        self.assertFalse(launch.is_disabled())
+        self.assertIn("SSH did not answer within 180 seconds.", self.page.locator("#toast-root").inner_text())
         self.assert_clean_console()
 
 

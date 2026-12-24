@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import app_arch_compatibility
 from .config import ConfigStore
@@ -65,6 +65,18 @@ def app_macos_compatibility(min_macos: Any, macos_version: Any) -> dict[str, Any
 
 class RuntimeManager:
     CACHE_TTL = 4.0
+    LAUNCH_SSH_TIMEOUT = 180.0
+    LAUNCH_SSH_POLL_INTERVAL = 1.0
+    _PERMANENT_SSH_ERRORS = (
+        "login was rejected",
+        "host key",
+        "not a mac",
+        "openssh",
+        "key file not found",
+        "set a valid",
+        "set the ssh user",
+        "set the mac host",
+    )
 
     def __init__(
         self,
@@ -437,10 +449,76 @@ class RuntimeManager:
             raise RuntimeOffline(status["reason"] or "The Mac is offline. Check Runtime settings.")
         return status
 
-    def launch(self, app_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _emit_launch_progress(
+        progress: Callable[[dict[str, Any]], None] | None,
+        phase: str,
+        message: str,
+        **fields: Any,
+    ) -> None:
+        if progress is None:
+            return
+        event: dict[str, Any] = {"phase": phase, "message": message}
+        event.update(fields)
+        try:
+            progress(event)
+        except Exception:
+            pass
+
+    def _wait_for_local_ssh(
+        self,
+        cfg: dict[str, Any],
+        progress: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        timeout_value = float(self.LAUNCH_SSH_TIMEOUT)
+        interval = max(0.01, float(self.LAUNCH_SSH_POLL_INTERVAL))
+        deadline = time.monotonic() + max(0.0, timeout_value)
+        self._emit_launch_progress(progress, "waiting_ssh", "Waiting for macOS SSH to answer…")
+        while True:
+            status = self.status(refresh=True, cfg=cfg)
+            if status.get("online"):
+                return status
+            reason = str(status.get("reason") or "")
+            lowered = reason.lower()
+            if any(marker in lowered for marker in self._PERMANENT_SSH_ERRORS):
+                raise RuntimeOffline(reason or "The Mac SSH connection is not ready.")
+            if not self.qemu.status(cfg).get("running"):
+                raise RuntimeOffline(
+                    "The macOS VM stopped before SSH became ready. Start the VM, then try Launch again."
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                seconds = max(1, int(round(timeout_value)))
+                suffix = f" Last error: {truncate(reason, 140)}" if reason else ""
+                raise AppError(
+                    f"The macOS VM is running, but SSH did not answer within {seconds} seconds. "
+                    "Check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct."
+                    f"{suffix}",
+                    code="ssh_timeout",
+                    status=504,
+                )
+            time.sleep(min(interval, remaining))
+
+    def launch(
+        self,
+        app_id: str,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         record = self._require_app(app_id)
         cfg = self.config_store.load()
-        status = self.require_online(cfg)
+        started_vm = False
+        if cfg["runtime"]["mode"] == "qemu":
+            self._emit_launch_progress(progress, "checking", "Checking the macOS VM…")
+            qstate = self.qemu.status(cfg)
+            if not qstate.get("running"):
+                self._emit_launch_progress(progress, "starting_vm", "Starting the macOS VM…")
+                started = self.start_vm()
+                started_vm = not bool(started.get("already_running"))
+            status = self._wait_for_local_ssh(cfg, progress)
+        else:
+            self._emit_launch_progress(progress, "checking", "Checking the Mac connection…")
+            status = self.require_online(cfg)
         mac_arch = (status.get("macos") or {}).get("arch")
         compatibility = app_arch_compatibility(record.get("architectures") or [], mac_arch)
         if not compatibility["compatible"]:
@@ -453,7 +531,11 @@ class RuntimeManager:
             raise AppError(macos_compatibility["message"], code="macos_incompatible", status=409)
         host = self.get_host(cfg)
         try:
-            installed_now = host.ensure_installed(record, self.library)
+            if progress is None:
+                installed_now = host.ensure_installed(record, self.library)
+            else:
+                installed_now = host.ensure_installed(record, self.library, progress=progress)
+            self._emit_launch_progress(progress, "launching", f"Opening {record.get('name') or 'the app'} on the Mac…")
             host.launch(record)
         except RemoteError:
             self.invalidate()
@@ -463,6 +545,7 @@ class RuntimeManager:
         return {
             "app": updated or record,
             "installed_now": installed_now,
+            "started_vm": started_vm,
             "compatibility": compatibility,
             "macos_compatibility": macos_compatibility,
         }

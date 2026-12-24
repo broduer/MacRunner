@@ -178,6 +178,8 @@ Installing and launching apps in the VM uses SSH into `127.0.0.1:2222`, which QE
 
 The **First-boot guide** on the Runtime page is a live five-step flow: VM files ready, VM running, Display ready, SSH key ready, and SSH online. MacRunner checks each step from the live VM, display, SSH key, and SSH state, marks finished steps, and expands the current step with its buttons and copyable commands. You can also paste a public key that you made by hand.
 
+**Launch from a stopped VM:** In local VM mode, **Launch** (or `macrunner launch <app>`) starts the macOS VM if it is stopped, waits up to 180 seconds for SSH, copies the app to the Mac if it is missing or changed, installs it, and opens it. The progress window shows the current step, copy percent, and bytes copied. Choose **Hide** to let the launch finish in the background; a toast shows when it ends. If SSH login is rejected or the VM stops, Launch stops early with a message. If SSH does not answer in 180 seconds, check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct.
+
 Without SSH, the VM screen still works and you can use macOS by hand, but MacRunner cannot copy apps into it.
 
 ## 5. Remote Mac (optional secondary mode)
@@ -287,6 +289,8 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Import VM files says files are missing or the disk is not qcow2 | Select a folder that contains `macOS.qcow2` (a qcow2 disk), `OpenCore.img`, `BaseSystem.img`, QEMU, and OVMF firmware, or a MacRunner data folder with `vm\` and `tools\qemu\`. MacRunner does not delete or replace files during import. |
 | A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then click **Get app from Mac** and choose the installed app (or run `macrunner return-app <App>`). A ZIP or `.app` build from the vendor is faster when available. |
 | Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
+| Launch says SSH did not answer within 180 seconds | Wait for macOS to finish booting, then check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct. Click **Test connection** on the Runtime page. |
+| Launch says the VM stopped before SSH became ready | Start the VM again from Runtime or the display, then click **Launch** again. Check the QEMU log if the VM keeps stopping. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, proxy password, private SSH keys, and uploaded files.
 

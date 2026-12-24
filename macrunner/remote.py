@@ -6,11 +6,12 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import make_app_archive, validate_bundle_basename
 from .library import Library
@@ -32,6 +33,22 @@ _WINDOWS_RESERVED_APP_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..
 class RemoteError(AppError):
     code = "remote_error"
     status = 502
+
+
+def _emit_install_progress(
+    progress: Callable[[dict[str, Any]], None] | None,
+    phase: str,
+    message: str,
+    **fields: Any,
+) -> None:
+    if progress is None:
+        return
+    event: dict[str, Any] = {"phase": phase, "message": message}
+    event.update(fields)
+    try:
+        progress(event)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -264,34 +281,113 @@ class MacHost:
             proc.stderr.decode("utf-8", "replace"),
         )
 
-    def upload(self, local_path: Path, remote_relative: str, timeout: int = 1800) -> None:
+    def upload(
+        self,
+        local_path: Path,
+        remote_relative: str,
+        timeout: int = 1800,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         self.validate(need_upload=True)
         if not REMOTE_REL_RE.fullmatch(remote_relative) or ".." in remote_relative:
             raise RemoteError("The remote upload path is not valid.")
         local_path = Path(local_path)
         if not local_path.is_file():
             raise RemoteError(f"The file to upload is missing: {local_path}")
-        assert self.scp_path is not None
+        if not self.ssh_path:
+            raise RemoteError(
+                "The OpenSSH client (ssh) was not found. Install the Windows OpenSSH Client optional feature, then try again."
+            )
+        quoted_rel = shell_quote(remote_relative)
+        remote_command = f'TARGET="$HOME"/{quoted_rel}; mkdir -p "$(dirname "$TARGET")" && cat > "$TARGET"'
         args = [
-            self.scp_path,
-            "-P", str(self.port),
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=8",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "LogLevel=ERROR",
-            *(["-i", str(Path(self.key_path).expanduser())] if self.key_path else []),
-            str(local_path.resolve()),
-            f"{self.destination}:{remote_relative}",
+            self.ssh_path,
+            "-T",
+            "-p", str(self.port),
+            *self._common_opts(),
+            self.destination,
+            remote_command,
         ]
+        total = local_path.stat().st_size
+
+        def report(done: int) -> None:
+            if progress is None:
+                return
+            try:
+                progress(max(0, min(done, total)), total)
+            except Exception:
+                pass
+
+        def stop_process() -> None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+        report(0)
         try:
-            proc = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=_creation_flags())
-        except subprocess.TimeoutExpired:
-            raise RemoteError("Uploading the app to the Mac timed out.") from None
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=_creation_flags(),
+            )
         except OSError as exc:
-            raise RemoteError(f"Could not start scp: {exc}") from None
-        if proc.returncode != 0:
-            stderr = proc.stderr.decode("utf-8", "replace")
-            raise RemoteError(friendly_ssh_error(stderr, self.host, self.port))
+            raise RemoteError(f"Could not start SSH: {exc}") from None
+
+        deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
+        sent = 0
+        timed_out = False
+        try:
+            assert proc.stdin is not None
+            with local_path.open("rb") as handle:
+                while True:
+                    if deadline is not None and time.monotonic() > deadline:
+                        timed_out = True
+                        break
+                    chunk = handle.read(256 * 1024)
+                    if not chunk:
+                        break
+                    try:
+                        proc.stdin.write(chunk)
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        break
+                    sent += len(chunk)
+                    report(sent)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            if timed_out:
+                stop_process()
+                raise RemoteError("Uploading the app to the Mac timed out.")
+            remaining = None if deadline is None else max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                stop_process()
+                raise RemoteError("Uploading the app to the Mac timed out.") from None
+            stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr is not None else ""
+            if proc.returncode != 0:
+                raise RemoteError(friendly_ssh_error(stderr, self.host, self.port))
+        except RemoteError:
+            raise
+        except OSError as exc:
+            stop_process()
+            raise RemoteError(f"Could not upload the app to the Mac: {exc}") from None
+        finally:
+            for stream in (proc.stdin, proc.stderr):
+                try:
+                    if stream is not None and not stream.closed:
+                        stream.close()
+                except Exception:
+                    pass
 
     def probe(self) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -385,9 +481,16 @@ ps -axo pid=,command= 2>/dev/null || true
             lines.append(f"APP=\"$APP_DIR/\"{shell_quote(bundle_name)}")
         return "\n".join(lines) + "\n"
 
-    def ensure_installed(self, app: dict[str, Any], library: Library) -> bool:
+    def ensure_installed(
+        self,
+        app: dict[str, Any],
+        library: Library,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> bool:
         """Make sure the app is on the Mac. Return True if it was uploaded now."""
         app_id, bundle_name, executable, fingerprint = self._validated_app(app)
+        app_name = str(app.get("name") or bundle_name or "the app")
+        _emit_install_progress(progress, "checking", f"Checking {app_name} on the Mac…")
         check_script = self._marker_script(app_id) + f'cat "$HOME/.macrunner/installed/{app_id}.fingerprint" 2>/dev/null || true\n'
         check = self.run(check_script, timeout=60)
         if not check.ok:
@@ -401,7 +504,17 @@ ps -axo pid=,command= 2>/dev/null || true
             if local_source is None:
                 raise RemoteError("The original DMG is missing from the MacRunner library. Reinstall the app.")
             remote_rel = f".macrunner/incoming/{app_id}.dmg"
-            self.upload(local_source, remote_rel)
+            size = local_source.stat().st_size if local_source.is_file() else 0
+            message = f"Copying {app_name} to the Mac…"
+            _emit_install_progress(progress, "copying", message, bytes_done=0, bytes_total=size)
+            self.upload(
+                local_source,
+                remote_rel,
+                progress=lambda done, total: _emit_install_progress(
+                    progress, "copying", message, bytes_done=done, bytes_total=total
+                ),
+            )
+            _emit_install_progress(progress, "installing", f"Installing {app_name} on the Mac…")
             quoted_bundle = shell_quote(bundle_name)
             quoted_fp = shell_quote(fingerprint)
             script = f"""set -eu
@@ -435,10 +548,21 @@ echo "{INSTALLED_MARKER}"
             if local_bundle is None:
                 raise RemoteError("The app files are missing from the MacRunner library. Reinstall the app.")
             tar_path = self.tmp_dir / f"upload-{app_id}-{uuid.uuid4().hex[:8]}.tar.gz"
+            _emit_install_progress(progress, "packing", f"Packing {app_name} for copy…")
             try:
                 make_app_archive(local_bundle, bundle_name, tar_path)
                 remote_rel = f".macrunner/incoming/{app_id}.tar.gz"
-                self.upload(tar_path, remote_rel)
+                size = tar_path.stat().st_size if tar_path.is_file() else 0
+                message = f"Copying {app_name} to the Mac…"
+                _emit_install_progress(progress, "copying", message, bytes_done=0, bytes_total=size)
+                self.upload(
+                    tar_path,
+                    remote_rel,
+                    progress=lambda done, total: _emit_install_progress(
+                        progress, "copying", message, bytes_done=done, bytes_total=total
+                    ),
+                )
+                _emit_install_progress(progress, "installing", f"Installing {app_name} on the Mac…")
             finally:
                 try:
                     tar_path.unlink(missing_ok=True)
