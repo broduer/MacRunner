@@ -23,9 +23,9 @@ Test the PC at any time with:
 macrunner doctor
 ```
 
-The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files.
+The **System checks** section in Runtime (the Doctor panel) or `macrunner doctor --json` lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, proxy password, private SSH keys, and uploaded files.
 
-To check the Mac connection before an install, click **Check Mac connection** on the Runtime page. You can also run `macrunner preflight [app]`. Each check prints one `PASS` or `FAIL` line with a clear reason. The check also prints a line for `pbcopy` and a line for `pbpaste`, so you can test the clipboard path over SSH. The `pbcopy` check does not change the Mac clipboard. MacRunner saves the latest result to `preflight.json`. For the real Mac and Screen Sharing clipboard checklist, see [VERIFICATION.md](VERIFICATION.md).
+To check the Mac connection before an install, click **Check Mac connection** in the **Readiness** panel on the Runtime page. You can also run `macrunner preflight [app]`. Each check shows a `PASS` or `FAIL` badge and one short line with a clear reason. The check also covers `pbcopy` and `pbpaste`, so you can test the clipboard path over SSH. The `pbcopy` check does not change the Mac clipboard. Click **Copy report** to copy plain Markdown text for `docs/VERIFICATION.md`. MacRunner saves the latest result to `preflight.json`, including the report text. For the real Mac and Screen Sharing clipboard checklist, see [VERIFICATION.md](VERIFICATION.md).
 
 The **Support bundle preview** card shows the bundle file list and sizes before download. It notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle`, to save the ZIP. The ZIP has the redacted diagnostics, `preflight.json`, setup log, VM log, launch log, and recent install logs.
 
@@ -219,9 +219,9 @@ To copy text from the Mac:
 
 The box clears after **Send to Mac** succeeds with SSH and when you close the panel. It keeps the text from **Copy from Mac** until you close the panel.
 
-While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it.
+While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it. A status line above the box shows when the Mac clipboard last refreshed. It shows a stale warning with the last refresh time if a refresh is slow or delayed for 9 seconds, and shows **Refresh failed** with the reason when the last refresh failed.
 
-To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
+To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Each entry has a delete button. Focus a history entry, then press Up or Down to select, Enter to load, and Delete to remove. Tab moves to the selected entry's delete button. A light outline stays visible on the focused item. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
 
 MacRunner uses SSH for both directions, so the Mac must be online in SSH. If SSH is not ready, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing, but the display clipboard replaces characters above Latin-1, such as emoji, with `?`, and it usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. For **Copy from Mac**, if the 3-second SSH refresh read the clipboard before SSH failed, MacRunner uses that last SSH text and says so. Else it uses the last clipboard text sent by the display and warns that special characters may be missing or wrong. If the display has not sent clipboard text and no SSH refresh succeeded, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until **SSH online** is done in the first-boot guide and try again.
 
@@ -275,9 +275,9 @@ Each install attempt writes a persistent plain-text log to `<data folder>/logs/i
 - The API serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`; the export response is a `.log` download.
 - **Support bundle preview** on the Runtime page lists each file in the bundle with its size. It notes that secrets are hidden. Click **Download support bundle** in that card, or run `macrunner support-bundle [-o FILE]`, to save one redacted ZIP. The ZIP has `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs. The API serves `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 
-### Mac connection preflight and install queue
+### Readiness panel, Mac connection preflight, and install queue
 
-Use **Check Mac connection** in the **Mac connection preflight** card on the Runtime page. You can also run `macrunner preflight [app] [--json]`. MacRunner checks six things and prints one plain result line for each:
+Use **Check Mac connection** in the **Readiness** panel on the Runtime page. You can also run `macrunner preflight [app] [--json]`. The panel and the command run the same checks. The panel shows one `PASS` or `FAIL` badge and one short line for each check. Click **Copy report** to copy plain Markdown text for `docs/VERIFICATION.md`. MacRunner checks eight things and prints one plain result line for each:
 
 - **Host reachable:** the Mac host and SSH port answer.
 - **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
@@ -286,7 +286,7 @@ Use **Check Mac connection** in the **Mac connection preflight** card on the Run
 - **CPU type:** shows the CPU architecture and model.
 - **Applications folder:** checks write access to `~/Applications/MacRunner`.
 
-A failed line gives a clear reason. Checks that need SSH say that they did not run when SSH fails. If you give an app id, name, or bundle id, MacRunner also compares the app with the Mac. It checks the minimum macOS version, supported CPU architectures, and app size. The command exits with code 0 when all checks pass. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` runs the check again.
+A failed line gives a clear reason. Checks that need SSH say that they did not run when SSH fails. If you give an app id, name, or bundle id, MacRunner also compares the app with the Mac. It checks the minimum macOS version, supported CPU architectures, and app size. The command exits with code 0 when all checks pass. It exits with code 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and included in the support bundle. It includes a `report` field with plain Markdown text for `docs/VERIFICATION.md`. The API serves `GET /api/runtime/preflight` for the last result. `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` runs the check again.
 
 Open **Library** and click **Install on Mac** on an app card to add apps to the **Mac install queue**. The queue card is on the Library and Runtime pages. Each item shows its order, app name, status (**Waiting**, **Running**, **Done**, or **Failed**), and reason. MacRunner installs one app at a time. It runs the Mac connection preflight with the app before each install starts. If preflight fails, the item becomes **Failed** and shows the failed check reason. You can remove waiting, done, or failed items. You cannot remove the item that is installing now.
 

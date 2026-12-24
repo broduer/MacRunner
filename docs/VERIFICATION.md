@@ -19,6 +19,22 @@ The automated tests use a fake Windows sign-in list and a fake tray object. They
 | --- | --- | --- | --- | --- |
 |  |  |  |  |  |
 
+## Readiness panel and clipboard UI checks
+
+These checks cover the Readiness panel, the copied readiness report, and the clipboard panel controls. The automated browser tests use a fake VNC server and fake Mac host. Run these checks in a real browser against a real Mac.
+
+- [ ] **Readiness panel:** open Runtime and find the **Readiness** panel. Click **Check Mac connection**. Confirm each check has a `PASS` or `FAIL` badge and one short line. Confirm the summary and check lines match `macrunner preflight`.
+- [ ] **Copied report:** click **Copy report** and paste the text into this file. Confirm it includes the date, target, result, and one checklist line for each check. `PASS` checks use `- [x]` and `FAIL` checks use `- [ ]`.
+- [ ] **Failed check:** with the Mac offline or SSH unavailable, run **Check Mac connection** again. Confirm failed checks show `FAIL` with a reason and **Copy report** includes the failed checks as `- [ ] FAIL`.
+- [ ] **Refresh status:** connect the display and open **Clipboard**. Confirm the status line says **Mac clipboard refreshed** with the time. Make SSH fail and wait for the next refresh. Confirm the line says **Refresh failed** and gives the reason. Restore SSH and confirm it returns to a fresh message. To see the stale state, make one refresh take more than 9 seconds (for example, use a network delay or a slow SSH path) and confirm the line shows the stale message with the last refresh time until the slow refresh finishes.
+- [ ] **History delete and keyboard:** turn on **Keep recent clipboard history** and add at least three entries. Click an entry's delete button and confirm only that entry is removed. Focus a history entry, press Up and Down to move the selection, Tab to its delete button, press Enter to load the entry, and press Delete to remove the selected entry. Confirm a visible outline stays around the focused entry and its delete button during keyboard navigation.
+
+### Readiness panel and clipboard UI result record
+
+| Date | Tester | Browser and Mac | Result (pass / fail) | Notes |
+| --- | --- | --- | --- | --- |
+|  |  |  |  |  |
+
 ## Real Mac and Screen Sharing clipboard checks
 
 The automated tests use a fake SSH host, fake `pbcopy` and `pbpaste` commands, and a fake VNC server. Run this checklist on a real Mac in remote Mac mode and through Screen Sharing. Record the date and result in the table at the end.
@@ -27,10 +43,10 @@ The automated tests use a fake SSH host, fake `pbcopy` and `pbpaste` commands, a
 - [ ] **Copy from Mac** over SSH: copy text with lines, quotes, and non-Latin-1 symbols such as emoji. Confirm the box has the exact text, and Ctrl+C copies it to this PC.
 - [ ] **Send to Mac** over SSH: send text with lines, quotes, and emoji. Confirm Command+V in macOS pastes the exact text.
 - [ ] Limits and errors: 64,000 characters pass. 64,001 characters fail. A null character and invalid Unicode fail with clear messages. An empty Mac clipboard shows the empty message.
-- [ ] Display refresh and fallback: with the display connected, change the Mac clipboard and wait about 3 seconds. Make SSH fail, then click **Copy from Mac**. Confirm the box gets the new text with the warning that it used the last clipboard text read from the Mac over SSH. Restore SSH, wait for another refresh, and confirm the next text arrives. Disconnect the display and confirm SSH clipboard reads stop.
+- [ ] Display refresh and fallback: with the display connected, change the Mac clipboard and wait about 3 seconds. Confirm the status line shows a fresh refresh time. Make SSH fail, then click **Copy from Mac**. Confirm the box gets the new text with the warning that it used the last clipboard text read from the Mac over SSH, and the status line shows **Refresh failed** with the reason. Restore SSH, wait for another refresh, and confirm the next text arrives and the status line returns to fresh. Disconnect the display and confirm SSH clipboard reads stop.
 - [ ] Screen Sharing display fallback: make SSH fail before you connect the display (for example, stop Remote Login or use a wrong port). Connect the display, copy text on the Mac so Screen Sharing sends it, then click **Copy from Mac**. Confirm it uses the display clipboard and shows the warning about `?` for characters above Latin-1.
 - [ ] Local QEMU VM display: confirm display clipboard text usually does not cross into the VM, and SSH is used instead.
-- [ ] Shortcut and history: Ctrl+Shift+X (Command+Shift+X on a Mac) opens the panel. Turn on **Keep recent clipboard history**, add more than 10 entries, and confirm the order and the 10-entry limit. Click an entry, click **Clear history**, and disconnect the display to confirm the list clears.
+- [ ] Shortcut and history: Ctrl+Shift+X (Command+Shift+X on a Mac) opens the panel. Turn on **Keep recent clipboard history**, add more than 10 entries, and confirm the order and the 10-entry limit. Click an entry, use the per-entry delete button, test Up, Down, Enter, Delete, and Tab to the delete button, click **Clear history**, and disconnect the display to confirm the list clears.
 
 ### Result record
 
