@@ -41,12 +41,24 @@ def wait_until(predicate, timeout: float = 5.0, label: str = "condition") -> Non
 class FakeLibrary:
     def __init__(self, records: list[dict]):
         self.records = {record["id"]: dict(record) for record in records}
+        self.fail_ids: set[str] = set()
         self._lock = threading.Lock()
 
     def get_app(self, app_id: str):
+        if app_id in self.fail_ids:
+            raise RuntimeError("library read failed")
         with self._lock:
             record = self.records.get(app_id)
             return dict(record) if record else None
+
+    def find_app(self, identifier: str):
+        if identifier in self.fail_ids:
+            raise RuntimeError("library read failed")
+        with self._lock:
+            for record in self.records.values():
+                if identifier in (record["id"], record.get("name"), record.get("bundle_id")):
+                    return dict(record)
+            return None
 
 
 class FakePreflight:
@@ -345,18 +357,79 @@ class InstallQueueTests(unittest.TestCase):
         )
         restarted = self._manager()
         snapshot = restarted.snapshot()
-        self.assertEqual([item["status"] for item in snapshot["items"]], ["waiting", "waiting"])
-        self.assertEqual(snapshot["items"][0]["reason"], "Waiting to continue after MacRunner restarted.")
-        self.assertEqual(snapshot["items"][1]["reason"], "Waiting for an earlier install.")
+        self.assertEqual([item["status"] for item in snapshot["items"]], ["running", "waiting"])
         saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved["items"][0]["status"], "waiting")
+        self.assertEqual(saved["items"][0]["status"], "running")
 
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
         restarted.start()
+        self.assertTrue(reached.wait(5))
+        self.assertEqual([item["status"] for item in restarted.snapshot()["items"]], ["running", "waiting"])
+        gate.set()
         finished = restarted.wait(10)
         self.assertEqual([item["status"] for item in finished["items"]], ["done", "done"])
         self.assertEqual([item["reason"] for item in finished["items"]], ["Installed on the Mac.", "Installed on the Mac."])
         self.assertEqual(self.host.calls, ["aaaaaaaaaaaa", "bbbbbbbbbbbb"])
         self.assertEqual(records[0]["id"], "aaaaaaaaaaaa")
+
+    def test_read_only_manager_does_not_rewrite_running_item(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        queue.add("aaaaaaaaaaaa")
+        reached.wait(5)
+        wait_until(lambda: queue.items()[0]["status"] == "running", label="first app running")
+        before = (self.data_dir / "install_queue.json").read_text(encoding="utf-8")
+        observer = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
+        try:
+            snapshot = observer.snapshot()
+            self.assertEqual(snapshot["items"][0]["status"], "running")
+            self.assertTrue(snapshot["active"])
+        finally:
+            observer.close()
+        after = (self.data_dir / "install_queue.json").read_text(encoding="utf-8")
+        self.assertEqual(after, before)
+        gate.set()
+        finished = queue.wait(10)
+        self.assertEqual([item["status"] for item in finished["items"]], ["done"])
+
+    def test_library_error_fails_item_instead_of_leaving_it_running(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        queue.add("aaaaaaaaaaaa")
+        reached.wait(5)
+        queue.add("bbbbbbbbbbbb")
+        queue.add("cccccccccccc")
+        self.library.fail_ids.add("bbbbbbbbbbbb")
+        gate.set()
+        finished = queue.wait(10)
+        by_app = {item["app_id"]: item for item in finished["items"]}
+        self.assertEqual(by_app["aaaaaaaaaaaa"]["status"], "done")
+        self.assertEqual(by_app["bbbbbbbbbbbb"]["status"], "failed")
+        self.assertEqual(
+            by_app["bbbbbbbbbbbb"]["reason"],
+            "MacRunner could not install the app on the Mac. Check the server console for details.",
+        )
+        self.assertEqual(by_app["cccccccccccc"]["status"], "done")
+        self.assertFalse(finished["active"])
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa", "cccccccccccc"])
+
+    def test_add_accepts_app_name_and_uses_the_app_id(self):
+        queue = self._manager()
+        item = queue.add("App One")
+        self.assertEqual(item["app_id"], "aaaaaaaaaaaa")
+        self.assertEqual(item["app_name"], "App One")
+        finished = queue.wait(10)
+        self.assertEqual(finished["items"][0]["status"], "done")
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa"])
 
     def test_remove_waiting_and_finished_items_but_not_running(self):
         queue = self._manager()

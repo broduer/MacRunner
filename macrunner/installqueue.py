@@ -41,9 +41,6 @@ class InstallQueueManager:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._items: list[dict[str, Any]] = self._load()
-        with self._lock:
-            if self._recover_locked():
-                self._persist_locked()
 
     def _load(self) -> list[dict[str, Any]]:
         raw = read_json(self.path, None)
@@ -76,6 +73,12 @@ class InstallQueueManager:
                 }
             )
         return items
+
+    def _recover_if_idle_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if self._recover_locked():
+            self._persist_locked()
 
     def _recover_locked(self) -> bool:
         changed = False
@@ -144,6 +147,7 @@ class InstallQueueManager:
         """Resume waiting items, for example after the app starts again."""
         with self._lock:
             self._stop_event.clear()
+            self._recover_if_idle_locked()
             if any(item.get("status") == "waiting" for item in self._items):
                 self._ensure_worker_locked()
 
@@ -154,14 +158,18 @@ class InstallQueueManager:
         if not isinstance(app_id, str) or not app_id.strip():
             raise AppError("Choose an app to add to the Mac install queue.", code="bad_request", status=400)
         record = self.library.get_app(app_id) if self.library is not None else None
+        if record is None and self.library is not None and hasattr(self.library, "find_app"):
+            record = self.library.find_app(app_id)
         if record is None:
             raise AppError("That app is not in the library.", code="app_not_found", status=404)
+        canonical_id = str(record.get("id") or app_id)
         with self._lock:
+            self._recover_if_idle_locked()
             duplicate = next(
                 (
                     item
                     for item in self._items
-                    if item.get("app_id") == app_id and item.get("status") in ("waiting", "running")
+                    if item.get("app_id") == canonical_id and item.get("status") in ("waiting", "running")
                 ),
                 None,
             )
@@ -176,7 +184,7 @@ class InstallQueueManager:
             has_active = any(entry.get("status") in ("waiting", "running") for entry in self._items)
             item: dict[str, Any] = {
                 "id": secrets.token_hex(8),
-                "app_id": app_id,
+                "app_id": canonical_id,
                 "app_name": str(record.get("name") or record.get("bundle_name") or "App"),
                 "bundle_name": str(record.get("bundle_name") or ""),
                 "status": "waiting",
@@ -249,7 +257,15 @@ class InstallQueueManager:
                     item_id = str(item["id"])
                     app_id = str(item["app_id"])
                     self._persist_locked()
-                self._run_item(item_id, app_id)
+                try:
+                    self._run_item(item_id, app_id)
+                except Exception:
+                    LOG.error("MacRunner install queue item %s failed with an error.", item_id, exc_info=True)
+                    self._finish(
+                        item_id,
+                        "failed",
+                        "MacRunner could not install the app on the Mac. Check the server console for details.",
+                    )
         except Exception:
             LOG.error("The Mac install queue worker stopped with an error.", exc_info=True)
         finally:
@@ -257,7 +273,7 @@ class InstallQueueManager:
                 if self._thread is threading.current_thread():
                     self._thread = None
 
-    def _set_reason(self, item_id: str, reason: str, *, persist: bool = True) -> None:
+    def _set_reason(self, item_id: str, reason: str) -> None:
         text = str(reason or "").strip()
         if not text:
             return
@@ -269,8 +285,7 @@ class InstallQueueManager:
                 return
             item["reason"] = text[:500]
             item["updated_at"] = now_iso()
-            if persist:
-                self._persist_locked()
+            self._persist_locked()
 
     def _finish(self, item_id: str, status: str, reason: str) -> None:
         with self._lock:

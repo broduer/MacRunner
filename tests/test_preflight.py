@@ -9,7 +9,6 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
