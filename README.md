@@ -147,11 +147,13 @@ Launch waits up to 180 seconds for SSH after the VM starts. It stops early when 
 
 ## Clipboard in the Mac display
 
-Open the display and click **Clipboard** in the display toolbar. Paste a command, password, or license key into the text box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). MacRunner copies the text to the Mac clipboard through SSH, so long text and special characters arrive unchanged. Then press Command+V in macOS.
+Open the display and click **Clipboard** in the display toolbar. Paste a command, password, or license key into the text box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). With SSH, MacRunner copies the text to the Mac clipboard exactly, including long text and special characters. Then press Command+V in macOS.
 
-Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters.
+Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. It clears after SSH copies the text and when you close the panel.
 
-If SSH is not ready or `pbcopy` fails, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. If the text does not paste, wait until SSH is online and try again. The API serves `POST /api/display/clipboard` with `{"text": "..."}`.
+If SSH is not ready or `pbcopy` fails, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. Use SSH for Unicode text. If the text does not paste, wait until SSH is online and try again.
+
+The API serves `POST /api/display/clipboard` with `{"text": "..."}`. The text must not be blank, contain a null character, contain invalid Unicode, or exceed 64,000 characters. The response is `{"ok": true, "characters": N}`.
 
 ## Mac connection preflight
 

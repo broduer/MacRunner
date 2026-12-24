@@ -207,7 +207,9 @@ Use the **Clipboard** button in the display toolbar to send a long command, pass
 3. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac).
 4. Press Command+V in macOS.
 
-MacRunner sends the text over SSH with `pbcopy`, so the Mac must be online in SSH for this path. If SSH is not ready or `pbcopy` fails, MacRunner tries the display clipboard instead. The display clipboard can work on a remote Mac with Screen Sharing. It usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. If the text does not paste, wait until **SSH online** is done in the first-boot guide and click **Send to Mac** again. The API serves `POST /api/display/clipboard` with `{"text": "..."}`.
+The box clears after SSH copies the text and when you close the panel.
+
+MacRunner sends the text over SSH with `pbcopy`, so the Mac must be online in SSH for this path. If SSH is not ready or `pbcopy` fails, MacRunner tries the display clipboard instead. The display clipboard can work on a remote Mac with Screen Sharing, but it replaces characters above Latin-1, such as emoji, with `?`. Use SSH for Unicode text. It usually does not reach the local QEMU VM because macOS in the VM has no VNC clipboard agent. If the text does not paste, wait until **SSH online** is done in the first-boot guide and click **Send to Mac** again. The API serves `POST /api/display/clipboard` with `{"text": "..."}`. The text must not be blank, contain a null character, contain invalid Unicode, or exceed 64,000 characters.
 
 ## 5. Remote Mac (optional secondary mode)
 
@@ -327,7 +329,7 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | macOS installer does not list a disk | In Disk Utility use **View → Show All Devices**, select the QEMU HARDDISK, and erase it as APFS with GUID Partition Map. |
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
-| Text from **Clipboard** does not paste in macOS | Click **Send to Mac** again after SSH is online. In the local VM, the display clipboard path usually does not reach macOS, so SSH is needed. Press Command+V inside macOS. |
+| Text from **Clipboard** does not paste, or has `?` instead of symbols | Click **Send to Mac** again after SSH is online. The display clipboard path usually does not reach the local VM and replaces some special characters with `?`, so use SSH. Press Command+V inside macOS. |
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
