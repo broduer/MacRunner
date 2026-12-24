@@ -27,6 +27,7 @@ from .dmg import dmg_tool_label, find_7zip
 from .firstboot import build_first_boot_state
 from .installer import Installer
 from .installjobs import InstallJobManager
+from .installlogs import InstallLogStore
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
 from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
@@ -155,7 +156,8 @@ class AppContext:
         ensure_dir(self.data_dir / "tmp")
         self.config_store = ConfigStore(self.data_dir)
         self.library = Library(self.data_dir)
-        self.installer = Installer(self.library, self.data_dir)
+        self.install_logs = InstallLogStore(self.data_dir)
+        self.installer = Installer(self.library, self.data_dir, log_store=self.install_logs)
         self.qemu = QemuManager(self.data_dir, self.config_store)
         self.vm_gate = OperationGate(self.data_dir)
         self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu, gate=self.vm_gate)
@@ -384,10 +386,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8")
 
-    def _send_error_json(self, status: int, message: str, code: str = "error", detail: str = "") -> None:
+    def _send_error_json(self, status: int, message: str, code: str = "error", detail: str = "", data: Any = None) -> None:
         payload: dict[str, Any] = {"error": {"code": code, "message": message}}
         if detail:
             payload["error"]["detail"] = detail
+        if isinstance(data, dict) and data:
+            payload["error"]["data"] = data
         self._send_json(status, payload)
 
     def _send_file(self, path: Path, *, cache: str = "no-cache", csp: bool = False) -> None:
@@ -596,7 +600,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             else:
                 raise AppError("Method not allowed.", code="method_not_allowed", status=405)
         except AppError as exc:
-            self._send_error_json(exc.status, exc.message, exc.code, exc.detail)
+            self._send_error_json(exc.status, exc.message, exc.code, exc.detail, data=getattr(exc, "data", None))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:
@@ -662,6 +666,27 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/storage":
                 self._send_json(200, app.storage_payload())
                 return
+            if path == "/api/install/logs":
+                try:
+                    limit = int(query.get("limit", ["20"])[0])
+                except ValueError:
+                    limit = 20
+                logs = app.install_logs.list_logs(limit)
+                for item in logs:
+                    item["export_url"] = f"/api/install/logs/{item['id']}/export"
+                self._send_json(200, {"ok": True, "logs": logs})
+                return
+            match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})/export", path)
+            if match:
+                self._handle_install_log_export(match.group(1))
+                return
+            match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})", path)
+            if match:
+                item = app.install_logs.read(match.group(1))
+                if item is None:
+                    raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
+                self._send_json(200, {"ok": True, **item})
+                return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
@@ -699,6 +724,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/install/commit":
                 self._handle_install_commit()
+                return
+            if path == "/api/install/pkg-guide":
+                body = self._read_json()
+                session_id = body.get("session_id")
+                if not isinstance(session_id, str):
+                    raise AppError("session_id is required.", code="bad_request")
+                result = app.transfers.send_uploaded(session_id, folder="MacRunner", open_after=True)
+                self._send_json(200, {"ok": True, **result})
                 return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})/launch", path)
             if match:
@@ -960,6 +993,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             self._send_json(202, {"ok": True, "job": job})
             return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
+        keep_upload = False
         try:
             if meta["kind"] == "file":
                 result = app.installer.install_path(source, move_source=True)
@@ -973,8 +1007,36 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     target = source
                 result = app.installer.install_path(target, move_source=False)
             self._send_json(200, {"ok": True, **result})
+        except AppError as exc:
+            if exc.code == "pkg_only_dmg":
+                keep_upload = True
+                data = dict(getattr(exc, "data", None) or {})
+                data["session_id"] = session_id
+                log_id = str(getattr(exc, "log_id", "") or "")
+                if log_id:
+                    data["log_id"] = log_id
+                raise AppError(exc.message, code=exc.code, status=exc.status, detail=exc.detail, data=data) from None
+            raise
         finally:
-            app.uploads.discard(session_id)
+            if not keep_upload:
+                app.uploads.discard(session_id)
+
+    def _handle_install_log_export(self, log_id: str) -> None:
+        item = self.app.install_logs.export_path(log_id)
+        if item is None:
+            raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
+        path, filename = item
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise AppError("This install log could not be read.", code="install_log_not_found", status=404) from None
+        ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename).strip() or "macrunner-install.log"
+        self._send_bytes(
+            200,
+            data,
+            "text/plain; charset=utf-8",
+            extra_headers={"Content-Disposition": f'attachment; filename="{ascii_name}"'},
+        )
 
     def _handle_download(self, token: str) -> None:
         app = self.app

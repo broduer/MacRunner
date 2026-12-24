@@ -27,7 +27,7 @@ class AppError(Exception):
     code = "error"
     status = 400
 
-    def __init__(self, message: str, *, code: str | None = None, status: int | None = None, detail: str = ""):
+    def __init__(self, message: str, *, code: str | None = None, status: int | None = None, detail: str = "", data: dict[str, Any] | None = None):
         super().__init__(message)
         self.message = message
         if code is not None:
@@ -35,6 +35,7 @@ class AppError(Exception):
         if status is not None:
             self.status = status
         self.detail = detail
+        self.data = dict(data) if isinstance(data, dict) else {}
 
 
 _PATH_GUARDS: dict[str, threading.Lock] = {}

@@ -245,14 +245,75 @@ def _pick_icon_entry(
     return scanned[0] if scanned else None
 
 
+def _pkg_names_from_paths(paths: list[str], limit: int = 5) -> list[str]:
+    names: list[str] = []
+    for raw in paths:
+        path = str(raw or "").replace("\\", "/")
+        parts = [part for part in path.split("/") if part]
+        if not parts or any(part == "__MACOSX" for part in parts):
+            continue
+        name = parts[-1]
+        if not name.lower().endswith((".pkg", ".mpkg")):
+            continue
+        cleaned = truncate(name, 120)
+        if cleaned not in names:
+            names.append(cleaned)
+        if len(names) >= limit:
+            break
+    return names
+
+
+def _find_pkg_names(root: Path, limit: int = 5) -> list[str]:
+    names: list[str] = []
+    stack: list[tuple[Path, int]] = [(Path(root), 0)]
+    while stack and len(names) < limit:
+        current, depth = stack.pop()
+        if depth > 5:
+            continue
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == "__MACOSX":
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), depth + 1))
+                elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith((".pkg", ".mpkg")):
+                    cleaned = truncate(entry.name, 120)
+                    if cleaned not in names:
+                        names.append(cleaned)
+                        if len(names) >= limit:
+                            break
+            except OSError:
+                continue
+    return sorted(names)
+
+
+def _pkg_only_error(packages: list[str]) -> DmgError:
+    shown = ", ".join(packages[:3]) + ("..." if len(packages) > 3 else "")
+    message = (
+        f"This DMG contains a .pkg installer ({shown}), not an .app bundle. "
+        "MacRunner cannot add .pkg installers to the library on this PC. "
+        "Use the app's ZIP or .app build, or follow the guide to install it inside macOS and add the .app folder."
+    )
+    return DmgError(message, code="pkg_only_dmg", data={"packages": packages})
+
+
 def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInfo:
     entries = _list_dmg_entries(sevenzip, dmg_path)
     entries_by_lower = {str(entry["path"]).lower(): entry for entry in entries}
     bundle_names = bundle_names_from_paths([str(entry["path"]) for entry in entries])
     chosen = choose_bundle_name(bundle_names, dmg_path.stem)
     if not chosen:
+        packages = _pkg_names_from_paths(
+            [str(entry["path"]) for entry in entries if not entry.get("folder") and not entry.get("symlink")]
+        )
+        if packages:
+            raise _pkg_only_error(packages)
         raise DmgError(
-            "No .app bundle was found inside this DMG. Only DMGs that contain an application bundle are supported (not .pkg installers).",
+            "No .app bundle was found inside this DMG. Only DMGs that contain an application bundle are supported.",
             code="no_app_in_dmg",
         )
     try:
@@ -364,8 +425,11 @@ def _inspect_dmg_hdiutil(dmg_path: Path, hdiutil: str) -> BundleInfo:
     try:
         bundles = find_app_bundles(Path(mount_point), max_depth=5)
         if not bundles:
+            packages = _find_pkg_names(Path(mount_point))
+            if packages:
+                raise _pkg_only_error(packages)
             raise DmgError(
-                "No .app bundle was found inside this DMG. Only DMGs that contain an application bundle are supported (not .pkg installers).",
+                "No .app bundle was found inside this DMG. Only DMGs that contain an application bundle are supported.",
                 code="no_app_in_dmg",
             )
         names = [bundle.name for bundle in bundles]

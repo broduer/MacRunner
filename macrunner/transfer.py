@@ -10,7 +10,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .remote import RemoteError
+from .remote import RemoteError, _remote_path_expression, parse_remote_error
 from .util import AppError, atomic_write_json, now_iso, read_json
 
 TOKEN_RE = re.compile(r"^[a-f0-9]{24}$")
@@ -70,7 +70,7 @@ class TransferManager:
             raise
         return {"ok": True, **result}
 
-    def send_uploaded(self, session_id: str, folder: str = "MacRunner") -> dict[str, Any]:
+    def send_uploaded(self, session_id: str, folder: str = "MacRunner", *, open_after: bool = False) -> dict[str, Any]:
         self.runtime.require_online()
         meta, source, _directory = self.uploads.prepare_commit(session_id)
         if meta.get("kind") != "file":
@@ -78,6 +78,12 @@ class TransferManager:
         host = self.runtime.get_host()
         try:
             result = host.send_file(source, folder=folder)
+            if open_after:
+                remote_path = str(result.get("remote_path") or f"~/{result.get('folder') or folder}/{result.get('filename') or source.name}")
+                opened = host.run(f"open {_remote_path_expression(remote_path)}", timeout=60)
+                if not opened.ok:
+                    raise RemoteError(parse_remote_error(opened))
+                result = {**result, "opened": True}
         except RemoteError:
             self.runtime.invalidate()
             raise

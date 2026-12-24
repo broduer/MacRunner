@@ -117,6 +117,25 @@ Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to
 
 Uploads are resumable and can be canceled. After upload, MacRunner reads the app as a background job with live progress in the install dialog.
 
+### `.pkg`-only DMGs
+
+Some DMGs contain only a `.pkg` installer and no `.app` bundle. MacRunner cannot unpack a `.pkg` on Windows, so it stops with a guide instead of a general error:
+
+1. In the install dialog, click **Copy DMG to Mac and open**. MacRunner uploads the DMG you already sent to `~/MacRunner/` and opens it inside macOS. In the VM, open **Open display** first.
+2. Run the `.pkg` installer in the macOS display.
+3. Copy the installed app from `/Applications` on the Mac to this PC, then drop the `.app` folder into **Install an app**.
+
+If the vendor offers a ZIP or `.app` build, use that instead; it installs in one step. The uploaded DMG is kept so you can retry the guide without uploading it again.
+
+### Install logs
+
+Every install attempt is saved as a plain-text log under `<data folder>/logs/installs/`. MacRunner keeps the newest 100 logs and limits each log to 512 KB; a cut log ends with a truncation note. A log records the source name, steps, final status, app name, and error code or message. It does not contain uploaded file contents, passwords, or SSH keys.
+
+- In the **Install an app** dialog, **Saved install logs** lists recent attempts. Click **Export install log** to download one, or use the link on a failed job.
+- `macrunner logs [--limit N] [--json]` lists saved logs.
+- `macrunner logs --export <id|latest> [-o FILE|-]` exports one log. Without `-o`, it writes `<filename>` in the current folder; `-o -` prints it.
+- The API also serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`.
+
 ## Command line
 
 ```
@@ -133,6 +152,8 @@ python -m macrunner vm disk-check [--json]
 python -m macrunner vm disk-compact [--json]
 python -m macrunner vm disk-resize <size-gb> [--json]
 python -m macrunner install <path> [--json]
+python -m macrunner logs [--limit N] [--json]
+python -m macrunner logs --export <id|latest> [-o FILE|-]
 python -m macrunner list [--json]
 python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
@@ -208,7 +229,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

@@ -94,6 +94,7 @@ const state = {
   qemuCommand: null,
   qemuLog: null,
   install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
+  installLogs: [],
   modal: null,
   lastFocus: null,
   pollFailures: 0,
@@ -3859,6 +3860,25 @@ async function collectDropJobs(dataTransfer) {
   return jobsFromFileList(dataTransfer.files);
 }
 
+function installLogsHtml() {
+  const logs = Array.isArray(state.installLogs) ? state.installLogs.slice(0, 6) : [];
+  if (!logs.length) return "";
+  const rows = logs.map((log) => {
+    const status = log.status === "done" ? "Installed" : log.status === "error" ? "Failed" : "Running";
+    const when = log.started_at ? fmtDateTime(log.started_at) : "";
+    const detail = [status, when, log.app_name || log.error_message].filter(Boolean).join(" · ");
+    const id = String(log.id || "");
+    return `<div class="install-log-row">
+      <div class="install-log-copy"><strong>${esc(log.source_name || "Install")}</strong><span>${esc(detail)}</span></div>
+      <a class="btn btn-ghost btn-sm" href="/api/install/logs/${encodeURIComponent(id)}/export" download>${icon("download")}Export</a>
+    </div>`;
+  }).join("");
+  return `<div class="install-logs" data-install-logs>
+    <div class="install-logs-head"><strong>Saved install logs</strong><span>Export a log to keep or share it</span></div>
+    ${rows}
+  </div>`;
+}
+
 function installModalBody() {
   const jobs = state.install.jobs;
   if (!jobs.length) {
@@ -3872,9 +3892,10 @@ function installModalBody() {
           <button class="btn btn-ghost" type="button" data-action="browse-folder">${icon("folder")}Choose .app folder</button>
         </div>
       </div>
-      <p class="install-hint">DMG files with an .app bundle install with the best fidelity. ZIP archives and .app folders also work. You can drop several files at once; they install one after another.</p>`;
+      <p class="install-hint">DMG files with an .app bundle install with the best fidelity. ZIP archives and .app folders also work. You can drop several files at once; they install one after another.</p>
+      ${installLogsHtml()}`;
   }
-  return `<div class="job-list">${jobs.map(jobRowHtml).join("")}</div>`;
+  return `<div class="job-list">${jobs.map(jobRowHtml).join("")}</div>${installLogsHtml()}`;
 }
 
 function installModalFooter() {
@@ -3896,6 +3917,43 @@ function installModalFooter() {
     <button class="btn btn-primary" type="button" data-action="close-modal">Done</button>`;
 }
 
+function pkgGuideHtml(job) {
+  if (!job || job.errorCode !== "pkg_only_dmg") return "";
+  const guide = job.guide || {};
+  const packages = Array.isArray(guide.packages) ? guide.packages.filter(Boolean) : [];
+  const packageText = packages.length
+    ? `This DMG contains a .pkg installer: ${packages.join(", ")}.`
+    : "This DMG contains a .pkg installer, not an .app bundle.";
+  const sessionId = job.sessionId || guide.session_id || "";
+  const busy = Boolean(job.guideBusy);
+  const sent = Boolean(job.guideSent);
+  const status = sent
+    ? `<div class="pkg-guide-status is-ok">${icon("check", "icon-sm")}<span>The DMG is on the Mac in ~/MacRunner and was opened. Run the .pkg in the Mac display, then copy the installed app to this PC and drop the .app folder here.</span></div>`
+    : job.guideError
+      ? `<div class="pkg-guide-status is-error" role="alert">${icon("alert", "icon-sm")}<span>${esc(job.guideError)}</span></div>`
+      : "";
+  const sendButton = sessionId && !sent
+    ? `<button class="btn btn-primary btn-sm" type="button" data-action="pkg-send-to-mac" data-job-id="${esc(job.id)}" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Copying to the Mac…` : `${icon("upload")}Copy DMG to Mac and open`}</button>`
+    : "";
+  const hint = !sessionId && !sent
+    ? `<p class="pkg-guide-hint">Choose the DMG again to use the copy step. The saved install log still has the details.</p>`
+    : "";
+  return `<div class="pkg-guide" data-pkg-guide>
+    <div class="pkg-guide-head">${icon("info", "icon-sm")}<div><strong>Install this app inside macOS</strong><span>${esc(packageText)} MacRunner cannot add a .pkg installer to the library on this PC.</span></div></div>
+    <ol class="pkg-guide-steps">
+      <li><strong>Use a ZIP or .app build</strong if the app maker offers one. Drop it in this window instead.</li>
+      <li><strong>Copy this DMG to the Mac and open it.</strong> Use the button below, then run the .pkg installer in the Mac display.</li>
+      <li><strong>Add the installed app.</strong> Copy the app from <code>/Applications</code> on the Mac to this PC, then drop the <code>.app</code> folder here.</li>
+    </ol>
+    ${hint}
+    <div class="pkg-guide-actions">
+      ${sendButton}
+      <button class="btn btn-ghost btn-sm" type="button" data-action="pkg-open-display">${icon("desktop")}Open display</button>
+    </div>
+    ${status}
+  </div>`;
+}
+
 function jobRowHtml(job) {
   const sizeText = job.kind === "folder" ? `${fmtBytes(job.size)} · ${job.entries.length} files` : fmtBytes(job.size);
   if (job.status === "done" && job.app) {
@@ -3910,6 +3968,7 @@ function jobRowHtml(job) {
           <button class="btn btn-primary btn-sm" type="button" data-action="launch-from-job" data-app-id="${esc(job.app.id)}" ${state.install.running ? "disabled" : ""}>${icon("play")}Launch</button>
         </div>
         ${warning}
+        ${job.logId ? `<div class="job-log-link"><a class="btn btn-ghost btn-sm" href="/api/install/logs/${encodeURIComponent(job.logId)}/export" download>${icon("download")}Export install log</a></div>` : ""}
       </div>`;
   }
   if (job.status === "error") {
@@ -3917,6 +3976,8 @@ function jobRowHtml(job) {
       <div class="job-row is-error">
         <div class="job-top"><span class="job-status-icon">${icon("x")}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
         <div class="job-error">${esc(job.error || "The app could not be installed.")}</div>
+        ${pkgGuideHtml(job)}
+        ${job.logId ? `<div class="job-log-link"><a class="btn btn-ghost btn-sm" href="/api/install/logs/${encodeURIComponent(job.logId)}/export" download>${icon("download")}Export install log</a></div>` : ""}
       </div>`;
   }
   if (job.status === "canceled") {
@@ -3971,10 +4032,49 @@ function scheduleInstallModalUpdate() {
   }, 90);
 }
 
+async function loadInstallLogs() {
+  try {
+    const data = await api("/api/install/logs?limit=8");
+    state.installLogs = Array.isArray(data.logs) ? data.logs : [];
+  } catch {
+    // Keep the previous log list if the server is busy.
+  }
+  if (state.modal?.type === "install") renderInstallModal();
+}
+
 function openInstallModal() {
   if (state.install.running) return;
   state.install = { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false };
   openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
+  loadInstallLogs();
+}
+
+async function sendPkgToMac(jobId) {
+  const job = (state.install.jobs || []).find((item) => item.id === jobId);
+  if (!job || job.guideBusy || job.guideSent) return;
+  const sessionId = job.sessionId || job.guide?.session_id || "";
+  if (!sessionId) {
+    toast("Choose the DMG again, then use this step.", "warn");
+    return;
+  }
+  job.guideBusy = true;
+  job.guideError = "";
+  renderInstallModal();
+  try {
+    const result = await api("/api/install/pkg-guide", { method: "POST", json: { session_id: sessionId } });
+    job.sessionId = null;
+    job.guide = { ...(job.guide || {}), session_id: "" };
+    job.guideSent = true;
+    job.guideError = "";
+    job.guideStatus = result.opened ? "opened" : "sent";
+    toast("The DMG is on the Mac. Run the .pkg in the Mac display.", "success", 6000);
+  } catch (error) {
+    job.guideError = error.message || "MacRunner could not copy the DMG to the Mac.";
+    showError(error, "The DMG could not be copied to the Mac.");
+  } finally {
+    job.guideBusy = false;
+    renderInstallModal();
+  }
 }
 
 function uploadError(message, code = "upload_failed", status = 0, uploaded = null) {
@@ -4086,6 +4186,8 @@ async function runInstallJob(job) {
   job.statusText = "Preparing upload…";
   job.progress = 0;
   job.error = "";
+  job.errorCode = "";
+  job.logId = job.logId || "";
   state.install.cancelRequested = false;
   state.install.cancellable = true;
   renderInstallModal();
@@ -4162,13 +4264,17 @@ async function runInstallJob(job) {
     }
     if (!info || info.status !== "done") {
       const failure = info?.error;
-      throw uploadError(failure?.message || "The app could not be installed.", failure?.code || "install_failed");
+      const error = uploadError(failure?.message || "The app could not be installed.", failure?.code || "install_failed");
+      error.data = failure?.data || null;
+      error.logId = info?.log_id || failure?.log_id || "";
+      throw error;
     }
     job.status = "done";
     job.progress = 1;
     job.statusText = "Installed";
     job.app = info.app;
     job.warnings = info.warnings || [];
+    job.logId = info.log_id || info.logId || "";
     job.sessionId = null;
     await refreshOverview({ silent: true });
     loadDoctor({ quiet: true });
@@ -4188,7 +4294,13 @@ async function runInstallJob(job) {
       job.statusText = "Not installed";
       job.error = error.message || "The app could not be installed.";
       job.progress = 0;
-      if (job.sessionId) {
+      job.errorCode = error.code || "install_failed";
+      job.logId = error.logId || job.logId || "";
+      if (job.errorCode === "pkg_only_dmg") {
+        job.guide = { ...(error.data || {}) };
+        if (!job.guide.session_id && job.sessionId) job.guide.session_id = job.sessionId;
+        job.sessionId = job.guide.session_id || job.sessionId || null;
+      } else if (job.sessionId) {
         try { await api(`/api/install/upload/${job.sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
         job.sessionId = null;
       }
@@ -4267,6 +4379,7 @@ async function startInstallJobs(jobs) {
   }
   state.install.running = false;
   renderInstallModal();
+  loadInstallLogs();
   await refreshOverview({ silent: true });
   refreshAppsAfterInstall();
 }
@@ -4446,6 +4559,13 @@ async function handleDocumentClick(event) {
       break;
     case "cancel-install":
       cancelInstallUpload();
+      break;
+    case "pkg-send-to-mac":
+      sendPkgToMac(actionEl.dataset.jobId);
+      break;
+    case "pkg-open-display":
+      closeModal({ force: true });
+      connectVNC();
       break;
     case "refresh-disk":
       loadDisk();

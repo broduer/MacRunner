@@ -174,6 +174,25 @@ macrunner receive ~/Documents/report.pdf -o report.pdf
 
 MacRunner also checks an app's minimum macOS version before launch. If the connected Mac has an older macOS version, launch stops and tells you which version the app needs.
 
+### `.pkg`-only DMGs
+
+Some DMGs contain only a `.pkg` installer and no `.app` bundle. MacRunner cannot unpack a `.pkg` on Windows. When it finds only a `.pkg` in a DMG, it shows a guide in the **Install an app** dialog:
+
+1. Click **Copy DMG to Mac and open**. MacRunner uploads the DMG to `~/MacRunner/` on the Mac and opens it. In the local VM, click **Open display** to see the macOS desktop.
+2. Run the `.pkg` installer in the macOS display.
+3. Copy the installed app from `/Applications` on the Mac to this PC, then drop the `.app` folder into **Install an app**.
+
+A ZIP or `.app` build from the vendor installs in one step when one is available. The uploaded DMG stays in its upload session so the guide can be retried without sending the file again. On the command line, `macrunner install` prints the same steps and a hint to export the install log.
+
+### Install logs
+
+Each install attempt writes a persistent plain-text log to `<data folder>/logs/installs/`, next to a small `.json` metadata file. MacRunner keeps the newest 100 logs and limits each log to 512 KB; extra lines are dropped and the log ends with a truncation note. The log records the source name, each install step, the final status, the installed app, and the error code and message on failure. It never contains uploaded file contents, proxy passwords, SSH private keys, or the Apple OSK.
+
+- In the **Install an app** dialog, **Saved install logs** lists recent attempts with **Export install log** links. Failed jobs also show an export link.
+- `macrunner logs [--limit N] [--json]` lists saved logs, newest first.
+- `macrunner logs --export <id|latest> [-o FILE|-]` writes one log to `FILE`, or to the current folder if `-o` is omitted. Use `-o -` to print it.
+- The API serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`; the export response is a `.log` download.
+
 ## 6. VM disk backups
 
 Use **VM disk backups** on the Runtime page, or the command line, to save a copy of the macOS disk before you update macOS or make a major change:
@@ -230,6 +249,8 @@ Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. Ma
 | Stop VM waits, then says macOS did not shut down in time | macOS did not answer the clean shutdown request within the timeout, so MacRunner forced the VM to stop. Save your work before you stop, or confirm the shutdown dialog in the display. Use `macrunner vm stop --timeout SECONDS` to change the wait. |
 | Browser does not open the app | Run `macrunner serve` in a terminal to print and open the full access link for the running server. Do not omit the `?key=...` part. If port 3000 is busy, run `macrunner serve --port 3001`. |
 | Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. You can also delete `%LOCALAPPDATA%\MacRunner\tools\7zip` to make setup download 7-Zip again. |
+| A DMG contains only a `.pkg` installer | Follow the guide in the install dialog: click **Copy DMG to Mac and open**, run the `.pkg` in the macOS display, then move the installed `.app` from `/Applications` to this PC and drop it into **Install an app**. A ZIP or `.app` build from the vendor is faster when available. |
+| Need details about a failed install | Open **Saved install logs** in the **Install an app** dialog, or run `macrunner logs --export latest -o -` and read the saved steps and error code. |
 
 The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.
 
@@ -276,4 +297,7 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
     qemu\                QEMU for Windows
     cache\               downloaded archives (reused by setup)
   logs\                  app and QEMU logs
+    installs\            saved install logs (newest 100, 512 KB each)
+      <id>.log           plain-text install log (export this file)
+      <id>.json          log metadata (source, status, app, error)
 ```

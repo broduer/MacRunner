@@ -47,6 +47,7 @@ class InstallJobManager:
             "error": job.get("error"),
             "app": job.get("app"),
             "warnings": list(job.get("warnings") or []),
+            "log_id": job.get("log_id", ""),
         }
 
     def _prune_locked(self) -> None:
@@ -80,6 +81,7 @@ class InstallJobManager:
             "error": None,
             "app": None,
             "warnings": [],
+            "log_id": "",
             "_finished_ts": None,
         }
         with self._lock:
@@ -148,6 +150,7 @@ class InstallJobManager:
                 job["message"] = text[:300]
                 job["updated_at"] = now_iso()
 
+        keep_upload = False
         try:
             result = self.installer.install_path(
                 target,
@@ -159,6 +162,7 @@ class InstallJobManager:
             if not isinstance(app, dict):
                 raise AppError("MacRunner could not read the installed app details.", code="install_failed")
             self.uploads.discard(session_id)
+            log_id = str(result.get("log_id") or "") if isinstance(result, dict) else ""
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job is not None:
@@ -170,13 +174,26 @@ class InstallJobManager:
                             "message": "Installed",
                             "app": app,
                             "warnings": list(result.get("warnings") or []),
+                            "log_id": log_id,
                             "finished_at": now_iso(),
                             "updated_at": now_iso(),
                             "_finished_ts": time.time(),
                         }
                     )
         except AppError as exc:
-            self.uploads.discard(session_id)
+            keep_upload = exc.code == "pkg_only_dmg"
+            if not keep_upload:
+                self.uploads.discard(session_id)
+            error: dict[str, Any] = {"code": exc.code, "message": exc.message, "status": exc.status}
+            data = getattr(exc, "data", None)
+            data = dict(data) if isinstance(data, dict) else {}
+            if keep_upload:
+                data["session_id"] = session_id
+            if data:
+                error["data"] = data
+            log_id = str(getattr(exc, "log_id", "") or "")
+            if log_id:
+                error["log_id"] = log_id
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job is not None:
@@ -185,7 +202,8 @@ class InstallJobManager:
                             "status": "error",
                             "phase": "error",
                             "message": "Not installed",
-                            "error": {"code": exc.code, "message": exc.message, "status": exc.status},
+                            "error": error,
+                            "log_id": log_id,
                             "finished_at": now_iso(),
                             "updated_at": now_iso(),
                             "_finished_ts": time.time(),
@@ -208,7 +226,8 @@ class InstallJobManager:
                         }
                     )
         finally:
-            self.uploads.discard(session_id)
+            if not keep_upload:
+                self.uploads.discard(session_id)
 
     def status(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:

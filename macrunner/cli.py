@@ -31,11 +31,22 @@ from .sshkey import ensure_ssh_key
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
-COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "cleanup", "version")
+COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "send", "receive", "cleanup", "logs", "version")
 
 
 def _print_error(message: str) -> None:
     print(f"Error: {message}", file=sys.stderr)
+
+
+def _print_pkg_only_guide(data: Any) -> None:
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if isinstance(packages, list) and packages:
+        print("  Installer package: " + ", ".join(str(item) for item in packages[:5]), file=sys.stderr)
+    print("  Next steps:", file=sys.stderr)
+    print("  1. Use a ZIP or .app build from the app maker if one is available, then run macrunner install on it.", file=sys.stderr)
+    print("  2. Or copy the DMG to the Mac: macrunner send <path-to-DMG> --folder MacRunner", file=sys.stderr)
+    print("  3. Open the Mac display, open the DMG in Finder, and run the .pkg installer inside macOS.", file=sys.stderr)
+    print("  4. Copy the installed app from /Applications on the Mac to this PC, then run: macrunner install <App.app>", file=sys.stderr)
 
 
 def _stop_timeout(value: str) -> float:
@@ -208,10 +219,56 @@ def cmd_install(args: argparse.Namespace) -> int:
     print(f"  Minimum macOS: {app.get('min_macos') or 'not declared'}")
     print(f"  Size: {format_bytes(app.get('size_bytes'))}")
     print(f"  Library folder: {context.library.app_dir(app['id'])}")
+    log_id = result.get("log_id")
+    if log_id:
+        print(f"  Install log: {log_id} (export: macrunner logs --export {log_id} -o install.log)")
     if result["warnings"]:
         print("Warnings:")
         for warning in result["warnings"]:
             print(f"  - {warning}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    context = _context()
+    if args.output and not args.export:
+        raise AppError("Use --output with --export.", code="bad_request")
+    if args.export:
+        log_id = args.export
+        if log_id == "latest":
+            logs = context.install_logs.list_logs(1)
+            if not logs:
+                raise AppError("No install logs are saved yet.", code="install_log_not_found", status=404)
+            log_id = str(logs[0]["id"])
+        item = context.install_logs.export_path(log_id)
+        if item is None:
+            raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
+        source, filename = item
+        if args.output == "-":
+            print(source.read_text(encoding="utf-8", errors="replace"), end="")
+            return 0
+        target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
+        try:
+            context.install_logs.export_to(log_id, target)
+        except OSError as exc:
+            raise AppError(f"MacRunner could not write the install log: {exc}", code="export_failed") from None
+        print(f"Exported install log to {target}")
+        return 0
+    logs = context.install_logs.list_logs(args.limit)
+    if args.json:
+        print(json.dumps({"logs": logs}, indent=2, ensure_ascii=False))
+        return 0
+    if not logs:
+        print("No install logs yet. Run: macrunner install <file.dmg>")
+        return 0
+    print(f"{'ID':<16}  {'Status':<7}  {'Started':<19}  {'Source':<30}  Details")
+    for item in logs:
+        started = str(item.get("started_at") or "")[:19].replace("T", " ")
+        status = str(item.get("status") or "")
+        source = str(item.get("source_name") or "")[:30]
+        details = str(item.get("app_name") or item.get("error_message") or "")
+        print(f"{item.get('id', ''):<16}  {status:<7}  {started:<19}  {source:<30}  {details}")
+    print("Export one: macrunner logs --export <id|latest> [-o FILE]")
     return 0
 
 
@@ -762,6 +819,13 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--json", action="store_true", help="Print the result as JSON")
     install.set_defaults(func=cmd_install)
 
+    logs_cmd = sub.add_parser("logs", help="List or export saved install logs")
+    logs_cmd.add_argument("--limit", type=int, default=20, help="Number of recent logs to show")
+    logs_cmd.add_argument("--json", action="store_true", help="Print the log list as JSON")
+    logs_cmd.add_argument("--export", metavar="ID", help="Export one log id or 'latest'")
+    logs_cmd.add_argument("-o", "--output", metavar="FILE", help="Output file for --export, or - for stdout")
+    logs_cmd.set_defaults(func=cmd_logs)
+
     list_cmd = sub.add_parser("list", help="List installed apps")
     list_cmd.add_argument("--json", action="store_true", help="Print JSON")
     list_cmd.set_defaults(func=cmd_list)
@@ -891,6 +955,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args) or 0)
     except AppError as exc:
         _print_error(exc.message)
+        if exc.code == "pkg_only_dmg":
+            _print_pkg_only_guide(getattr(exc, "data", None))
+        log_id = getattr(exc, "log_id", "")
+        if log_id:
+            print(f"  Install log: {log_id}. Export with: macrunner logs --export {log_id} -o install.log", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("", file=sys.stderr)

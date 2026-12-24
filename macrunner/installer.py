@@ -19,6 +19,7 @@ from .archive import (
 )
 from .bundle import BundleError, BundleInfo, inspect_bundle
 from .dmg import DmgError, inspect_dmg
+from .installlogs import InstallLogStore
 from .library import Library
 from .util import AppError, now_iso
 
@@ -31,11 +32,12 @@ class InstallError(AppError):
 
 
 class Installer:
-    def __init__(self, library: Library, data_dir: Path):
+    def __init__(self, library: Library, data_dir: Path, log_store: InstallLogStore | None = None):
         self.library = library
         self.data_dir = Path(data_dir)
         self.tmp_root = self.data_dir / "tmp"
         self.tmp_root.mkdir(parents=True, exist_ok=True)
+        self.logs = log_store if log_store is not None else InstallLogStore(self.data_dir)
 
     def install_path(
         self,
@@ -46,6 +48,37 @@ class Installer:
         progress: ProgressFn = None,
     ) -> dict[str, Any]:
         path = Path(path)
+        source_name = path.name or "Install"
+        kind = "folder" if path.is_dir() else (path.suffix.lower().lstrip(".") or "file")
+        log_id = self.logs.start(source_name=source_name, kind=kind)
+        self.logs.append(log_id, "Starting install")
+
+        def write_log(message: str) -> None:
+            self.logs.append(log_id, message)
+            if log:
+                log(message)
+
+        try:
+            result = self._install_path(path, move_source=move_source, log=write_log, progress=progress)
+            self.logs.finish(log_id, status="done", app=result.get("app"))
+            result["log_id"] = log_id
+            return result
+        except AppError as exc:
+            self.logs.finish(log_id, status="error", error_code=exc.code, error_message=exc.message)
+            exc.log_id = log_id  # type: ignore[attr-defined]
+            raise
+        except Exception as exc:
+            self.logs.finish(log_id, status="error", error_code="install_failed", error_message=str(exc) or "Unexpected error")
+            raise
+
+    def _install_path(
+        self,
+        path: Path,
+        *,
+        move_source: bool,
+        log: LogFn = None,
+        progress: ProgressFn = None,
+    ) -> dict[str, Any]:
         if not path.exists():
             raise InstallError("The selected file or folder does not exist.")
         self._progress(progress, 0.05, "Checking the uploaded app…")
@@ -154,7 +187,11 @@ class Installer:
         try:
             try:
                 info, extractor = inspect_dmg(path, workdir=inspect_dir, data_dir=self.data_dir)
-            except DmgError:
+            except DmgError as exc:
+                if exc.code == "pkg_only_dmg":
+                    data = dict(getattr(exc, "data", None) or {})
+                    data.update({"source_name": path.name, "source_size": path.stat().st_size})
+                    raise InstallError(exc.message, code="pkg_only_dmg", status=exc.status, data=data) from None
                 raise
             except BundleError as exc:
                 raise InstallError(exc.message, code=exc.code) from None

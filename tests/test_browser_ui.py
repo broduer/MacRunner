@@ -13,8 +13,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from macrunner.installer import InstallError
 from macrunner.provision import (
     DEFAULT_DISK_GB,
     DEFAULT_MACOS_VERSION,
@@ -519,6 +521,100 @@ class BrowserScreenTests(BrowserTestBase):
         _wait_until(
             lambda: self.fake_vnc.snapshot()["active_connections"] == 0,
             label="fake VNC client close after reconnect",
+        )
+        self.assert_clean_console()
+
+
+class BrowserPkgGuideAndLogsTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+        self.seed_log_id = self.app.install_logs.start(source_name="Earlier.dmg", kind="dmg")
+        self.app.install_logs.append(self.seed_log_id, "Reading Earlier.dmg")
+        self.app.install_logs.finish(
+            self.seed_log_id,
+            status="error",
+            error_code="bad_app",
+            error_message="Earlier failure",
+        )
+        self.host_calls: list[tuple[str, str, str]] = []
+
+        def fake_install(target, move_source=False, log=None, progress=None):
+            name = Path(target).name
+            log_id = self.app.install_logs.start(source_name=name, kind="dmg")
+            self.app.install_logs.append(log_id, f"Reading {name}")
+            self.app.install_logs.finish(
+                log_id,
+                status="error",
+                error_code="pkg_only_dmg",
+                error_message="This DMG contains a .pkg installer (Install Demo.pkg), not an .app bundle.",
+            )
+            error = InstallError(
+                "This DMG contains a .pkg installer (Install Demo.pkg), not an .app bundle. "
+                "MacRunner cannot add .pkg installers to the library on this PC.",
+                code="pkg_only_dmg",
+                data={"packages": ["Install Demo.pkg"], "source_name": name},
+            )
+            error.log_id = log_id
+            raise error
+
+        self.app.installer.install_path = fake_install
+        self.app.runtime.require_online = lambda *args, **kwargs: {"online": True}
+
+        def send_file(source, folder="MacRunner"):
+            path = Path(source)
+            self.host_calls.append(("send", path.name, folder))
+            return {
+                "filename": path.name,
+                "folder": folder,
+                "remote_path": f"~/{folder}/{path.name}",
+                "size_bytes": path.stat().st_size,
+            }
+
+        def run(script, timeout=120):
+            self.host_calls.append(("run", str(script), ""))
+            return SimpleNamespace(ok=True, returncode=0, stdout="", stderr="")
+
+        self.app.runtime.get_host = lambda *args, **kwargs: SimpleNamespace(send_file=send_file, run=run)
+
+    def test_pkg_only_dmg_shows_guide_logs_and_sends_dmg_to_mac(self):
+        self.open_app()
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        self.page.wait_for_selector("[data-install-logs]")
+        self.assertIn("Earlier.dmg", self.page.locator("[data-install-logs]").inner_text())
+        seed_export = self.page.locator(f'a[href="/api/install/logs/{self.seed_log_id}/export"]')
+        self.assertEqual(seed_export.count(), 1)
+        self.assertTrue(seed_export.get_attribute("download") is not None)
+
+        dmg = self.data_dir / "Install Demo.dmg"
+        dmg.write_bytes(b"dmg-bytes")
+        self.page.set_input_files("#file-input", str(dmg))
+        self.page.wait_for_selector("[data-pkg-guide]", timeout=10000)
+        guide_text = self.page.locator("[data-pkg-guide]").inner_text()
+        self.assertIn("Install Demo.pkg", guide_text)
+        self.assertIn("Install this app inside macOS", guide_text)
+        self.assertIn("Use a ZIP or .app build", guide_text)
+        self.assertIn("Open display", guide_text)
+        send_button = self.page.locator('[data-action="pkg-send-to-mac"]')
+        self.assertEqual(send_button.count(), 1)
+        self.assertIn("Copy DMG to Mac and open", send_button.inner_text())
+        job_export = self.page.locator('#modal-body a[href*="/api/install/logs/"][download]')
+        self.assertGreaterEqual(job_export.count(), 2)
+
+        send_button.click()
+        self.page.wait_for_selector("[data-pkg-guide] .pkg-guide-status.is-ok", timeout=10000)
+        status_text = self.page.locator("[data-pkg-guide] .pkg-guide-status.is-ok").inner_text()
+        self.assertIn("The DMG is on the Mac", status_text)
+        self.assertEqual(self.page.locator('[data-action="pkg-send-to-mac"]').count(), 0)
+        self.assertIn("The DMG is on the Mac", self.page.locator("#toast-root").inner_text())
+        self.assertIn(("send", "Install Demo.dmg", "MacRunner"), self.host_calls)
+        self.assertTrue(any(kind == "run" and "open " in text for kind, text, _ in self.host_calls))
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-install-logs]')?.textContent.includes('Install Demo.dmg')"
         )
         self.assert_clean_console()
 
