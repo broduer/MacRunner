@@ -2,6 +2,23 @@
 
 This file records checks that ran on real hardware. It does not replace the automated test suite.
 
+## Windows sign-in and tray checks
+
+The automated tests use a fake Windows sign-in list and a fake tray object. They do not show a real Win32 tray icon or change a real Run key. Run this checklist on a real Windows PC and record the result and date at the end.
+
+- [ ] **Sign-in item:** in **Runtime → Windows sign-in and tray**, turn on **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MacRunner`. Confirm the value points to the install folder, uses `pythonw.exe`, and includes `--tray --no-browser`. Confirm the tray icon appears as soon as you save. If it does not, restart MacRunner and confirm again.
+- [ ] **Sign-in start:** turn on **Start the VM when MacRunner opens** and **Connect the display automatically** in local VM mode. Save, sign out of Windows, and sign in again. Confirm no browser window opens by itself, the MacRunner tray icon appears, and the VM starts. If Explorer is not ready yet, confirm the tray icon appears after the desktop loads.
+- [ ] **Tray open and browser close:** click or double-click the tray icon (or right-click and choose **Open MacRunner**). Confirm only one browser tab opens with the access link, Overview loads, and the display connects when auto-connect is on. Close the browser. Confirm the tray icon stays, the server still answers, and the VM keeps running. Open MacRunner again from the tray.
+- [ ] **Tray exit:** right-click the tray icon and choose **Exit MacRunner**. Confirm the tray icon disappears, the server stops, and the VM stops cleanly when **Stop the VM when MacRunner exits** is on. Repeat with that option off and confirm the VM keeps running.
+- [ ] **Turn off and uninstall:** turn the setting off and save. Confirm the tray icon disappears as soon as you save and the `MacRunner` value is gone from the Run key. Restart MacRunner and confirm no tray icon appears. Install again, turn the setting on, run the uninstaller, and confirm the `MacRunner` Run value is removed.
+- [ ] **Command line:** run `macrunner serve --tray --no-browser`. Confirm the tray icon appears and no browser opens. On a non-Windows PC, confirm `--tray` exits with a Windows-only error and the sign-in checkbox is disabled.
+
+### Windows sign-in and tray result record
+
+| Date | Tester | Windows version | Result (pass / fail) | Notes |
+| --- | --- | --- | --- | --- |
+|  |  |  |  |  |
+
 ## Real Mac and Screen Sharing clipboard checks
 
 The automated tests use a fake SSH host, fake `pbcopy` and `pbpaste` commands, and a fake VNC server. Run this checklist on a real Mac in remote Mac mode and through Screen Sharing. Record the date and result in the table at the end.

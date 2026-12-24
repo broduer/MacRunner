@@ -106,17 +106,20 @@ The **First-boot guide** on the Runtime page is a live five-step flow: VM files 
 
 **Stop VM** (or `macrunner vm stop`) first asks macOS to shut down cleanly with an ACPI power-button event. MacRunner waits up to 30 seconds for macOS and QEMU to exit. If the VM does not exit in time, MacRunner sends QEMU a quit command, waits up to 3 seconds, and then force-kills QEMU if needed. The forced fallback can add a few more seconds for QEMU control connection timeouts and process exit, so a full stop can take about 40 seconds. macOS can show a confirmation dialog or ignore the request while an installer or app is busy; the timeout then ends the wait. Use `macrunner vm stop --timeout SECONDS` (0 to 300) to change the clean-shutdown wait. `--timeout 0` sends the shutdown request and forces the VM to stop at once if it does not exit immediately. A forced stop can lose unsaved work inside macOS, so save your work first.
 
-## Daily-use VM settings
+## Daily-use settings
 
-In **Runtime → On this PC → Daily use**, you can set three options for the local macOS VM. All three are off by default:
+In **Runtime**, the **Daily use** card has three options for the local macOS VM. The **Windows sign-in and tray** card has one option. All four are off by default:
 
 | Setting | Config key | What it does |
 | --- | --- | --- |
 | Start the VM when MacRunner opens | `runtime.auto_start_vm` | When the MacRunner server starts, it starts the local macOS VM if the VM files are ready. If starting fails, MacRunner stays open and prints a warning. |
 | Connect the display automatically | `runtime.auto_connect_display` | When the local VM is running, the MacRunner page opens the display and switches to Overview once. If you disconnect by hand, it stays disconnected. Starting the VM again connects the display again. |
-| Stop the VM when MacRunner exits | `runtime.stop_vm_on_exit` | When the MacRunner server stops with Ctrl+C or a normal stop signal, it asks macOS to shut down cleanly and waits up to the usual timeout before forcing the VM to stop. |
+| Stop the VM when MacRunner exits | `runtime.stop_vm_on_exit` | When the MacRunner server stops with Ctrl+C, the tray **Exit MacRunner** item, or a normal stop signal, it asks macOS to shut down cleanly and waits up to the usual timeout before forcing the VM to stop. |
+| Start MacRunner at Windows sign-in and keep it in the tray | `runtime.start_at_sign_in` | Adds a `MacRunner` value to the current user's Windows `Run` key. At sign-in, MacRunner starts without a browser window and shows a tray icon. The tray menu opens MacRunner or exits cleanly. Open MacRunner from the tray when you want the page; the display connects automatically when that option is on. Closing the browser does not stop MacRunner or the VM. Turn the setting off to remove the sign-in value. |
 
-These options apply only to the local macOS VM mode. Auto-start runs only when `macrunner serve` (or the installed app) starts; other CLI commands do not start the VM. Stop-on-exit needs a clean server exit. A forced kill, closing a crashed process, or a PC power loss cannot run the cleanup. The uninstaller stops the VM separately or asks you to stop it first. A clean VM stop can take up to about 40 seconds if macOS does not answer the shutdown request.
+The Daily use options apply only to the local macOS VM mode. Auto-start runs only when `macrunner serve` (or the installed app) starts; other CLI commands do not start the VM. Stop-on-exit needs a clean server exit. A forced kill, closing a crashed process, or a PC power loss cannot run the cleanup. The uninstaller stops the VM separately or asks you to stop it first. A clean VM stop can take up to about 40 seconds if macOS does not answer the shutdown request.
+
+The Windows sign-in option is available on Windows only, in local VM mode and Remote Mac mode. With **Start the VM when MacRunner opens** also on, the VM starts at sign-in. MacRunner does not open the browser at sign-in; the tray keeps the server and VM ready. Click the tray icon, or right-click it and choose **Open MacRunner**, to open the page. Right-click and choose **Exit MacRunner** for a clean stop. Turn on **Stop the VM when MacRunner exits** to stop the VM with that exit. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner. If the install folder moves, save the setting again to repair the sign-in command. The uninstaller removes the sign-in value. `macrunner serve --tray` shows the tray icon from a console and skips the browser. On other systems the setting is disabled and `--tray` reports an error.
 
 ## VM disk backups
 
@@ -232,7 +235,7 @@ Every install attempt is saved as a plain-text log under `<data folder>/logs/ins
 ## Command line
 
 ```
-python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--allow-remote] [--no-browser]
+python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--allow-remote] [--no-browser] [--tray]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
 python -m macrunner vm import <folder> [--macos sonoma|sequoia|tahoe] [--json]
@@ -322,6 +325,8 @@ python3 -m pip install ".[browser-tests]"
 python3 -m playwright install chromium
 python3 -m unittest tests.test_browser_ui
 ```
+
+The automated tests also cover the Windows sign-in registry command, the sign-in value with a fake registry, the tray menu actions, the click debounce, live tray start and stop, and the settings and CLI flows with a fake tray. They do not run the real Win32 tray icon or change a real Run key; use the Windows sign-in and tray checks in `docs/VERIFICATION.md` on a real PC.
 
 The fake VNC protocol also has a standalone test that needs no browser:
 
