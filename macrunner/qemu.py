@@ -137,6 +137,14 @@ def _is_pid_alive(pid: int) -> bool:
         except Exception:
             return False
     try:
+        waited, _status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False

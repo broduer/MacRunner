@@ -633,13 +633,13 @@ class SevenZipInstallTests(ProvisionTestBase):
     def test_windows_prepare_installs_7zip_when_managed_qemu_is_ready(self):
         root = self.data_dir / "Mac Runner Data"
         prov = VmProvisioner(root, ConfigStore(root))
-        install_fake_qemu(prov)
         calls = []
         with mock.patch.object(provision, "find_7zip", return_value=None), mock.patch.object(
             provision, "is_windows", return_value=True
         ), mock.patch.object(provision, "SEVENZIP_RELEASE", self.release), mock.patch.object(
             provision, "resolve_qemu_release", side_effect=AssertionError("must not download QEMU")
         ), mock.patch.object(VmProvisioner, "_run_tool", self._make_fake_tool(calls)):
+            install_fake_qemu(prov)
             result = prov._ensure_qemu(False)
         self.assertEqual(result["package"], "existing")
         self.assertTrue((prov.tools_dir / "7zip" / "7z.exe").is_file())
@@ -739,8 +739,8 @@ class SevenZipInstallTests(ProvisionTestBase):
             provision, "resolve_qemu_release", side_effect=fake_resolve
         ), mock.patch.object(VmProvisioner, "_run_tool", fake_run_tool):
             result = prov._ensure_qemu(True)
-        self.assertIn("is ready", result["message"])
-        self.assertTrue(prov._qemu_ready(prov.qemu_dir))
+            self.assertIn("is ready", result["message"])
+            self.assertTrue(prov._qemu_ready(prov.qemu_dir))
         self.assertEqual(Path(calls[2][0]), prov.tools_dir / "7zip" / "7z.exe")
         self.assertEqual(calls[2][1:3], ["x", "-y"])
 
