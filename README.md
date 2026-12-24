@@ -145,6 +145,25 @@ In local VM mode, **Launch** (or `macrunner launch <app>`) starts the macOS VM w
 
 Launch waits up to 180 seconds for SSH after the VM starts. It stops early when SSH login is rejected or when the VM stops before SSH is ready. If SSH does not answer in time, Launch shows a message about Remote Login and the SSH user and key in Runtime settings. A VM that is already running waits for SSH in the same way. Remote Mac mode still needs the Mac to be online; Launch does not start a remote Mac.
 
+## Mac connection preflight
+
+Click **Check Mac connection** in the **Mac connection preflight** card on the Runtime page, or run `macrunner preflight [app] [--json]`, to check the Mac before an install starts. Each check prints one plain line with `PASS` or `FAIL` and a clear reason:
+
+- **Host reachable:** the Mac host and SSH port answer.
+- **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
+- **macOS version:** shows the macOS version. With an app argument, it also checks the app's minimum macOS version.
+- **Free disk space:** shows free space in the Mac user's home folder. With an app argument, it checks that the app fits.
+- **CPU type:** shows the CPU architecture and model. With an app argument, it checks the app's supported architectures.
+- **Applications folder:** checks that MacRunner can write to `~/Applications/MacRunner`, where it saves installed apps.
+
+The command exits with code 0 when every check passes and 1 when a check fails. The latest result is saved to `<data folder>/preflight.json` and is included in the support bundle as `preflight.json`. The API serves `GET /api/runtime/preflight` for the last result and `POST /api/runtime/preflight` with an optional `{"app_id": "..."}` to run a new check.
+
+## Install queue
+
+Open **Library** and click **Install on Mac** on an app card to add more than one app to the **Mac install queue** on the same Mac. The queue card is on the Library and Runtime pages. It shows each item in order with **Waiting**, **Running**, **Done**, or **Failed** and its reason. Only one install runs at a time, and MacRunner runs the Mac connection preflight before each app starts. If preflight fails, the item shows **Failed** with the failed check reason.
+
+The queue is saved to `<data folder>/install_queue.json`. It survives a MacRunner restart: finished items stay, waiting items resume, and an item that was running goes back to **Waiting** so it can run again. You can remove waiting, done, or failed items. A running item cannot be removed. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
+
 ## File transfer with the Mac
 
 In remote mode, use the **File transfer** card on the Runtime page to send a file from this PC to a folder inside the Mac user's home (default `MacRunner`) or to download a file from the Mac through SSH. Downloads are prepared to a temporary file and removed after the browser fetches them. The same actions are `macrunner send <file> [--folder NAME]` and `macrunner receive <remote-path> [-o LOCAL]`.
@@ -159,7 +178,9 @@ The **Data folder** card on the Runtime page scans safe, disposable locations: s
 
 Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
 
-Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `diagnostics.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The web API serves `GET /api/support/bundle`.
+The **Support bundle preview** card on the Runtime page shows the bundle contents before download: each file path with its size, and a note that secrets are hidden. Click **Download support bundle** in that card (or the Runtime header) to save the ZIP in one click. The preview API is `GET /api/support/bundle/preview`.
+
+Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `diagnostics.json`, `preflight.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The preview and download use `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 
 ## Install sources
 
@@ -212,6 +233,7 @@ python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
+python -m macrunner preflight [app] [--json]
 python -m macrunner support-bundle [-o FILE]
 python -m macrunner runtime status | test | ssh-key [--json]
 python -m macrunner send <file> [--folder NAME] [--json]
@@ -247,6 +269,8 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
 | VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
+| Latest Mac connection preflight result | `%LOCALAPPDATA%\MacRunner\preflight.json` |
+| Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |
@@ -285,7 +309,7 @@ The fake VNC protocol also has a standalone test that needs no browser:
 python3 -m unittest tests.test_fake_vnc
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction and download, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
