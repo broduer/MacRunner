@@ -1155,6 +1155,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
   .vnc-tools .btn { flex: 1; }
   .vnc-clipboard-buttons { width: 100%; margin-left: 0; }
   .vnc-clipboard-buttons .btn { flex: 1; }
+  .vnc-clipboard-refresh-actions { width: 100%; margin-left: 0; }
+  .vnc-clipboard-refresh-actions .btn { flex: 1; }
 }
 @media (max-width: 440px) {
   .main { padding: 22px 14px 52px; }
