@@ -363,7 +363,7 @@ The test suite covers the FAT32 writer (with an independent FAT32 reader), the O
 
 ### Project layout
 
-- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image; `clipboard.py` validates clipboard text and serves the clipboard API).
+- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image; `clipboard.py` validates clipboard text and serves the clipboard API; `traybadge.py` draws the tray count badge PNG and ICO icons).
 - `macrunner/static/` web interface (`app.js`, `clipboard.js`, `readiness.js`, `vm-setup.js`, `styles.css`, `index.html`) and vendored assets. `readiness.js` holds the Readiness panel and Overview readiness card, with one shared submit and recheck helper for both paths. `vm-setup.js` holds the local macOS VM setup card, setup dialog, import form, and setup actions.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.

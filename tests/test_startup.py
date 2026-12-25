@@ -12,7 +12,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from macrunner import cli, startup, tray
+from macrunner import cli, startup, tray, traybadge
 from macrunner.config import ConfigStore
 from macrunner.util import AppError
 
@@ -345,16 +345,18 @@ class TrayHelperTests(unittest.TestCase):
         self.assertTrue(long_tip.endswith("- 2 failed apps in the latest All apps run"))
 
     def test_tray_badge_icon_draws_the_count_and_clears(self):
+        self.assertIs(tray.tray_badge_ico_bytes, traybadge.tray_badge_ico_bytes)
+        self.assertIs(tray.tray_badge_text, traybadge.tray_badge_text)
         icon_path = tray.tray_icon_path()
         self.assertIsNotNone(icon_path)
         base = icon_path.read_bytes()
-        self.assertEqual(tray.tray_badge_ico_bytes(base, 0), base)
-        one = tray.tray_badge_ico_bytes(base, 1)
-        two = tray.tray_badge_ico_bytes(base, 2)
+        self.assertEqual(traybadge.tray_badge_ico_bytes(base, 0), base)
+        one = traybadge.tray_badge_ico_bytes(base, 1)
+        two = traybadge.tray_badge_ico_bytes(base, 2)
         self.assertNotEqual(one, base)
         self.assertNotEqual(one, two)
         self.assertTrue(one.startswith(b"\x00\x00\x01\x00\x01\x00"))
-        width, height, rows = tray._decode_png_rgba(one[22:])
+        width, height, rows = traybadge._decode_png_rgba(one[22:])
         self.assertEqual((width, height), (32, 32))
         pixels = {
             tuple(rows[y][x * 4 : x * 4 + 4])
@@ -363,10 +365,10 @@ class TrayHelperTests(unittest.TestCase):
         }
         self.assertIn((217, 74, 48, 255), pixels)
         self.assertIn((255, 255, 255, 255), pixels)
-        self.assertEqual(tray.tray_badge_text(1), "1")
-        self.assertEqual(tray.tray_badge_text(42), "42")
-        self.assertEqual(tray.tray_badge_text(120), "99+")
-        self.assertEqual(tray.tray_badge_text(0), "")
+        self.assertEqual(traybadge.tray_badge_text(1), "1")
+        self.assertEqual(traybadge.tray_badge_text(42), "42")
+        self.assertEqual(traybadge.tray_badge_text(120), "99+")
+        self.assertEqual(traybadge.tray_badge_text(0), "")
 
     def test_tray_badge_state_updates_and_clears_the_tooltip(self):
         icon_path = tray.tray_icon_path()
