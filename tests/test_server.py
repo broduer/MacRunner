@@ -111,8 +111,6 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"f-backup-keep", body)
         self.assertIn(b"backup-tag-ok", body)
         self.assertIn(b"f-proxy-url", body)
-        self.assertIn(b"setup-import-path", body)
-        self.assertIn(b"import-vm-files", body)
         self.assertIn(b"f-auto-start-vm", body)
         self.assertIn(b"f-auto-connect-display", body)
         self.assertIn(b"f-stop-vm-on-exit", body)
@@ -129,6 +127,7 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Mac install queue", body)
         self.assertIn(b"./clipboard.js", body)
         self.assertIn(b"./readiness.js", body)
+        self.assertIn(b"./vm-setup.js", body)
 
         status, headers, body = self.request("GET", "/static/clipboard.js")
         self.assertEqual(status, 200)
@@ -169,6 +168,28 @@ class StaticAndBasicsTests(ServerTestBase):
             b"nav-readiness-badge",
             b"recheckFailedFromResult",
             b"overview-preflight-summary-card",
+        ):
+            self.assertIn(marker, body)
+
+        status, headers, body = self.request("GET", "/static/vm-setup.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createVmSetupController",
+            b"/api/runtime/vm/setup",
+            b"/api/runtime/vm/setup/cancel",
+            b"/api/runtime/vm/import",
+            b"setup-import-path",
+            b"import-vm-files",
+            b"Prepare macOS VM",
+            b"start-vm-setup",
+            b"cancel-vm-setup",
+            b"start-vm-from-setup",
+            b"connect-from-setup",
+            b"vmSetupStepsHtml",
+            b"refreshRuntimeSetupCard",
+            b"handleVmSetupInput",
+            b"handleVmSetupChange",
         ):
             self.assertIn(marker, body)
 
