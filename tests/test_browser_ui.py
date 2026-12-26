@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1176,6 +1176,281 @@ class BrowserStorageTests(BrowserTestBase):
         self.assertFalse(session_dir.exists())
         self.assertIn("No active upload sessions.", self.page.locator("#active-uploads").inner_text())
         self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Removed Remove.dmg')")
+        self.assert_clean_console()
+
+    def test_in_use_rows_follow_running_jobs_and_free_up(self):
+        install_id = "a" * 24
+        transfer_id = "b" * 24
+        self.open_app()
+        page = self.context.new_page()
+        try:
+            page.route(
+                f"{self.base_url}/harness",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body='<!doctype html><html><body><main id="main"><div id="runtime-storage-host"></div></main></body></html>',
+                ),
+            )
+            page.goto(f"{self.base_url}/harness")
+            page.evaluate(
+                r"""async (ids) => {
+              const { createStorageController } = await import("/static/storage.js");
+              const nowIso = new Date().toISOString();
+              const makeSession = (id, filename, expires) => ({
+                session_id: id, kind: "file", filename, bytes: 1024, file_count: 1,
+                created_at: nowIso, last_activity_at: nowIso, expires_at: expires, age_seconds: 30,
+                in_use: false, job_name: "",
+              });
+              const sessions = [
+                makeSession(ids.installId, "Install.dmg", "2026-12-27T00:00:00Z"),
+                makeSession(ids.transferId, "Transfer.zip", "2026-12-27T01:00:00Z"),
+              ];
+              const state = {
+                storage: null, storageLoading: false, storageBusy: false, storageUploadBusy: "",
+                storageError: "", storageSelected: null,
+                install: {
+                  running: true,
+                  jobs: [{ id: "j1", name: "Install.dmg", status: "uploading", sessionId: ids.installId }],
+                  currentSessionId: ids.installId,
+                },
+                transfer: {
+                  busy: true, mode: "send", progress: 0.4, text: "", error: "", result: "",
+                  folder: "MacRunner", remotePath: "", sessionId: ids.transferId, fileName: "Transfer.zip",
+                },
+                modal: null,
+              };
+              const calls = [];
+              const api = async (path, options = {}) => {
+                const method = options.method || "GET";
+                calls.push([method, path]);
+                if (method === "DELETE") {
+                  const id = path.split("/").pop();
+                  const remaining = state.storage.active_uploads.filter((item) => item.session_id !== id);
+                  state.storage = {
+                    ...state.storage,
+                    active_uploads: remaining,
+                    active_uploads_bytes: remaining.reduce((sum, item) => sum + item.bytes, 0),
+                  };
+                  return { ok: true, filename: id === ids.installId ? "Install.dmg" : "Transfer.zip", removed_bytes: 1024, snapshot: state.storage };
+                }
+                return { ok: true, data_dir: "", total_reclaimable_bytes: 0, items: [], active_uploads: sessions, active_uploads_bytes: 2048 };
+              };
+              const controller = createStorageController({
+                state, api,
+                esc: (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"),
+                icon: () => "",
+                fmtBytes: (value) => `${Math.round(Number(value) || 0)} B`,
+                fmtDateTime: () => "Dec 27, 2026, 12:00 AM",
+                toast: () => {},
+                showError: () => {},
+                modalShell: () => ({}),
+                openModal: () => {},
+                closeModal: () => {},
+              });
+              document.getElementById("runtime-storage-host").addEventListener("click", (event) => {
+                const button = event.target.closest?.('button[data-action="remove-active-upload"]');
+                if (button && !button.disabled) controller.removeActiveUpload(button.dataset.sessionId);
+              });
+              window.__storageHarness = { state, controller, calls };
+              await controller.loadStorage();
+            }""",
+                {"installId": install_id, "transferId": transfer_id},
+            )
+            install_row = page.locator(f'#storage-card .active-upload-row[data-upload-session="{install_id}"]')
+            transfer_row = page.locator(f'#storage-card .active-upload-row[data-upload-session="{transfer_id}"]')
+            self.assertIn("In use by Install.dmg", install_row.inner_text())
+            self.assertIn("In use by Transfer.zip", transfer_row.inner_text())
+            install_button = install_row.locator('button[data-action="remove-active-upload"]')
+            self.assertEqual(install_button.inner_text().strip(), "In use")
+            self.assertTrue(install_button.is_disabled())
+            self.assertTrue(transfer_row.locator('button[data-action="remove-active-upload"]').is_disabled())
+
+            page.evaluate("(id) => window.__storageHarness.controller.removeActiveUpload(id)", install_id)
+            self.assertEqual(
+                page.evaluate("() => window.__storageHarness.calls"),
+                [["GET", "/api/runtime/storage"]],
+            )
+
+            page.evaluate(
+                """() => {
+                  const harness = window.__storageHarness;
+                  harness.state.install.running = false;
+                  harness.state.install.jobs[0].status = "done";
+                  harness.state.install.jobs[0].sessionId = null;
+                  harness.controller.refreshStorageDom();
+                }"""
+            )
+            self.assertEqual(install_button.inner_text().strip(), "Remove now")
+            self.assertFalse(install_button.is_disabled())
+            self.assertFalse(install_button.get_attribute("title"))
+            self.assertNotIn("In use", install_row.inner_text())
+            self.assertIn("In use by Transfer.zip", transfer_row.inner_text())
+            install_button.click()
+            page.wait_for_function(
+                "(id) => !document.querySelector('#storage-card .active-upload-row[data-upload-session=\"' + id + '\"]')",
+                arg=install_id,
+            )
+            self.assertIn("In use by Transfer.zip", transfer_row.inner_text())
+
+            page.evaluate(
+                """() => {
+                  const harness = window.__storageHarness;
+                  harness.state.transfer.busy = false;
+                  harness.state.transfer.sessionId = "";
+                  harness.controller.refreshStorageDom();
+                }"""
+            )
+            transfer_button = transfer_row.locator('button[data-action="remove-active-upload"]')
+            self.assertEqual(transfer_button.inner_text().strip(), "Remove now")
+            self.assertFalse(transfer_button.is_disabled())
+            self.assertNotIn("In use", transfer_row.inner_text())
+            transfer_button.click()
+            page.wait_for_function("() => document.querySelector('#active-uploads')?.textContent.includes('No active upload sessions.') || !document.querySelector('#storage-card .active-upload-row')")
+            calls = page.evaluate("() => window.__storageHarness.calls")
+            self.assertIn(["DELETE", f"/api/runtime/storage/uploads/{install_id}"], calls)
+            self.assertIn(["DELETE", f"/api/runtime/storage/uploads/{transfer_id}"], calls)
+            self.assertEqual(page.evaluate("() => window.__storageHarness.calls").count(["GET", "/api/runtime/storage"]), 1)
+        finally:
+            page.close()
+        self.assert_clean_console()
+
+    def test_transfer_job_shows_in_use_row_in_app_and_frees_after_end(self):
+        started = threading.Event()
+        release = threading.Event()
+        host = mock.Mock()
+
+        def fake_send(source, folder="MacRunner"):
+            started.set()
+            self.assertTrue(release.wait(8))
+            return {
+                "filename": "Wiring.zip",
+                "folder": folder,
+                "remote_path": "~/MacRunner/Wiring.zip",
+                "size_bytes": 9,
+            }
+
+        host.send_file.side_effect = fake_send
+        with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+            self.app.runtime, "get_host", return_value=host
+        ):
+            try:
+                self.open_runtime_storage()
+                self.page.wait_for_selector("#transfer-card")
+                self.page.set_input_files(
+                    "#transfer-file-input",
+                    {"name": "Wiring.zip", "mimeType": "application/zip", "buffer": b"zip-bytes"},
+                )
+                self.assertTrue(started.wait(5))
+                self.page.wait_for_function(
+                    """() => Array.from(document.querySelectorAll('#storage-card .active-upload-row'))
+                      .some((row) => row.textContent.includes('Wiring.zip') && row.textContent.includes('In use by Wiring.zip'))""",
+                    timeout=5000,
+                )
+                row = self.page.locator("#storage-card .active-upload-row").filter(has_text="Wiring.zip")
+                button = row.locator('button[data-action="remove-active-upload"]')
+                self.assertEqual(button.inner_text().strip(), "In use")
+                self.assertTrue(button.is_disabled())
+                active = self.app.uploads.active_sessions()
+                self.assertEqual(len(active), 1)
+                self.assertTrue(active[0]["in_use"])
+                self.assertEqual(active[0]["job_name"], "Wiring.zip")
+                with self.assertRaises(AppError) as ctx:
+                    self.app.uploads.remove_session(active[0]["session_id"])
+                self.assertEqual(ctx.exception.code, "upload_in_use")
+                self.assertEqual(ctx.exception.status, 409)
+            finally:
+                release.set()
+        self.page.wait_for_function(
+            "() => !document.querySelector('#storage-card .active-upload-row')",
+            timeout=10000,
+        )
+        self.assertEqual(self.app.uploads.active_sessions(), [])
+        self.assert_clean_console()
+
+    def _rewrite_upload_created_at(self, session_id, hours_ago):
+        meta_path = self.data_dir / "tmp" / "uploads" / session_id / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        stamp = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+        meta["created_at"] = stamp.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    def test_active_upload_meta_refreshes_in_place_and_keeps_focus_and_scroll(self):
+        session_id = self.begin_upload("Refresh.dmg", b"abc", total=200)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        old_mtime = time.time() - 3 * 3600
+        os.utime(session_dir, (old_mtime, old_mtime))
+        self._rewrite_upload_created_at(session_id, 2)
+        self.open_runtime_storage()
+
+        row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+        age_el = row.locator("[data-upload-age]")
+        expires_el = row.locator("time[data-upload-expires]")
+        self.assertIn("2h", age_el.inner_text())
+        initial_expiry_iso = expires_el.get_attribute("datetime")
+        initial_expiry_text = expires_el.inner_text().strip()
+        button = row.locator('button[data-action="remove-active-upload"]')
+        button.focus()
+        before_scroll = self.page.evaluate(
+            """() => {
+              document.documentElement.style.scrollBehavior = "auto";
+              window.scrollTo(0, 160);
+              return window.scrollY;
+            }"""
+        )
+        self.assertGreater(before_scroll, 0)
+        self.page.evaluate(
+            """() => {
+              window.__storageCardNode = document.querySelector('#storage-card');
+              window.__storageRowNode = document.querySelector('#storage-card .active-upload-row');
+              window.__storageButtonNode = document.querySelector('#storage-card .active-upload-row button[data-action="remove-active-upload"]');
+            }"""
+        )
+
+        self.app.uploads.write_chunk(session_id, None, 3, io.BytesIO(b"def"), 3, total=200)
+        self._rewrite_upload_created_at(session_id, 4)
+        self.page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_function(
+            """({ id, oldExpiry }) => {
+              const row = Array.from(document.querySelectorAll('#storage-card .active-upload-row'))
+                .find((item) => item.dataset.uploadSession === id);
+              if (!row) return false;
+              const age = row.querySelector('[data-upload-age]')?.textContent || '';
+              const expires = row.querySelector('time[data-upload-expires]');
+              return age.includes('4h') && expires && expires.getAttribute('datetime') !== oldExpiry;
+            }""",
+            arg={"id": session_id, "oldExpiry": initial_expiry_iso},
+            timeout=15000,
+        )
+
+        state = self.page.evaluate(
+            """(id) => {
+              const row = window.__storageRowNode;
+              const age = row?.querySelector('[data-upload-age]');
+              const expires = row?.querySelector('time[data-upload-expires]');
+              return {
+                card: window.__storageCardNode === document.querySelector('#storage-card'),
+                row: row === document.querySelector('#storage-card .active-upload-row'),
+                button: window.__storageButtonNode === document.querySelector('#storage-card .active-upload-row button[data-action="remove-active-upload"]'),
+                focused: document.activeElement === window.__storageButtonNode,
+                windowScroll: window.scrollY,
+                rowText: row?.textContent || '',
+                ageText: age?.textContent || '',
+                expiresIso: expires?.getAttribute('datetime') || '',
+                expiresText: expires?.textContent || '',
+              };
+            }""",
+            session_id,
+        )
+        self.assertTrue(state["card"])
+        self.assertTrue(state["row"])
+        self.assertTrue(state["button"])
+        self.assertTrue(state["focused"])
+        self.assertIn("4h", state["ageText"])
+        self.assertIn("Size 6 B", state["rowText"])
+        self.assertNotEqual(state["expiresIso"], initial_expiry_iso)
+        self.assertNotEqual(state["expiresText"].strip(), initial_expiry_text)
+        self.assertEqual(state["windowScroll"], before_scroll)
         self.assert_clean_console()
 
 
