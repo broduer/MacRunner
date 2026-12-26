@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -319,6 +320,51 @@ class StorageApiTests(ApiTestBase):
         remaining = {item["id"]: item for item in result["snapshot"]["items"]}
         self.assertNotIn("tools-cache", remaining)
 
+    def test_storage_snapshot_lists_active_uploads_and_remove_now(self):
+        created = self.app.uploads.create("file", "Partial.dmg")
+        session_id = created["session_id"]
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(b"123456"), 6, total=100)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        timestamp = time.time() - 2 * 3600
+        os.utime(session_dir, (timestamp, timestamp))
+        mtime = session_dir.stat().st_mtime
+        expected_expires = (
+            datetime.fromtimestamp(mtime + self.app.uploads.max_age_hours * 3600, timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        active = {item["session_id"]: item for item in data["active_uploads"]}
+        self.assertIn(session_id, active)
+        row = active[session_id]
+        self.assertEqual(row["filename"], "Partial.dmg")
+        self.assertEqual(row["kind"], "file")
+        self.assertEqual(row["bytes"], 6)
+        self.assertEqual(row["file_count"], 1)
+        self.assertGreaterEqual(row["age_seconds"], 0)
+        self.assertEqual(row["expires_at"], expected_expires)
+        self.assertEqual(data["active_uploads_bytes"], 6)
+
+        status, _headers, removed = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 200, removed)
+        self.assertEqual(removed["removed"], session_id)
+        self.assertEqual(removed["filename"], "Partial.dmg")
+        self.assertEqual(removed["removed_bytes"], 6)
+        self.assertEqual(removed["removed_files"], 1)
+        self.assertFalse(session_dir.exists())
+        self.assertEqual(removed["snapshot"]["active_uploads"], [])
+        self.assertEqual(removed["snapshot"]["active_uploads_bytes"], 0)
+
+        status, _headers, error = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "upload_not_found")
+        status, _headers, error = self.json_request("DELETE", "/api/runtime/storage/uploads/bad-id")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "not_found")
+
     def test_storage_clean_ignores_unknown_and_path_like_ids(self):
         protected = self.data_dir / "vm" / "macOS.qcow2"
         protected.parent.mkdir(parents=True, exist_ok=True)
@@ -610,7 +656,16 @@ class StaticUiTests(ApiTestBase):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
         text = app_js.decode("utf-8")
-        for marker in ("runtime-storage-host", "clean-storage"):
+        for marker in (
+            "runtime-storage-host",
+            "clean-storage",
+            "active-uploads",
+            "Active uploads",
+            "remove-active-upload",
+            "Remove now",
+            "storageUploadBusy",
+            "/api/runtime/storage/uploads/",
+        ):
             self.assertIn(marker, text)
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)

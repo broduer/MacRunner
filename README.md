@@ -215,7 +215,7 @@ The same card has **Get app from Mac…**. It lists the `.app` bundles in `/Appl
 
 ## Data-folder cleanup
 
-The **Data folder** card on the Runtime page scans safe, disposable locations: setup download cache, old setup staging folders, abandoned upload sessions, old install staging, old removal trash, and old temporary files. It shows each item's size and lets you select what to remove. `macrunner cleanup` lists items; `macrunner cleanup --clean` removes all safe items, or add `--ids tools-cache stale-tmp` to limit it. Installed apps, VM disks, backups, keys, and settings are never included.
+The **Data folder** card on the Runtime page scans safe, disposable locations: setup download cache, old setup staging folders, abandoned upload sessions, old install staging, old removal trash, and old temporary files. It shows each item's size and lets you select what to remove. The same card lists active upload sessions with their size, age, and expiry time, plus **Remove now** to delete a session and its files. `macrunner cleanup` lists items; `macrunner cleanup --clean` removes all safe items, or add `--ids tools-cache stale-tmp` to limit it. Installed apps, VM disks, backups, keys, and settings are never included.
 
 ## Diagnostics and support bundle
 
@@ -319,7 +319,7 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | Clipboard panel states, change times, and latest status | `%LOCALAPPDATA%\MacRunner\clipboard_status.json` |
 | Saved support bundles (Open support folder) | `%LOCALAPPDATA%\MacRunner\support` |
 | Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
-| Upload sessions | `%LOCALAPPDATA%\MacRunner\tmp\uploads` (expired sessions are removed after 24 hours without activity; set `MACRUNNER_UPLOAD_TTL_HOURS` from 1 to 720 to change the limit; the Data folder cleanup card uses the same limit) |
+| Upload sessions | `%LOCALAPPDATA%\MacRunner\tmp\uploads` (expired sessions are removed after 24 hours without activity; set `MACRUNNER_UPLOAD_TTL_HOURS` from 1 to 720 to change the limit; the Data folder cleanup card shows active sessions and uses the same limit) |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |

@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -307,6 +308,48 @@ class UploadStoreTests(unittest.TestCase):
         done = self.store.write_chunk(active_id, None, 7, io.BytesIO(b"re"), 2, total=9)
         self.assertTrue(done["complete"])
         self.assertEqual((active_dir / "files" / "active.dmg").read_bytes(), b"part-more")
+
+    def test_active_sessions_report_size_age_and_expiry(self):
+        live_id = self.begin_file("live.dmg")["session_id"]
+        self.store.write_chunk(live_id, None, 0, io.BytesIO(b"12345"), 5, total=50)
+        live_dir = self.data_dir / "tmp" / "uploads" / live_id
+        stamp = time.time() - 2 * 3600
+        os.utime(live_dir, (stamp, stamp))
+        mtime = live_dir.stat().st_mtime
+        folder_id = self.store.create("folder", "My.app")["session_id"]
+        self.store.write_chunk(folder_id, "Contents/Info.plist", 0, io.BytesIO(b"<plist/>"), 8, total=8)
+        expired_id = self.begin_file("gone.dmg")["session_id"]
+        expired_dir = self.age_session(expired_id, hours=48)
+
+        active = self.store.active_sessions()
+        by_id = {item["session_id"]: item for item in active}
+        self.assertEqual(set(by_id), {live_id, folder_id})
+        live = by_id[live_id]
+        self.assertEqual(live["filename"], "live.dmg")
+        self.assertEqual(live["kind"], "file")
+        self.assertEqual(live["bytes"], 5)
+        self.assertEqual(live["file_count"], 1)
+        self.assertGreaterEqual(live["age_seconds"], 0)
+        self.assertTrue(live["created_at"])
+        expected = (
+            datetime.fromtimestamp(mtime + self.store.max_age_hours * 3600, timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        self.assertEqual(live["expires_at"], expected)
+        folder = by_id[folder_id]
+        self.assertEqual(folder["kind"], "folder")
+        self.assertEqual(folder["bytes"], 8)
+        self.assertTrue(expired_dir.is_dir())
+
+        removed = self.store.remove_session(live_id)
+        self.assertEqual(removed["removed"], live_id)
+        self.assertEqual(removed["filename"], "live.dmg")
+        self.assertEqual(removed["removed_bytes"], 5)
+        self.assertEqual(removed["removed_files"], 1)
+        self.assertFalse(live_dir.exists())
+        self.assertEqual([item["session_id"] for item in self.store.active_sessions()], [folder_id])
 
     def test_restart_cleans_old_upload_sessions_and_keeps_recent(self):
         from macrunner.server import AppContext

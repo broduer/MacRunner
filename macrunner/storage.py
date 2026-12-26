@@ -141,9 +141,10 @@ def _safe_delete(path: Path) -> None:
 
 
 class StorageManager:
-    def __init__(self, data_dir: Path, gate: Any = None, upload_max_age_hours: float | None = None):
+    def __init__(self, data_dir: Path, gate: Any = None, upload_max_age_hours: float | None = None, uploads: Any = None):
         self.data_dir = Path(data_dir)
         self.gate = gate
+        self.uploads = uploads
         default_ttl = _default_upload_max_age_hours()
         self.upload_max_age_hours = default_ttl if upload_max_age_hours is None else max(MIN_UPLOAD_TTL_HOURS, min(float(upload_max_age_hours), MAX_UPLOAD_TTL_HOURS))
         self.tools_dir = self.data_dir / "tools"
@@ -394,11 +395,14 @@ class StorageManager:
     def _snapshot_unlocked(self, setup_active: bool = False) -> dict[str, Any]:
         items = self._scan(setup_active=setup_active)
         reclaimable = sum(int(item["bytes"]) for item in items if item["safe_to_remove"])
+        active_uploads = self.uploads.active_sessions() if self.uploads is not None else []
         return {
             "ok": True,
             "data_dir": str(self.data_dir),
             "total_reclaimable_bytes": reclaimable,
             "items": [self._public(item) for item in items],
+            "active_uploads": active_uploads,
+            "active_uploads_bytes": sum(int(item.get("bytes") or 0) for item in active_uploads),
         }
 
     def snapshot(self, setup_active: bool = False) -> dict[str, Any]:

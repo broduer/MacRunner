@@ -8,6 +8,7 @@ import secrets
 import shutil
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -71,6 +72,22 @@ def _upload_error(message: str, code: str, status: int, uploaded: int | None = N
     return exc
 
 
+def _iso_timestamp(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
 class UploadStore:
     def __init__(self, data_dir: Path, max_bytes: int | None = None, max_age_hours: float | None = None):
         self.root = Path(data_dir) / "tmp" / "uploads"
@@ -103,6 +120,71 @@ class UploadStore:
                 except OSError:
                     continue
         return removed
+
+    @staticmethod
+    def _files_stats(directory: Path) -> tuple[int, int]:
+        total_bytes = 0
+        file_count = 0
+        files_root = directory / "files"
+        if files_root.is_dir():
+            for root, _dirs, names in os.walk(files_root):
+                for name in names:
+                    try:
+                        size = (Path(root) / name).stat().st_size
+                    except OSError:
+                        continue
+                    total_bytes += size
+                    file_count += 1
+        return total_bytes, file_count
+
+    def active_sessions(self) -> list[dict[str, Any]]:
+        """List live upload sessions with their size, age, and expiry time. Does not touch sessions."""
+        now = time.time()
+        ttl_seconds = self.max_age_hours * 3600
+        sessions: list[dict[str, Any]] = []
+        with self._lock:
+            try:
+                children = list(self.root.iterdir())
+            except OSError:
+                return []
+            for child in children:
+                try:
+                    if child.is_symlink() or not child.is_dir() or not SESSION_RE.fullmatch(child.name):
+                        continue
+                    meta_path = child / "meta.json"
+                    if not meta_path.is_file():
+                        continue
+                    last_activity = child.stat().st_mtime
+                    if last_activity < now - ttl_seconds:
+                        continue
+                    meta = read_json(meta_path, None)
+                    if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
+                        continue
+                    filename = meta.get("filename")
+                    if not isinstance(filename, str) or not filename or sanitize_upload_filename(filename) != filename:
+                        continue
+                    created = _parse_timestamp(meta.get("created_at"))
+                    if created is None:
+                        created = last_activity
+                    created_text = meta.get("created_at") if isinstance(meta.get("created_at"), str) and meta.get("created_at") else _iso_timestamp(created)
+                    total_bytes, file_count = self._files_stats(child)
+                    sessions.append(
+                        {
+                            "session_id": child.name,
+                            "kind": meta["kind"],
+                            "filename": filename,
+                            "bytes": total_bytes,
+                            "file_count": file_count,
+                            "created_at": created_text,
+                            "last_activity_at": _iso_timestamp(last_activity),
+                            "expires_at": _iso_timestamp(last_activity + ttl_seconds),
+                            "age_seconds": round(max(0.0, now - created), 1),
+                        }
+                    )
+                except OSError:
+                    continue
+        sessions.sort(key=lambda item: (item["expires_at"], item["session_id"]))
+        return sessions
 
     def start_cleanup_timer(self, interval_seconds: float | None = None) -> threading.Event:
         """Run cleanup_stale on a timer in a daemon thread. Set the event to stop it."""
@@ -179,6 +261,29 @@ class UploadStore:
             return
         with self._lock:
             shutil.rmtree(self.root / session_id, ignore_errors=True)
+
+    def remove_session(self, session_id: str) -> dict[str, Any]:
+        """Remove one upload session and its files. Waits for an upload chunk in progress."""
+        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+            raise AppError("This upload session is not valid. Choose the file again.", code="upload_not_found", status=404)
+        with self._lock:
+            directory = self.root / session_id
+            if directory.is_symlink() or not directory.is_dir() or not (directory / "meta.json").is_file():
+                raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
+            meta = read_json(directory / "meta.json", {})
+            filename = meta.get("filename") if isinstance(meta, dict) and isinstance(meta.get("filename"), str) else ""
+            kind = meta.get("kind") if isinstance(meta, dict) and meta.get("kind") in ("file", "folder") else ""
+            total_bytes, file_count = self._files_stats(directory)
+            shutil.rmtree(directory, ignore_errors=True)
+            if directory.exists():
+                raise AppError("MacRunner could not remove this upload session.", code="upload_failed", status=500)
+            return {
+                "removed": session_id,
+                "filename": filename,
+                "kind": kind,
+                "removed_bytes": total_bytes,
+                "removed_files": file_count,
+            }
 
     # ---- paths and state ------------------------------------------------
 

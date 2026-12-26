@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import time
@@ -9,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from macrunner.storage import StorageManager, StorageError
+from macrunner.uploads import UploadStore
 from macrunner.util import AppError, OperationGate
 
 
@@ -151,6 +153,20 @@ class StorageManagerTests(unittest.TestCase):
         longest = StorageManager(self.root, upload_max_age_hours=72)
         self.assertNotIn("stale-uploads", self.items(longest.snapshot()))
         self.assertTrue((session_30h / "files" / "App.dmg").is_file())
+
+    def test_snapshot_lists_active_uploads_when_store_is_attached(self):
+        store = UploadStore(self.root)
+        created = store.create("file", "Live.dmg")
+        session_id = created["session_id"]
+        store.write_chunk(session_id, None, 0, io.BytesIO(b"live"), 4, total=10)
+        manager = StorageManager(self.root, uploads=store)
+        snap = manager.snapshot()
+        active = snap["active_uploads"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["session_id"], session_id)
+        self.assertEqual(active[0]["filename"], "Live.dmg")
+        self.assertEqual(active[0]["bytes"], 4)
+        self.assertEqual(snap["active_uploads_bytes"], 4)
 
     def test_setup_marks_cache_and_staging_unsafe(self):
         snap = self.manager.snapshot(setup_active=True)

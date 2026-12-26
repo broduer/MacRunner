@@ -192,7 +192,7 @@ class AppContext:
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
-        self.storage = StorageManager(self.data_dir, gate=self.vm_gate, upload_max_age_hours=self.uploads.max_age_hours)
+        self.storage = StorageManager(self.data_dir, gate=self.vm_gate, upload_max_age_hours=self.uploads.max_age_hours, uploads=self.uploads)
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         self.launch_jobs = LaunchJobManager(self.runtime)
@@ -1193,6 +1193,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "DELETE":
+            match = re.fullmatch(r"/api/runtime/storage/uploads/([a-f0-9]{24})", path)
+            if match:
+                removed = app.uploads.remove_session(match.group(1))
+                self._send_json(200, {"ok": True, **removed, "snapshot": app.storage_payload()})
+                return
             match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
             if match:
                 app.uploads.discard(match.group(1))

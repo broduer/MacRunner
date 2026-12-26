@@ -10,12 +10,14 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
 import tarfile
 import tempfile
 import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1076,6 +1078,104 @@ class BrowserMacPickerTests(BrowserTestBase):
         self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
         self.page.wait_for_timeout(150)
         self.assertEqual(self.page.locator("#modal-root .modal").count(), 0)
+        self.assert_clean_console()
+
+
+class BrowserStorageTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+
+    def begin_upload(self, filename, data=b"partial", *, kind="file", total=None):
+        created = self.app.uploads.create(kind, filename)
+        session_id = created["session_id"]
+        relative = "Contents/Info.plist" if kind == "folder" else None
+        self.app.uploads.write_chunk(
+            session_id,
+            relative,
+            0,
+            io.BytesIO(data),
+            len(data),
+            total=len(data) if total is None else total,
+        )
+        return session_id
+
+    def open_runtime_storage(self) -> None:
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector("#runtime-storage-host #storage-card")
+        self.page.wait_for_selector("#runtime-storage-host #active-uploads")
+
+    def age_upload(self, session_id, hours=2):
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        stamp = time.time() - hours * 3600
+        os.utime(session_dir, (stamp, stamp))
+        return session_dir.stat().st_mtime
+
+    def test_active_uploads_card_lists_sessions_with_size_and_age(self):
+        file_id = self.begin_upload("Report.dmg", b"hello", total=100)
+        folder_id = self.begin_upload("My.app", b"<plist/>", kind="folder")
+        self.open_runtime_storage()
+
+        rows = self.page.locator("#storage-card #active-uploads .active-upload-row")
+        self.assertEqual(rows.count(), 2)
+        file_row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{file_id}"]')
+        self.assertEqual(file_row.get_attribute("data-upload-size"), "5")
+        file_text = file_row.inner_text()
+        self.assertIn("Report.dmg", file_text)
+        self.assertIn("Size 5 B", file_text)
+        self.assertIn("Age ", file_text)
+        self.assertIn("Expires ", file_text)
+        folder_row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{folder_id}"]')
+        self.assertEqual(folder_row.get_attribute("data-upload-size"), "8")
+        folder_text = folder_row.inner_text()
+        self.assertIn("My.app", folder_text)
+        self.assertIn("Folder", folder_text)
+        self.assertIn("Size 8 B", folder_text)
+        self.assert_clean_console()
+
+    def test_active_upload_row_shows_expiry_time(self):
+        session_id = self.begin_upload("Long.dmg", b"abc", total=10)
+        mtime = self.age_upload(session_id, hours=2)
+        expires = mtime + self.app.uploads.max_age_hours * 3600
+        expected_iso = (
+            datetime.fromtimestamp(expires, timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        self.open_runtime_storage()
+
+        row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+        self.assertEqual(row.count(), 1)
+        expires_el = row.locator("time[data-upload-expires]")
+        self.assertEqual(expires_el.get_attribute("datetime"), expected_iso)
+        self.assertEqual(expires_el.get_attribute("data-upload-expires"), expected_iso)
+        expected_text = self.page.evaluate(
+            """(iso) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })""",
+            expected_iso,
+        )
+        self.assertEqual(expires_el.inner_text().strip(), expected_text)
+        self.assertIn("Expires", row.inner_text())
+        self.assert_clean_console()
+
+    def test_remove_now_button_deletes_upload_session(self):
+        session_id = self.begin_upload("Remove.dmg", b"123456", total=20)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        self.open_runtime_storage()
+
+        row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+        button = row.locator('button[data-action="remove-active-upload"]')
+        self.assertEqual(button.inner_text().strip(), "Remove now")
+        button.click()
+        self.page.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')")
+        self.assertFalse(session_dir.exists())
+        self.assertIn("No active upload sessions.", self.page.locator("#active-uploads").inner_text())
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Removed Remove.dmg')")
         self.assert_clean_console()
 
 

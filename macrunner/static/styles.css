@@ -1274,6 +1274,19 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .storage-check input { width: 16px; height: 16px; accent-color: #0a6fe8; cursor: pointer; }
 .storage-check input:disabled { cursor: not-allowed; }
 .storage-reason { color: var(--muted); font-size: 12px; }
+.active-uploads { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.active-uploads-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.active-uploads-head h3 { font-family: var(--font-display); font-size: 1rem; margin: 0; }
+.active-uploads .hint { margin: 0 0 10px; }
+.active-upload-list { margin: 0; }
+.active-upload-row { justify-content: space-between; gap: 12px; }
+.active-upload-row .backup-main { min-width: 0; }
+.active-upload-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.active-upload-remove { flex: none; white-space: nowrap; }
+@media (max-width: 600px) {
+  .active-upload-row { flex-wrap: wrap; }
+  .active-upload-remove { margin-left: auto; }
+}
 .job-row.is-canceled .job-status-icon { background: #fff4d6; color: #8a5a00; }
 .job-row.is-canceled .job-status { color: #7c5a10; }
 .confirm-list { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
