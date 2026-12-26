@@ -23,6 +23,7 @@ export function createStorageController({
   modalShell,
   openModal,
   closeModal,
+  cancelUploadJob = async () => ({ canceled: false }),
 }) {
   let snapshotAt = 0;
   const ACTIVE_TIME_INTERVAL_MS = 1000;
@@ -53,10 +54,37 @@ export function createStorageController({
     return "";
   }
 
+  function uploadJobProgress(sessionId) {
+    const install = state.install || {};
+    for (const job of Array.isArray(install.jobs) ? install.jobs : []) {
+      if (!job) continue;
+      const jobSession = job.sessionId || job.guide?.session_id || "";
+      if (jobSession !== sessionId) continue;
+      if (job.guideBusy) return { percent: null, text: "Copying to the Mac…" };
+      const raw = Number(job.progress);
+      const percent = Number.isFinite(raw) ? Math.round(Math.max(0, Math.min(1, raw)) * 100) : null;
+      return { percent, text: job.statusText || (job.status === "analyzing" ? "Reading the app…" : "Installing…") };
+    }
+    const transfer = state.transfer || {};
+    if (transfer.busy && transfer.sessionId === sessionId) {
+      const raw = Number(transfer.progress);
+      const percent = Number.isFinite(raw) && raw > 0 ? Math.round(Math.max(0, Math.min(1, raw)) * 100) : null;
+      return { percent, text: transfer.text || "Working…" };
+    }
+    return { percent: null, text: "Running job" };
+  }
+
+  function jobProgressHtml(progress, owner) {
+    if (!owner) return "";
+    const indeterminate = progress.percent === null;
+    const width = indeterminate ? "" : ` style="width:${Math.max(4, progress.percent)}%"`;
+    return `<div class="progress ${indeterminate ? "is-indeterminate" : ""}" data-upload-progress-bar><span${width}></span></div><span data-upload-progress-text>${esc(progress.text || "Working…")}</span>`;
+  }
+
   function uploadActionState(session, owner) {
     const removing = state.storageUploadBusy === session.session_id;
     const inUse = Boolean(owner);
-    const disabled = Boolean(state.storageBusy || state.storageUploadBusy || inUse);
+    const disabled = Boolean(state.storageBusy || state.storageUploadBusy || state.storageCancelBusy || inUse);
     const label = removing ? "Removing…" : inUse ? "In use" : "Remove now";
     const html = removing
       ? `<span class="spinner"></span>Removing…`
@@ -92,6 +120,10 @@ export function createStorageController({
   function activeUploadRowHtml(session, owners) {
     const owner = ownerFor(session, owners);
     const action = uploadActionState(session, owner);
+    const progress = uploadJobProgress(session.session_id);
+    const cancelBusy = state.storageCancelBusy === session.session_id;
+    const cancelLabel = cancelBusy ? "Canceling…" : "Cancel";
+    const cancelHtml = cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`;
     const filename = session.filename || session.session_id;
     const size = fmtBytes(session.bytes);
     const title = owner ? ` title="In use by ${esc(owner)}. Wait for that job to finish."` : "";
@@ -103,8 +135,14 @@ export function createStorageController({
               <div class="backup-main">
                 <strong>${esc(filename)} <span class="tag" data-upload-bytes>${esc(size)}</span> <span class="tag">${session.kind === "folder" ? "Folder" : "File"}</span>${inUseTag}</strong>
                 <span class="storage-reason active-upload-meta"><span data-upload-size-text>Size ${esc(size)}</span><span>·</span><span data-upload-age>Age ${esc(fmtUploadAge(session.age_seconds))}</span><span>·</span><span>Expires <time datetime="${esc(session.expires_at)}" data-upload-expires="${esc(session.expires_at)}">${esc(fmtDateTime(session.expires_at))}</time></span></span>
+                <div class="active-upload-job" data-upload-job ${owner ? "" : "hidden"}>
+                  <div class="active-upload-progress" data-upload-progress>${jobProgressHtml(progress, owner)}</div>
+                </div>
               </div>
-              <button class="btn btn-ghost btn-sm active-upload-remove" type="button" data-action="remove-active-upload" data-session-id="${esc(session.session_id)}" data-upload-action-label="${esc(action.label)}"${title} ${action.disabled ? "disabled" : ""}>${action.html}</button>
+              <div class="active-upload-actions">
+                <button class="btn btn-ghost btn-sm active-upload-cancel" type="button" data-action="cancel-active-upload" data-session-id="${esc(session.session_id)}" data-upload-cancel-label="${esc(cancelLabel)}" ${owner ? "" : "hidden"} ${cancelBusy ? "disabled" : ""}>${cancelHtml}</button>
+                <button class="btn btn-ghost btn-sm active-upload-remove" type="button" data-action="remove-active-upload" data-session-id="${esc(session.session_id)}" data-upload-action-label="${esc(action.label)}"${title} ${action.disabled ? "disabled" : ""}>${action.html}</button>
+              </div>
             </li>`;
   }
 
@@ -113,13 +151,24 @@ export function createStorageController({
       return `<div class="active-uploads" id="active-uploads">
         <div class="active-uploads-head"><h3>Active uploads</h3><span class="tag">0</span></div>
         <p class="hint">No active upload sessions.</p>
+        <p class="sr-only" id="active-uploads-live" role="status" aria-live="polite" aria-atomic="true"></p>
       </div>`;
     }
     return `<div class="active-uploads" id="active-uploads">
         <div class="active-uploads-head"><h3>Active uploads</h3><span class="tag">${activeUploads.length}</span></div>
         <p class="hint">Upload sessions still in use. MacRunner removes them automatically when they expire. Remove one now to delete its files.</p>
         <ul class="backup-list active-upload-list">${activeUploads.map((session) => activeUploadRowHtml(session, owners)).join("")}</ul>
+        <p class="sr-only" id="active-uploads-live" role="status" aria-live="polite" aria-atomic="true"></p>
       </div>`;
+  }
+
+  function cleanSkippedHtml() {
+    const skipped = state.storageCleanSkipped;
+    const count = Math.max(0, Number(skipped?.count) || 0);
+    if (!count) return "";
+    const names = Array.from(new Set((skipped?.names || []).map((name) => String(name || "").trim()).filter(Boolean)));
+    const detail = names.length ? `: ${names.map((name) => esc(name)).join(", ")}` : "";
+    return `<p class="backup-note storage-clean-skipped" role="status" data-clean-skipped="${count}">${icon("info", "icon-sm")}<span>Skipped ${count} in-use upload session${count === 1 ? "" : "s"}${detail}.</span></p>`;
   }
 
   function storageCardHtml() {
@@ -168,6 +217,7 @@ export function createStorageController({
       </div>
       ${snapshot && total > 0 ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Safe to remove: ${esc(fmtBytes(total))}. Items used by a running setup stay disabled.</span></p>` : ""}
       ${state.storageError && snapshot ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.storageError)}</span></div>` : ""}
+      ${cleanSkippedHtml()}
       ${body}
       ${snapshot ? activeUploadsHtml(activeUploads, owners) : ""}
     </section>`;
@@ -186,6 +236,7 @@ export function createStorageController({
       state.storageError,
       state.storageBusy,
       state.storageUploadBusy,
+      state.storageCleanSkipped,
       storageSelectedIds(),
     ]);
   }
@@ -203,22 +254,35 @@ export function createStorageController({
     const sessions = Array.isArray(state.storage.active_uploads) ? state.storage.active_uploads : [];
     const elapsed = snapshotAt ? Math.max(0, (Number(now) - snapshotAt) / 1000) : 0;
     const rows = activeUploadRows();
+    const updates = [];
     for (const session of sessions) {
       const row = rows.get(session.session_id);
       if (!row) continue;
+      const changed = [];
       const ageEl = row.querySelector("[data-upload-age]");
       if (ageEl) {
         const ageText = `Age ${fmtUploadAge(Number(session.age_seconds || 0) + elapsed)}`;
-        if (ageEl.textContent !== ageText) ageEl.textContent = ageText;
+        if (ageEl.textContent !== ageText) {
+          ageEl.textContent = ageText;
+          changed.push(ageText);
+        }
       }
       const timeEl = row.querySelector("time[data-upload-expires]");
       if (timeEl) {
         const iso = String(session.expires_at || "");
-        if (timeEl.getAttribute("datetime") !== iso) timeEl.setAttribute("datetime", iso);
+        const isoChanged = timeEl.getAttribute("datetime") !== iso;
+        if (isoChanged) timeEl.setAttribute("datetime", iso);
         if (timeEl.dataset.uploadExpires !== iso) timeEl.dataset.uploadExpires = iso;
         const expiryText = fmtDateTime(iso);
+        if (isoChanged) changed.push(`Expires ${expiryText}`);
         if (timeEl.textContent !== expiryText) timeEl.textContent = expiryText;
       }
+      if (changed.length) updates.push(`${session.filename || session.session_id}: ${changed.join(", ")}`);
+    }
+    const live = document.getElementById("active-uploads-live");
+    if (live && updates.length) {
+      const announcement = `Active uploads updated. ${updates.join("; ")}`;
+      if (live.textContent !== announcement) live.textContent = announcement;
     }
   }
 
@@ -253,6 +317,42 @@ export function createStorageController({
         }
       } else if (badge) {
         badge.remove();
+      }
+      const jobEl = row.querySelector("[data-upload-job]");
+      if (jobEl) {
+        jobEl.hidden = !owner;
+        if (owner) {
+          const progress = uploadJobProgress(session.session_id);
+          const progressHost = jobEl.querySelector("[data-upload-progress]");
+          if (progressHost) {
+            const indeterminate = progress.percent === null;
+            const bar = progressHost.querySelector("[data-upload-progress-bar]");
+            if (!bar) {
+              progressHost.innerHTML = jobProgressHtml(progress, owner);
+            } else {
+              bar.classList.toggle("is-indeterminate", indeterminate);
+              const fill = bar.querySelector("span");
+              if (fill) {
+                const width = indeterminate ? "" : `${Math.max(4, progress.percent)}%`;
+                if (fill.style.width !== width) fill.style.width = width;
+              }
+              const textEl = progressHost.querySelector("[data-upload-progress-text]");
+              const progressText = progress.text || "Working…";
+              if (textEl && textEl.textContent !== progressText) textEl.textContent = progressText;
+            }
+          }
+        }
+      }
+      const cancelButton = row.querySelector('button[data-action="cancel-active-upload"]');
+      if (cancelButton) {
+        const cancelBusy = state.storageCancelBusy === session.session_id;
+        cancelButton.hidden = !owner;
+        cancelButton.disabled = cancelBusy;
+        const cancelLabel = cancelBusy ? "Canceling…" : "Cancel";
+        if (cancelButton.dataset.uploadCancelLabel !== cancelLabel) {
+          cancelButton.dataset.uploadCancelLabel = cancelLabel;
+          cancelButton.innerHTML = cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`;
+        }
       }
       const action = uploadActionState(session, owner);
       const button = row.querySelector('button[data-action="remove-active-upload"]');
@@ -293,6 +393,7 @@ export function createStorageController({
     if (!inPlace) {
       state.storageLoading = true;
       state.storageError = "";
+      state.storageCleanSkipped = null;
       refreshStorageDom(true);
     }
     try {
@@ -344,12 +445,17 @@ export function createStorageController({
     closeModal({ force: true });
     state.storageBusy = true;
     state.storageError = "";
+    state.storageCleanSkipped = null;
     refreshStorageDom(true);
     try {
       const data = await api("/api/runtime/storage/clean", { method: "POST", json: { ids } });
       state.storage = data.snapshot || state.storage;
       snapshotAt = Date.now();
       state.storageSelected = new Set(storageSafeIds(state.storage));
+      const skipped = Math.max(0, Number(data.skipped_in_use) || 0);
+      state.storageCleanSkipped = skipped
+        ? { count: skipped, names: Array.isArray(data.skipped_in_use_names) ? data.skipped_in_use_names : [] }
+        : null;
       toast(`Freed ${fmtBytes(data.removed_bytes)} in ${data.removed_files || 0} files.`, "success", 6000);
     } catch (error) {
       state.storageError = error.message || "MacRunner could not remove the selected files.";
@@ -361,10 +467,30 @@ export function createStorageController({
     }
   }
 
+  function restoreStorageFocus(sessionId, index) {
+    const host = document.getElementById("runtime-storage-host");
+    if (!host) return;
+    let target = host.querySelector(
+      `.active-upload-row[data-upload-session="${sessionId}"] button[data-action="remove-active-upload"]:not([disabled])`,
+    );
+    if (!target) {
+      const buttons = Array.from(
+        host.querySelectorAll('.active-upload-row button[data-action="remove-active-upload"]:not([disabled])'),
+      );
+      if (buttons.length) target = buttons[Math.min(Math.max(0, Number(index) || 0), buttons.length - 1)];
+    }
+    if (!target) target = host.querySelector('[data-action="refresh-storage"]:not([disabled])');
+    if (target) target.focus({ preventScroll: true });
+  }
+
   async function removeActiveUpload(sessionId) {
-    if (!sessionId || state.storageBusy || state.storageLoading || state.storageUploadBusy) return;
+    if (!sessionId || state.storageBusy || state.storageLoading || state.storageUploadBusy || state.storageCancelBusy) return;
     const session = (state.storage?.active_uploads || []).find((item) => item.session_id === sessionId);
     if (ownerFor(session, activeUploadOwners())) return;
+    const beforeRows = Array.from(
+      document.querySelectorAll("#runtime-storage-host .active-upload-row[data-upload-session]"),
+    );
+    const rowIndex = Math.max(0, beforeRows.findIndex((row) => row.dataset.uploadSession === sessionId));
     state.storageUploadBusy = sessionId;
     state.storageError = "";
     refreshStorageDom(true);
@@ -381,6 +507,74 @@ export function createStorageController({
       state.storageUploadBusy = "";
       refreshStorageDom(true);
       syncStorageSelectionUi();
+      restoreStorageFocus(sessionId, rowIndex);
+    }
+  }
+
+  function openCancelUploadDialog(sessionId) {
+    const session = (state.storage?.active_uploads || []).find((item) => item.session_id === sessionId);
+    if (!session || state.storageCancelBusy) return;
+    const owner = ownerFor(session, activeUploadOwners());
+    if (!owner) return;
+    openModal(
+      modalShell({
+        title: "Cancel this job?",
+        subtitle: "This stops the job and frees its upload session.",
+        size: "modal-sm",
+        body: `<p class="confirm-copy">Stop <strong>${esc(owner)}</strong>? MacRunner will cancel the job and free its upload session. Temporary files for this job are removed.</p>`,
+        footer: `<button class="btn btn-ghost" type="button" data-action="close-modal">Keep job</button><button class="btn btn-primary" type="button" data-action="confirm-cancel-upload" data-session-id="${esc(sessionId)}">${icon("x")}Cancel job</button>`,
+      }),
+      { type: "confirm", dismissible: true },
+    );
+  }
+
+  async function waitForUploadSessionFree(sessionId) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        const data = await api("/api/runtime/storage");
+        const row = (Array.isArray(data?.active_uploads) ? data.active_uploads : []).find(
+          (item) => item.session_id === sessionId,
+        );
+        if (!row || !row.in_use) return true;
+      } catch {
+        return false;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  async function cancelActiveUpload(sessionId) {
+    if (!sessionId || state.storageCancelBusy) return;
+    closeModal({ force: true });
+    state.storageCancelBusy = sessionId;
+    state.storageError = "";
+    refreshStorageDom();
+    try {
+      let result = await cancelUploadJob(sessionId);
+      if (!result || !result.handled) {
+        const data = await api(`/api/runtime/storage/uploads/${encodeURIComponent(sessionId)}/cancel`, {
+          method: "POST",
+          json: {},
+        });
+        result = data?.canceled === false
+          ? { canceled: false, message: data.message || "MacRunner has no running job to cancel for this upload session." }
+          : { canceled: true };
+      }
+      if (result.canceled === false) {
+        toast(result.message || "MacRunner could not cancel this job.", "warn", 5000);
+      } else {
+        const freed = await waitForUploadSessionFree(sessionId);
+        if (freed) toast("Canceled the job. The upload session is free.", "info", 4000);
+        else toast("Cancel requested. The job is still stopping.", "warn", 5000);
+      }
+    } catch (error) {
+      state.storageError = error.message || "MacRunner could not cancel this job.";
+      showError(error, "MacRunner could not cancel this job.");
+    } finally {
+      state.storageCancelBusy = "";
+      await loadStorage({ silent: true, inPlace: true });
+      refreshStorageDom();
     }
   }
 
@@ -397,9 +591,11 @@ export function createStorageController({
   window.setInterval(() => refreshActiveUploadTimes(), ACTIVE_TIME_INTERVAL_MS);
 
   return {
+    cancelActiveUpload,
     cleanStorage,
     handleChange,
     loadStorage,
+    openCancelUploadDialog,
     openCleanStorageDialog,
     refreshActiveUploadTimes,
     refreshStorageDom,

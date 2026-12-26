@@ -1116,6 +1116,19 @@ class BrowserStorageTests(BrowserTestBase):
         os.utime(session_dir, (stamp, stamp))
         return session_dir.stat().st_mtime
 
+    def age_upload_tree(self, session_id, hours=48):
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        stamp = time.time() - hours * 3600
+        for root, dirs, files in os.walk(session_dir, topdown=False):
+            base = Path(root)
+            for name in [*files, *dirs]:
+                try:
+                    os.utime(base / name, (stamp, stamp))
+                except OSError:
+                    pass
+        os.utime(session_dir, (stamp, stamp))
+        return session_dir
+
     def test_active_uploads_card_lists_sessions_with_size_and_age(self):
         file_id = self.begin_upload("Report.dmg", b"hello", total=100)
         folder_id = self.begin_upload("My.app", b"<plist/>", kind="folder")
@@ -1211,11 +1224,11 @@ class BrowserStorageTests(BrowserTestBase):
                 storageError: "", storageSelected: null,
                 install: {
                   running: true,
-                  jobs: [{ id: "j1", name: "Install.dmg", status: "uploading", sessionId: ids.installId }],
+                  jobs: [{ id: "j1", name: "Install.dmg", status: "uploading", statusText: "Uploading Install.dmg…", progress: 0.35, sessionId: ids.installId }],
                   currentSessionId: ids.installId,
                 },
                 transfer: {
-                  busy: true, mode: "send", progress: 0.4, text: "", error: "", result: "",
+                  busy: true, mode: "send", progress: 0.4, text: "Uploading Transfer.zip…", error: "", result: "",
                   folder: "MacRunner", remotePath: "", sessionId: ids.transferId, fileName: "Transfer.zip",
                 },
                 modal: null,
@@ -1265,6 +1278,18 @@ class BrowserStorageTests(BrowserTestBase):
             self.assertEqual(install_button.inner_text().strip(), "In use")
             self.assertTrue(install_button.is_disabled())
             self.assertTrue(transfer_row.locator('button[data-action="remove-active-upload"]').is_disabled())
+            self.assertEqual(install_row.locator("[data-upload-progress-text]").inner_text().strip(), "Uploading Install.dmg…")
+            self.assertEqual(
+                install_row.locator("[data-upload-progress-bar] span").evaluate("(el) => el.style.width"),
+                "35%",
+            )
+            self.assertEqual(transfer_row.locator("[data-upload-progress-text]").inner_text().strip(), "Uploading Transfer.zip…")
+            self.assertEqual(
+                transfer_row.locator("[data-upload-progress-bar] span").evaluate("(el) => el.style.width"),
+                "40%",
+            )
+            self.assertEqual(install_row.locator('button[data-action="cancel-active-upload"]').inner_text().strip(), "Cancel")
+            self.assertTrue(transfer_row.locator('button[data-action="cancel-active-upload"]').is_visible())
 
             page.evaluate("(id) => window.__storageHarness.controller.removeActiveUpload(id)", install_id)
             self.assertEqual(
@@ -1366,6 +1391,149 @@ class BrowserStorageTests(BrowserTestBase):
             timeout=10000,
         )
         self.assertEqual(self.app.uploads.active_sessions(), [])
+        self.assert_clean_console()
+
+    def test_cleanup_reports_skipped_in_use_upload_session(self):
+        keep_id = self.begin_upload("Running job.dmg", b"busy", total=100)
+        keep_dir = self.age_upload_tree(keep_id, 48)
+        self.app.uploads.claim_owner(keep_id, "Running job.dmg")
+        drop_id = self.begin_upload("Old upload.dmg", b"old", total=100)
+        drop_dir = self.age_upload_tree(drop_id, 48)
+        self.open_runtime_storage()
+
+        self.assertIn("Abandoned upload sessions", self.page.locator("#storage-card").inner_text())
+        self.page.locator('[data-action="clean-storage"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-title')?.textContent === 'Remove old MacRunner files?'"
+        )
+        self.page.locator('[data-action="confirm-clean-storage"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('.storage-clean-skipped')?.textContent.includes('Skipped 1 in-use upload session')",
+            timeout=10000,
+        )
+        line = self.page.locator(".storage-clean-skipped").inner_text()
+        self.assertIn("Skipped 1 in-use upload session", line)
+        self.assertIn("Running job.dmg", line)
+        self.assertEqual(self.page.locator(".storage-clean-skipped").get_attribute("data-clean-skipped"), "1")
+        self.assertFalse(drop_dir.exists())
+        self.assertTrue(keep_dir.exists())
+        row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{keep_id}"]')
+        self.assertIn("In use by Running job.dmg", row.inner_text())
+        self.assert_clean_console()
+
+    def test_remove_now_restores_focus_to_next_row_and_refresh_button(self):
+        first_id = self.begin_upload("First.dmg", b"1", total=10)
+        second_id = self.begin_upload("Second.dmg", b"2", total=10)
+        self.open_runtime_storage()
+
+        first_button = self.page.locator(
+            f'#storage-card .active-upload-row[data-upload-session="{first_id}"] button[data-action="remove-active-upload"]'
+        )
+        first_button.focus()
+        first_button.click()
+        self.page.wait_for_function(
+            "(id) => !document.querySelector('#storage-card .active-upload-row[data-upload-session=\"' + id + '\"]')",
+            arg=first_id,
+        )
+        self.page.wait_for_function(
+            """(id) => document.activeElement?.dataset?.action === 'remove-active-upload'
+                && document.activeElement?.dataset?.sessionId === id""",
+            arg=second_id,
+        )
+        second_button = self.page.locator(
+            f'#storage-card .active-upload-row[data-upload-session="{second_id}"] button[data-action="remove-active-upload"]'
+        )
+        second_button.click()
+        self.page.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')")
+        self.page.wait_for_function("() => document.activeElement?.dataset?.action === 'refresh-storage'")
+        self.assert_clean_console()
+
+    def test_active_upload_live_region_announces_age_and_expiry_updates(self):
+        session_id = self.begin_upload("Live.dmg", b"abc", total=200)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        old_mtime = time.time() - 3 * 3600
+        os.utime(session_dir, (old_mtime, old_mtime))
+        self._rewrite_upload_created_at(session_id, 2)
+        self.open_runtime_storage()
+
+        live = self.page.locator("#active-uploads-live")
+        self.assertEqual(live.get_attribute("role"), "status")
+        self.assertEqual(live.get_attribute("aria-live"), "polite")
+        self.assertEqual(live.get_attribute("aria-atomic"), "true")
+        self.assertEqual(live.inner_text().strip(), "")
+
+        self.app.uploads.write_chunk(session_id, None, 3, io.BytesIO(b"def"), 3, total=200)
+        self._rewrite_upload_created_at(session_id, 4)
+        self.page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_function(
+            """() => {
+              const text = document.querySelector('#active-uploads-live')?.textContent || '';
+              return text.includes('Active uploads updated') && text.includes('Live.dmg')
+                && text.includes('Age 4h') && text.includes('Expires ');
+            }""",
+            timeout=15000,
+        )
+        announcement = self.page.locator("#active-uploads-live").text_content()
+        self.assertIn("Active uploads updated", announcement)
+        self.assertIn("Age 4h", announcement)
+        self.assertIn("Expires ", announcement)
+        self.assert_clean_console()
+
+    def test_in_use_row_shows_progress_and_cancel_frees_upload(self):
+        self.open_runtime_storage()
+        self.page.wait_for_selector("#transfer-card")
+        self.page.evaluate(
+            """() => {
+              const realXhr = window.XMLHttpRequest;
+              window.__realXhr = realXhr;
+              window.__uploadAborted = false;
+              window.__holdingXhr = null;
+              class HoldingXhr {
+                constructor() { this.upload = {}; }
+                open(method, url) { this.method = method; this.url = url; window.__holdingXhr = this; }
+                setRequestHeader() {}
+                abort() { window.__uploadAborted = true; if (this.onabort) this.onabort(); }
+                send() {}
+              }
+              window.XMLHttpRequest = HoldingXhr;
+            }"""
+        )
+        try:
+            self.page.set_input_files(
+                "#transfer-file-input",
+                {"name": "Hold.dmg", "mimeType": "application/octet-stream", "buffer": b"hold-me"},
+            )
+            self.page.wait_for_function(
+                """() => Array.from(document.querySelectorAll('#storage-card .active-upload-row'))
+                  .some((row) => row.textContent.includes('Hold.dmg') && row.textContent.includes('In use by Hold.dmg'))""",
+                timeout=10000,
+            )
+            row = self.page.locator("#storage-card .active-upload-row").filter(has_text="Hold.dmg")
+            self.assertIn("Hold.dmg", row.locator("[data-upload-progress-text]").inner_text())
+            self.assertEqual(row.locator("[data-upload-progress-bar]").count(), 1)
+            cancel_button = row.locator('button[data-action="cancel-active-upload"]')
+            self.assertEqual(cancel_button.inner_text().strip(), "Cancel")
+            session_id = self.app.uploads.active_sessions()[0]["session_id"]
+            session_dir = self.data_dir / "tmp" / "uploads" / session_id
+            self.assertTrue(session_dir.is_dir())
+
+            cancel_button.click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#modal-title')?.textContent === 'Cancel this job?'"
+            )
+            self.assertIn("Hold.dmg", self.page.locator("#modal-body").inner_text())
+            self.assertTrue(session_dir.is_dir())
+            self.page.locator('[data-action="confirm-cancel-upload"]').click()
+            self.page.wait_for_function(
+                "() => !document.querySelector('#storage-card .active-upload-row')", timeout=15000
+            )
+            self.assertTrue(self.page.evaluate("() => window.__uploadAborted"))
+            self.assertFalse(session_dir.exists())
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('Canceled the job')", timeout=5000
+            )
+        finally:
+            self.page.evaluate("() => { if (window.__realXhr) window.XMLHttpRequest = window.__realXhr; }")
         self.assert_clean_console()
 
     def _rewrite_upload_created_at(self, session_id, hours_ago):

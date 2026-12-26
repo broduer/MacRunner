@@ -1282,8 +1282,13 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .active-upload-row { justify-content: space-between; gap: 12px; }
 .active-upload-row .backup-main { min-width: 0; }
 .active-upload-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.active-upload-remove { flex: none; white-space: nowrap; }
+.active-upload-actions { flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.active-upload-remove, .active-upload-cancel { flex: none; white-space: nowrap; }
 .active-upload-in-use { border-color: #e3c276; background: #fff7df; color: #77520a; }
+.active-upload-job { margin-top: 7px; }
+.active-upload-progress { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.active-upload-progress .progress { flex: 1; max-width: 190px; height: 6px; }
+.storage-clean-skipped { margin: 8px 0 0; }
 @media (max-width: 600px) {
   .active-upload-row { flex-wrap: wrap; }
   .active-upload-remove { margin-left: auto; }

@@ -24,6 +24,7 @@ export function createInstallFlowController({
   uploadError,
   uploadResumable,
   onUploadOwnerChange = () => {},
+  onUploadProgress = () => {},
 }) {
   let installRenderTimer = null;
   let dragDepth = 0;
@@ -353,6 +354,14 @@ export function createInstallFlowController({
     renderInstallModal();
     try {
       const result = await api("/api/install/pkg-guide", { method: "POST", json: { session_id: sessionId } });
+      if (result?.canceled) {
+        job.sessionId = null;
+        job.guide = { ...(job.guide || {}), session_id: "" };
+        job.guideError = "The copy to the Mac was canceled.";
+        job.guideStatus = "";
+        toast("The copy to the Mac was canceled.", "info", 4000);
+        return;
+      }
       job.sessionId = null;
       job.guide = { ...(job.guide || {}), session_id: "" };
       job.guideSent = true;
@@ -397,12 +406,14 @@ export function createInstallFlowController({
           total: job.size,
           chunkSize: begin.chunk_size,
           signal,
+          lease: true,
           onProgress: (loaded) => {
             job.uploaded = loaded;
             job.progress = job.size ? (loaded / job.size) * 0.96 : 0.5;
             const pct = job.size ? Math.round((loaded / job.size) * 100) : 100;
             job.statusText = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(job.size)} · ${pct}%`;
             scheduleInstallModalUpdate();
+            onUploadProgress();
           },
         });
       } else {
@@ -422,12 +433,14 @@ export function createInstallFlowController({
             total: entry.file.size,
             chunkSize: begin.chunk_size,
             signal,
+            lease: true,
             onProgress: (loaded) => {
               const overall = base + loaded;
               job.uploaded = overall;
               job.progress = job.totalBytes ? Math.min(0.96, (overall / job.totalBytes) * 0.96) : 0.5;
               job.statusText = `Uploading file ${index + 1} of ${job.entries.length} · ${fmtBytes(overall)} of ${fmtBytes(job.totalBytes)}`;
               scheduleInstallModalUpdate();
+              onUploadProgress();
             },
           });
           job.uploaded = base + entry.file.size;
@@ -439,6 +452,7 @@ export function createInstallFlowController({
       job.progress = 0.97;
       job.statusText = "Reading the app and adding it to the library…";
       renderInstallModal();
+      onUploadProgress();
       const started = await api("/api/install/commit", { method: "POST", json: { session_id: job.sessionId, background: true } });
       let info = started.job;
       const jobId = info?.id;
@@ -458,10 +472,15 @@ export function createInstallFlowController({
         job.progress = 0.97 + Math.max(0, Math.min(0.029, (Number(info.progress) || 0) * 0.029));
         job.statusText = info.message || (info.phase === "installing" ? "Installing the app…" : "Reading the app…");
         scheduleInstallModalUpdate();
+        onUploadProgress();
       }
       if (!info || info.status !== "done") {
         const failure = info?.error;
-        const error = uploadError(failure?.message || "The app could not be installed.", failure?.code || "install_failed");
+        const canceledJob = info?.status === "canceled";
+        const error = uploadError(
+          canceledJob ? "The install was canceled." : (failure?.message || "The app could not be installed."),
+          canceledJob ? "install_canceled" : (failure?.code || "install_failed"),
+        );
         error.data = failure?.data || null;
         error.logId = info?.log_id || failure?.log_id || "";
         throw error;
@@ -476,10 +495,10 @@ export function createInstallFlowController({
       await refreshOverview({ silent: true });
       loadDoctor({ quiet: true });
     } catch (error) {
-      if (state.install.cancelRequested || error.code === "upload_canceled") {
+      if (state.install.cancelRequested || error.code === "upload_canceled" || error.code === "install_canceled") {
         job.canceled = true;
         job.status = "canceled";
-        job.statusText = "Upload canceled";
+        job.statusText = error.code === "install_canceled" ? "Install canceled" : "Upload canceled";
         job.error = "";
         job.progress = 0;
         if (job.sessionId) {
@@ -527,10 +546,6 @@ export function createInstallFlowController({
     const controller = state.install.abortController;
     if (controller) {
       try { controller.abort(); } catch { /* ignore */ }
-    }
-    const sessionId = state.install.currentSessionId;
-    if (sessionId) {
-      try { await api(`/api/install/upload/${sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
     }
     renderInstallModal();
     toast("Canceling the upload…", "info", 3000);

@@ -133,11 +133,13 @@ const state = {
   diskError: "",
   diskResult: null,
   diskResizeGb: null,
-  transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "", sessionId: "", fileName: "" },
+  transfer: { busy: false, phase: "", mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "", sessionId: "", fileName: "" },
   storage: null,
   storageLoading: false,
   storageBusy: false,
   storageUploadBusy: "",
+  storageCancelBusy: "",
+  storageCleanSkipped: null,
   storageError: "",
   storageSelected: null,
 };
@@ -176,12 +178,15 @@ const storage = createStorageController({
   modalShell,
   openModal,
   closeModal,
+  cancelUploadJob: (sessionId) => cancelUploadJob(sessionId),
 });
 
 const {
+  cancelActiveUpload,
   cleanStorage,
   handleChange: handleStorageChange,
   loadStorage,
+  openCancelUploadDialog,
   openCleanStorageDialog,
   refreshStorageDom,
   removeActiveUpload,
@@ -391,6 +396,7 @@ const {
     refreshStorageDom();
     loadStorage({ silent: true, inPlace: true });
   },
+  onUploadProgress: () => refreshStorageDom(),
 });
 
 const {
@@ -968,6 +974,26 @@ function refreshTransferDom(force = false) {
   replaceCardHtml(host, transferCardHtml());
 }
 
+let transferAbortController = null;
+
+async function cancelUploadJob(sessionId) {
+  if (!sessionId) return { handled: false };
+  if (
+    state.transfer.busy &&
+    state.transfer.sessionId === sessionId &&
+    state.transfer.phase !== "send" &&
+    transferAbortController
+  ) {
+    transferAbortController.abort();
+    return { handled: true };
+  }
+  if (state.install.currentSessionId === sessionId && state.install.cancellable) {
+    await cancelInstallUpload();
+    return { handled: true };
+  }
+  return { handled: false };
+}
+
 async function handleTransferFileInput(event) {
   const input = event.target;
   const file = input.files?.[0];
@@ -975,7 +1001,9 @@ async function handleTransferFileInput(event) {
   if (!file || state.transfer.busy) return;
   const folderInput = document.getElementById("transfer-send-folder");
   const folder = String(folderInput?.value ?? state.transfer.folder ?? "MacRunner").trim() || "MacRunner";
-  state.transfer = { ...state.transfer, busy: true, mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder, sessionId: "", fileName: file.name };
+  const controller = new AbortController();
+  transferAbortController = controller;
+  state.transfer = { ...state.transfer, busy: true, phase: "upload", mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder, sessionId: "", fileName: file.name };
   refreshTransferDom(true);
   refreshStorageDom();
   let sessionId = null;
@@ -991,29 +1019,49 @@ async function handleTransferFileInput(event) {
       fileKey: begin.filename,
       total: file.size,
       chunkSize: begin.chunk_size,
+      signal: controller.signal,
+      lease: true,
       onProgress: (loaded) => {
         state.transfer.progress = file.size ? Math.min(0.96, (loaded / file.size) * 0.96) : 0.5;
         state.transfer.text = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(file.size)}…`;
         refreshTransferDom(true);
+        refreshStorageDom();
       },
     });
+    state.transfer.phase = "send";
     state.transfer.progress = 0.97;
     state.transfer.text = "Sending the file to the Mac through SSH…";
     refreshTransferDom(true);
+    refreshStorageDom();
     const data = await api("/api/transfer/send", { method: "POST", json: { session_id: sessionId, folder } });
     sessionId = null;
     state.transfer.sessionId = "";
-    state.transfer.progress = 1;
-    state.transfer.result = `Sent ${data.filename} (${fmtBytes(data.size_bytes)}) to ${data.remote_path}.`;
-    toast(state.transfer.result, "success", 6500);
+    if (data?.canceled) {
+      state.transfer.progress = 0;
+      state.transfer.result = `Canceled sending ${file.name}.`;
+      toast("The file transfer was canceled.", "info", 4000);
+    } else {
+      state.transfer.progress = 1;
+      state.transfer.result = `Sent ${data.filename} (${fmtBytes(data.size_bytes)}) to ${data.remote_path}.`;
+      toast(state.transfer.result, "success", 6500);
+    }
   } catch (error) {
-    state.transfer.error = error.message || "MacRunner could not send the file to the Mac.";
+    const canceled = error.code === "upload_canceled" || error.code === "transfer_canceled" || controller.signal.aborted;
     if (sessionId) {
       try { await api(`/api/install/upload/${sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
     }
-    toast(state.transfer.error, "error", 7000);
+    if (canceled) {
+      state.transfer.error = "";
+      state.transfer.result = `Canceled sending ${file.name}.`;
+      toast("The file transfer was canceled.", "info", 4000);
+    } else {
+      state.transfer.error = error.message || "MacRunner could not send the file to the Mac.";
+      toast(state.transfer.error, "error", 7000);
+    }
   } finally {
+    if (transferAbortController === controller) transferAbortController = null;
     state.transfer.busy = false;
+    state.transfer.phase = "";
     state.transfer.sessionId = "";
     state.transfer.fileName = "";
     refreshTransferDom(true);
@@ -2236,6 +2284,12 @@ async function handleDocumentClick(event) {
       break;
     case "remove-active-upload":
       removeActiveUpload(actionEl.dataset.sessionId);
+      break;
+    case "cancel-active-upload":
+      openCancelUploadDialog(actionEl.dataset.sessionId);
+      break;
+    case "confirm-cancel-upload":
+      cancelActiveUpload(actionEl.dataset.sessionId);
       break;
     case "refresh-log":
       loadVmLogs();
