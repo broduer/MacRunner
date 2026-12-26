@@ -169,6 +169,15 @@ class StorageManager:
     def _normalized(path: Path) -> str:
         return os.path.normcase(os.path.abspath(str(path)))
 
+    def _upload_is_owned(self, name: str) -> bool:
+        owner_of = getattr(self.uploads, "owner_of", None)
+        if not callable(owner_of):
+            return False
+        try:
+            return bool(owner_of(name))
+        except Exception:
+            return True
+
     def _allowed_parent(self, item_id: str, target: Path) -> Path | None:
         name = target.name
         if item_id == "tools-cache":
@@ -339,13 +348,17 @@ class StorageManager:
                     stale.append(child)
             return stale
 
+        stale_uploads = [
+            target for target in stale_direct(self.uploads_root, cutoff=upload_cutoff)
+            if not self._upload_is_owned(target.name)
+        ]
         items.append(
             self._item(
                 "stale-uploads",
                 "Abandoned upload sessions",
                 f"Incomplete app uploads older than {upload_hours} hours.",
                 self.uploads_root,
-                stale_direct(self.uploads_root, cutoff=upload_cutoff),
+                stale_uploads,
                 safe=True,
                 active=False,
                 reason=f"Upload sessions older than {upload_hours} hours. Delete them to free disk space.",
@@ -440,6 +453,8 @@ class StorageManager:
                     continue
                 removed_any = False
                 for target in list(item.get("_targets") or []):
+                    if item_id == "stale-uploads" and self._upload_is_owned(target.name):
+                        continue
                     if not self._valid_target(item_id, target):
                         continue
                     before_bytes, before_files, _newest = _tree_stats(target)
