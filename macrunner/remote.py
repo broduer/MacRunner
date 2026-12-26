@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -330,7 +331,12 @@ class MacHost:
         remote_relative: str,
         timeout: int = 1800,
         progress: Callable[[int, int], None] | None = None,
+        cancel_event: Any = None,
     ) -> None:
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
+
         self.validate(need_upload=True)
         if not REMOTE_REL_RE.fullmatch(remote_relative) or ".." in remote_relative:
             raise RemoteError("The remote upload path is not valid.")
@@ -371,6 +377,7 @@ class MacHost:
             except Exception:
                 pass
 
+        check_cancel()
         report(0)
         try:
             proc = subprocess.Popen(
@@ -390,6 +397,7 @@ class MacHost:
             assert proc.stdin is not None
             with local_path.open("rb") as handle:
                 while True:
+                    check_cancel()
                     if deadline is not None and time.monotonic() > deadline:
                         timed_out = True
                         break
@@ -410,16 +418,37 @@ class MacHost:
             if timed_out:
                 stop_process()
                 raise RemoteError("Uploading the app to the Mac timed out.")
-            remaining = None if deadline is None else max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
+            finished = threading.Event()
+            wait_result: dict[str, Any] = {}
+
+            def wait_for_exit() -> None:
+                try:
+                    proc.wait()
+                except subprocess.TimeoutExpired:
+                    wait_result["timeout"] = True
+                except Exception as exc:  # noqa: BLE001 - keep the wait error for the caller
+                    wait_result["error"] = exc
+                finally:
+                    finished.set()
+
+            threading.Thread(target=wait_for_exit, name="macrunner-upload-wait", daemon=True).start()
+            while not finished.is_set():
+                check_cancel()
+                if deadline is not None and time.monotonic() >= deadline:
+                    stop_process()
+                    raise RemoteError("Uploading the app to the Mac timed out.")
+                finished.wait(0.1)
+            if wait_result.get("timeout"):
                 stop_process()
-                raise RemoteError("Uploading the app to the Mac timed out.") from None
+                raise RemoteError("Uploading the app to the Mac timed out.")
+            if wait_result.get("error") is not None:
+                raise wait_result["error"]
             stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr is not None else ""
             if proc.returncode != 0:
                 raise RemoteError(friendly_ssh_error(stderr, self.host, self.port))
-        except RemoteError:
+        except RemoteError as exc:
+            if exc.code == "transfer_canceled":
+                stop_process()
             raise
         except OSError as exc:
             stop_process()
@@ -685,8 +714,19 @@ echo "MACRUNNER_REMOVED"
 
     # ---- file transfer --------------------------------------------------
 
-    def send_file(self, local_path: Path, folder: str = "MacRunner", timeout: int = 1800) -> dict[str, Any]:
+    def send_file(
+        self,
+        local_path: Path,
+        folder: str = "MacRunner",
+        timeout: int = 1800,
+        cancel_event: Any = None,
+    ) -> dict[str, Any]:
         """Upload one file into a folder inside the Mac user's home."""
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
+
+        check_cancel()
         self.validate(need_upload=True)
         source = Path(local_path)
         if not source.is_file():
@@ -698,7 +738,8 @@ echo "MACRUNNER_REMOVED"
         remote_folder = _transfer_folder(folder)
         temp_name = f"transfer-{uuid.uuid4().hex[:12]}.bin"
         remote_rel = f".macrunner/incoming/{temp_name}"
-        self.upload(source, remote_rel, timeout=timeout)
+        self.upload(source, remote_rel, timeout=timeout, cancel_event=cancel_event)
+        check_cancel()
         quoted_dir = shell_quote(remote_folder)
         quoted_name = shell_quote(filename)
         script = f"""set -eu

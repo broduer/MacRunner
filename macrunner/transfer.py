@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -41,6 +43,8 @@ class TransferManager:
         self.installer = installer
         self.root = self.data_dir / "tmp" / "transfers"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._sends_lock = threading.Lock()
+        self._sends: dict[str, threading.Event] = {}
         self.cleanup_stale()
 
     def cleanup_stale(self, max_age_hours: int = 24) -> None:
@@ -73,6 +77,28 @@ class TransferManager:
             raise
         return {"ok": True, **result}
 
+    def cancel_send(self, session_id: str) -> bool:
+        """Ask an active SSH send for this upload session to stop. Returns True when found."""
+        if not isinstance(session_id, str) or not TOKEN_RE.fullmatch(session_id):
+            return False
+        with self._sends_lock:
+            event = self._sends.get(session_id)
+            if event is None:
+                return False
+            event.set()
+            return True
+
+    @staticmethod
+    def _send_file(host: Any, source: Path, folder: str, cancel_event: threading.Event) -> Any:
+        send = host.send_file
+        try:
+            params = inspect.signature(send).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "cancel_event" in params:
+            return send(source, folder=folder, cancel_event=cancel_event)
+        return send(source, folder=folder)
+
     def send_uploaded(self, session_id: str, folder: str = "MacRunner", *, open_after: bool = False) -> dict[str, Any]:
         self.runtime.require_online()
         meta, source, _directory = self.uploads.prepare_commit(session_id)
@@ -82,22 +108,38 @@ class TransferManager:
         release = getattr(self.uploads, "release_owner", None)
         if callable(claim):
             claim(session_id, str(meta.get("filename") or source.name or "File transfer"))
+        cancel_event = threading.Event()
+        with self._sends_lock:
+            self._sends[session_id] = cancel_event
         try:
             host = self.runtime.get_host()
             try:
-                result = host.send_file(source, folder=folder)
+                result = self._send_file(host, source, folder, cancel_event)
+                if cancel_event.is_set():
+                    raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
                 if open_after:
                     remote_path = str(result.get("remote_path") or f"~/{result.get('folder') or folder}/{result.get('filename') or source.name}")
                     opened = host.run(f"open {_remote_path_expression(remote_path)}", timeout=60)
+                    if cancel_event.is_set():
+                        raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
                     if not opened.ok:
                         raise RemoteError(parse_remote_error(opened))
                     result = {**result, "opened": True}
-            except RemoteError:
+            except RemoteError as exc:
+                if exc.code == "transfer_canceled" or cancel_event.is_set():
+                    self.uploads.discard(session_id)
+                    raise TransferError("The file transfer was canceled.", code="transfer_canceled", status=409) from None
                 self.runtime.invalidate()
                 raise
+            if cancel_event.is_set():
+                self.uploads.discard(session_id)
+                raise TransferError("The file transfer was canceled.", code="transfer_canceled", status=409)
             self.uploads.discard(session_id)
             return {"ok": True, **result}
         finally:
+            with self._sends_lock:
+                if self._sends.get(session_id) is cancel_event:
+                    self._sends.pop(session_id, None)
             if callable(release):
                 release(session_id)
 

@@ -24,6 +24,7 @@ DEFAULT_UPLOAD_TTL_HOURS = 24.0
 MIN_UPLOAD_TTL_HOURS = 1.0
 MAX_UPLOAD_TTL_HOURS = 24.0 * 30
 UPLOAD_CLEANUP_INTERVAL_SECONDS = 3600.0
+UPLOAD_LEASE_SECONDS = 20.0
 
 
 def _max_upload_bytes() -> int:
@@ -89,16 +90,58 @@ def _parse_timestamp(value: Any) -> float | None:
 
 
 class UploadStore:
-    def __init__(self, data_dir: Path, max_bytes: int | None = None, max_age_hours: float | None = None):
+    def __init__(
+        self,
+        data_dir: Path,
+        max_bytes: int | None = None,
+        max_age_hours: float | None = None,
+        lease_seconds: float | None = None,
+    ):
         self.root = Path(data_dir) / "tmp" / "uploads"
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
         self.max_age_hours = upload_max_age_hours() if max_age_hours is None else max(0.0, float(max_age_hours))
+        self.lease_seconds = UPLOAD_LEASE_SECONDS if lease_seconds is None else max(0.0, float(lease_seconds))
         self.chunk_size = CHUNK_SIZE
         self._lock = threading.RLock()
         self._owners: dict[str, str] = {}
+        self._leases: dict[str, tuple[str, float]] = {}
 
     # ---- sessions -------------------------------------------------------
+
+    def _active_lease_locked(self, session_id: str, now: float | None = None) -> tuple[str, float] | None:
+        lease = self._leases.get(session_id)
+        if lease is None:
+            return None
+        name, expires = lease
+        if (time.time() if now is None else now) >= expires:
+            self._leases.pop(session_id, None)
+            return None
+        return lease
+
+    def acquire_lease(self, session_id: str, job_name: str = "", timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Hold the session during its upload phase. The lease expires without a renew."""
+        with self._lock:
+            _directory, meta = self._meta(session_id)
+            owner = self._owners.get(session_id, "")
+            if owner:
+                return {"ok": True, "leased": False, "job_name": owner}
+            name = str(job_name or "").strip() or str(meta.get("filename") or "").strip() or "Upload"
+            name = name[:200]
+            seconds = self.lease_seconds if timeout_seconds is None else max(0.0, float(timeout_seconds))
+            expires = time.time() + seconds
+            self._leases[session_id] = (name, expires)
+            return {"ok": True, "leased": True, "job_name": name, "expires_at": _iso_timestamp(expires)}
+
+    def release_lease(self, session_id: str) -> bool:
+        """Clear an upload lease. Returns True when a lease was present."""
+        with self._lock:
+            return self._leases.pop(session_id, None) is not None
+
+    def lease_of(self, session_id: str) -> str:
+        with self._lock:
+            lease = self._active_lease_locked(session_id)
+            return lease[0] if lease is not None else ""
 
     def claim_owner(self, session_id: str, job_name: str) -> None:
         """Mark a live session as used by a running install or transfer job."""
@@ -107,6 +150,7 @@ class UploadStore:
         name = str(job_name or "").strip() or "Upload job"
         with self._lock:
             self._owners[session_id] = name[:200]
+            self._leases.pop(session_id, None)
 
     def release_owner(self, session_id: str) -> None:
         """Clear the running job mark for a session."""
@@ -115,7 +159,11 @@ class UploadStore:
 
     def owner_of(self, session_id: str) -> str:
         with self._lock:
-            return self._owners.get(session_id, "")
+            owner = self._owners.get(session_id, "")
+            if owner:
+                return owner
+            lease = self._active_lease_locked(session_id)
+            return lease[0] if lease is not None else ""
 
     def cleanup_stale(self, max_age_hours: float | None = None) -> int:
         """Remove upload sessions with no activity for longer than the time limit."""
@@ -131,7 +179,7 @@ class UploadStore:
                 try:
                     if child.is_symlink():
                         continue
-                    if child.is_dir() and child.name in self._owners:
+                    if child.is_dir() and (child.name in self._owners or self._active_lease_locked(child.name) is not None):
                         continue
                     if child.is_dir() and child.stat().st_mtime < cutoff:
                         shutil.rmtree(child, ignore_errors=True)
@@ -175,7 +223,8 @@ class UploadStore:
                     if not meta_path.is_file():
                         continue
                     last_activity = child.stat().st_mtime
-                    owner = self._owners.get(child.name, "")
+                    lease = self._active_lease_locked(child.name, now)
+                    owner = self._owners.get(child.name, "") or (lease[0] if lease is not None else "")
                     if not owner and last_activity < now - ttl_seconds:
                         continue
                     meta = read_json(meta_path, None)
@@ -284,6 +333,7 @@ class UploadStore:
             return
         with self._lock:
             self._owners.pop(session_id, None)
+            self._leases.pop(session_id, None)
             shutil.rmtree(self.root / session_id, ignore_errors=True)
 
     def remove_session(self, session_id: str) -> dict[str, Any]:
@@ -294,7 +344,8 @@ class UploadStore:
             directory = self.root / session_id
             if directory.is_symlink() or not directory.is_dir() or not (directory / "meta.json").is_file():
                 raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
-            owner = self._owners.get(session_id, "")
+            lease = self._active_lease_locked(session_id)
+            owner = self._owners.get(session_id, "") or (lease[0] if lease is not None else "")
             if owner:
                 raise AppError(
                     f"This upload session is in use by {owner}. Wait for that job to finish.",
@@ -309,6 +360,7 @@ class UploadStore:
             if directory.exists():
                 raise AppError("MacRunner could not remove this upload session.", code="upload_failed", status=500)
             self._owners.pop(session_id, None)
+            self._leases.pop(session_id, None)
             return {
                 "removed": session_id,
                 "filename": filename,

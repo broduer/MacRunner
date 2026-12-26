@@ -409,6 +409,63 @@ class UploadStoreTests(unittest.TestCase):
         self.assertEqual(removed["removed"], session_id)
         self.assertFalse(session_dir.exists())
 
+    def test_upload_lease_blocks_remove_and_shows_in_use_until_released(self):
+        session_id = self.begin_file("Lease.dmg")["session_id"]
+        self.store.write_chunk(session_id, None, 0, io.BytesIO(b"part"), 4, total=10)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        with mock.patch("macrunner.uploads.time.time", return_value=1000.0):
+            result = self.store.acquire_lease(session_id, "Lease.dmg", timeout_seconds=20)
+            self.assertTrue(result["leased"])
+            self.assertEqual(result["job_name"], "Lease.dmg")
+            self.assertEqual(self.store.lease_of(session_id), "Lease.dmg")
+            self.assertEqual(self.store.owner_of(session_id), "Lease.dmg")
+            row = self.store.active_sessions()[0]
+            self.assertTrue(row["in_use"])
+            self.assertEqual(row["job_name"], "Lease.dmg")
+            self.assertEqual(self.store.cleanup_stale(), 0)
+            with self.assertRaises(AppError) as ctx:
+                self.store.remove_session(session_id)
+            self.assertEqual(ctx.exception.code, "upload_in_use")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertIn("Lease.dmg", ctx.exception.message)
+            self.assertTrue(session_dir.is_dir())
+
+            self.assertTrue(self.store.release_lease(session_id))
+            self.assertFalse(self.store.release_lease(session_id))
+            self.assertEqual(self.store.lease_of(session_id), "")
+            self.assertFalse(self.store.active_sessions()[0]["in_use"])
+            removed = self.store.remove_session(session_id)
+            self.assertEqual(removed["removed"], session_id)
+            self.assertFalse(session_dir.exists())
+
+    def test_upload_lease_expires_without_renew(self):
+        session_id = self.begin_file("Abandoned.dmg")["session_id"]
+        self.store.write_chunk(session_id, None, 0, io.BytesIO(b"part"), 4, total=10)
+        with mock.patch("macrunner.uploads.time.time", return_value=1000.0):
+            self.assertTrue(self.store.acquire_lease(session_id, "Abandoned.dmg", timeout_seconds=20)["leased"])
+        with mock.patch("macrunner.uploads.time.time", return_value=1021.0):
+            self.assertEqual(self.store.lease_of(session_id), "")
+            row = self.store.active_sessions()[0]
+            self.assertFalse(row["in_use"])
+            self.assertEqual(row["job_name"], "")
+            self.assertEqual(self.store.owner_of(session_id), "")
+            removed = self.store.remove_session(session_id)
+            self.assertEqual(removed["removed"], session_id)
+
+    def test_claim_replaces_upload_lease_and_blocks_late_renew(self):
+        session_id = self.begin_file("Claimed.dmg")["session_id"]
+        self.store.acquire_lease(session_id, "Claimed.dmg", timeout_seconds=20)
+        self.store.claim_owner(session_id, "Claimed.dmg")
+        self.assertEqual(self.store.lease_of(session_id), "")
+        self.assertEqual(self.store.owner_of(session_id), "Claimed.dmg")
+        late = self.store.acquire_lease(session_id, "Claimed.dmg", timeout_seconds=20)
+        self.assertFalse(late["leased"])
+        self.assertEqual(late["job_name"], "Claimed.dmg")
+        self.assertEqual(self.store.lease_of(session_id), "")
+        self.store.release_owner(session_id)
+        self.assertEqual(self.store.owner_of(session_id), "")
+        self.store.remove_session(session_id)
+
     def test_claimed_session_survives_stale_cleanup_until_released(self):
         session_id = self.begin_file("Running.dmg")["session_id"]
         session_dir = self.age_session(session_id)

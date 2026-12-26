@@ -239,6 +239,51 @@ class BackgroundInstallApiTests(ApiTestBase):
         self.assertEqual(finished["error"]["code"], "bad_app")
         self.assertIn("not a valid app", finished["error"]["message"])
 
+    def test_cancel_running_background_install_frees_session(self):
+        session_id = self._upload("Cancel.dmg")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        entered = threading.Event()
+        stop = threading.Event()
+
+        def fake_install(target, move_source=False, log=None, progress=None):
+            entered.set()
+            deadline = time.time() + 5
+            while time.time() < deadline and not stop.is_set():
+                if progress:
+                    progress(0.5, "Installing Cancel.app…")
+                time.sleep(0.02)
+            return {"app": {"id": "abcdef012345", "name": "Cancel", "bundle_name": "Cancel.app"}, "warnings": []}
+
+        with mock.patch.object(self.app.installer, "install_path", side_effect=fake_install):
+            try:
+                status, _headers, data = self.json_request(
+                    "POST", "/api/install/commit", {"session_id": session_id, "background": True}
+                )
+                self.assertEqual(status, 202, data)
+                job_id = data["job"]["id"]
+                self.assertTrue(entered.wait(2))
+                status, _headers, blocked = self.json_request("DELETE", f"/api/install/upload/{session_id}")
+                self.assertEqual(status, 409, blocked)
+                self.assertEqual(blocked["error"]["code"], "upload_in_use")
+                self.assertTrue(session_dir.is_dir())
+                status, _headers, cancel = self.json_request(
+                    "POST", f"/api/runtime/storage/uploads/{session_id}/cancel", {}
+                )
+                self.assertEqual(status, 200, cancel)
+                self.assertTrue(cancel["canceled"])
+                finished = self._wait_job(job_id)
+            finally:
+                stop.set()
+        self.assertEqual(finished["status"], "canceled")
+        self.assertEqual(finished["message"], "Canceled")
+        self.assertFalse(session_dir.exists())
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(session_id, {item["session_id"] for item in data["active_uploads"]})
+        status, _headers, error = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "upload_not_found")
+
     def test_unknown_or_bad_job_id(self):
         status, _headers, data = self.json_request("GET", "/api/install/jobs/0123456789abcdef")
         self.assertEqual(status, 404)
@@ -365,6 +410,65 @@ class StorageApiTests(ApiTestBase):
         status, _headers, error = self.json_request("DELETE", "/api/runtime/storage/uploads/bad-id")
         self.assertEqual(status, 404)
         self.assertEqual(error["error"]["code"], "not_found")
+
+    def test_upload_lease_blocks_direct_delete_until_released(self):
+        session_id = self._complete_upload("Lease.dmg", b"lease-bytes")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        status, _headers, lease = self.json_request(
+            "POST", f"/api/install/upload/{session_id}/lease", {"job_name": "Lease.dmg"}
+        )
+        self.assertEqual(status, 200, lease)
+        self.assertTrue(lease["leased"])
+        self.assertEqual(lease["job_name"], "Lease.dmg")
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        active = {item["session_id"]: item for item in data["active_uploads"]}
+        self.assertTrue(active[session_id]["in_use"])
+        self.assertEqual(active[session_id]["job_name"], "Lease.dmg")
+        status, _headers, error = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error["error"]["code"], "upload_in_use")
+        self.assertIn("Lease.dmg", error["error"]["message"])
+        self.assertTrue(session_dir.is_dir())
+        status, _headers, error = self.json_request("DELETE", f"/api/install/upload/{session_id}")
+        self.assertEqual(status, 409, error)
+        self.assertEqual(error["error"]["code"], "upload_in_use")
+        self.assertIn("Lease.dmg", error["error"]["message"])
+        self.assertTrue(session_dir.is_dir())
+
+        status, _headers, renewed = self.json_request(
+            "POST", f"/api/install/upload/{session_id}/lease", {"job_name": "Lease.dmg"}
+        )
+        self.assertEqual(status, 200, renewed)
+        self.assertTrue(renewed["leased"])
+        status, _headers, released = self.json_request("DELETE", f"/api/install/upload/{session_id}/lease")
+        self.assertEqual(status, 200, released)
+        self.assertTrue(released["released"])
+        status, _headers, removed = self.json_request("DELETE", f"/api/install/upload/{session_id}")
+        self.assertEqual(status, 200, removed)
+        self.assertTrue(removed["canceled"])
+        self.assertFalse(session_dir.exists())
+
+    def test_upload_lease_expires_for_abandoned_tab(self):
+        session_id = self._complete_upload("Abandoned.dmg", b"lease-bytes")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        self.app.uploads.lease_seconds = 0.05
+        status, _headers, lease = self.json_request("POST", f"/api/install/upload/{session_id}/lease", {})
+        self.assertEqual(status, 200, lease)
+        self.assertTrue(lease["leased"])
+        self.assertEqual(lease["job_name"], "Abandoned.dmg")
+        time.sleep(0.1)
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        active = {item["session_id"]: item for item in data["active_uploads"]}
+        self.assertFalse(active[session_id]["in_use"])
+        self.assertEqual(active[session_id]["job_name"], "")
+        status, _headers, removed = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 200, removed)
+        self.assertEqual(removed["removed"], session_id)
+        self.assertFalse(session_dir.exists())
 
     def test_remove_now_deletes_a_partial_upload_session(self):
         created = self.app.uploads.create("file", "Uploading.dmg")
@@ -633,6 +737,61 @@ class TransferApiTests(ApiTestBase):
         self.assertEqual(status, 400)
         self.assertEqual(data["error"]["code"], "bad_request")
 
+    def test_cancel_active_transfer_send_frees_session(self):
+        session_id = self._upload_file(b"cancel-transfer")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        started = threading.Event()
+
+        class CancelHost:
+            def send_file(self, source, folder="MacRunner", cancel_event=None):
+                started.set()
+                if cancel_event is not None:
+                    cancel_event.wait(5)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
+                return {
+                    "filename": "note.txt",
+                    "folder": folder,
+                    "remote_path": f"~/{folder}/note.txt",
+                    "size_bytes": Path(source).stat().st_size,
+                }
+
+        host = CancelHost()
+        outcome = {}
+
+        def run():
+            with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+                self.app.runtime, "get_host", return_value=host
+            ):
+                outcome["response"] = self.json_request(
+                    "POST", "/api/transfer/send", {"session_id": session_id, "folder": "MacRunner"}
+                )
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        self.assertTrue(started.wait(3))
+        try:
+            status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+            self.assertEqual(status, 200, data)
+            active = {item["session_id"]: item for item in data["active_uploads"]}
+            self.assertTrue(active[session_id]["in_use"])
+            self.assertEqual(active[session_id]["job_name"], "note.txt")
+            status, _headers, cancel = self.json_request(
+                "POST", f"/api/runtime/storage/uploads/{session_id}/cancel", {}
+            )
+            self.assertEqual(status, 200, cancel)
+            self.assertTrue(cancel["canceled"])
+        finally:
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        status, _headers, response = outcome["response"]
+        self.assertEqual(status, 200, response)
+        self.assertTrue(response["canceled"])
+        self.assertFalse(session_dir.exists())
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(session_id, {item["session_id"] for item in data["active_uploads"]})
+
     def test_transfer_offline_error_is_reported(self):
         from macrunner.runtime import RuntimeOffline
 
@@ -878,6 +1037,8 @@ class StaticUiTests(ApiTestBase):
             "state.transfer.sessionId",
             "fileName: file.name",
             "inPlace: true",
+            "cancelUploadJob",
+            "onUploadProgress",
         ):
             self.assertIn(marker, text)
         for forbidden in (
@@ -922,6 +1083,15 @@ class StaticUiTests(ApiTestBase):
             "/api/runtime/storage",
             "/api/runtime/storage/clean",
             "/api/runtime/storage/uploads/",
+            "/cancel",
+            "active-uploads-live",
+            "aria-live",
+            "Skipped ",
+            "skipped_in_use",
+            "cancel-active-upload",
+            "confirm-cancel-upload",
+            "data-upload-progress",
+            "restoreStorageFocus",
         ):
             self.assertIn(marker, storage_text)
         self.assertNotIn("/api/install/", storage_text)
@@ -934,7 +1104,7 @@ class StaticUiTests(ApiTestBase):
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         css_text = css.decode("utf-8")
-        for marker in (".storage-row", ".confirm-list", ".active-upload-in-use"):
+        for marker in (".storage-row", ".confirm-list", ".active-upload-in-use", ".active-upload-job", ".storage-clean-skipped"):
             self.assertIn(marker, css_text)
 
 

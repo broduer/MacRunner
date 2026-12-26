@@ -168,6 +168,52 @@ class StorageManagerTests(unittest.TestCase):
         self.assertEqual(active[0]["bytes"], 4)
         self.assertEqual(snap["active_uploads_bytes"], 4)
 
+    def test_clean_reports_skipped_in_use_stale_uploads(self):
+        store = UploadStore(self.root)
+        created = store.create("file", "Busy.dmg")
+        session_id = created["session_id"]
+        store.write_chunk(session_id, None, 0, io.BytesIO(b"busy"), 4, total=10)
+        session_dir = self.root / "tmp" / "uploads" / session_id
+        store.claim_owner(session_id, "Busy.dmg")
+        _age_tree(session_dir, 48)
+        manager = StorageManager(self.root, uploads=store)
+
+        result = manager.clean(["stale-uploads"])
+        self.assertEqual(result["removed_ids"], ["stale-uploads"])
+        self.assertEqual(result["skipped_in_use"], 1)
+        self.assertEqual(result["skipped_in_use_names"], ["Busy.dmg"])
+        self.assertFalse((self.root / "tmp" / "uploads" / "old-session").exists())
+        self.assertTrue(session_dir.exists())
+
+        store.release_owner(session_id)
+        cleanup = manager.clean(["stale-uploads"])
+        self.assertEqual(cleanup["skipped_in_use"], 0)
+        self.assertFalse(session_dir.exists())
+
+    def test_clean_reports_skipped_when_only_in_use_stale_upload_remains(self):
+        store = UploadStore(self.root)
+        created = store.create("file", "Busy.dmg")
+        session_id = created["session_id"]
+        store.write_chunk(session_id, None, 0, io.BytesIO(b"busy"), 4, total=10)
+        session_dir = self.root / "tmp" / "uploads" / session_id
+        store.claim_owner(session_id, "Busy.dmg")
+        _age_tree(session_dir, 48)
+        manager = StorageManager(self.root, uploads=store)
+
+        first = manager.clean()
+        self.assertEqual(first["skipped_in_use"], 1)
+        self.assertEqual(first["skipped_in_use_names"], ["Busy.dmg"])
+        self.assertNotIn("stale-uploads", self.items(first["snapshot"]))
+        self.assertTrue(session_dir.exists())
+
+        second = manager.clean()
+        self.assertEqual(second["snapshot"]["items"], [])
+        self.assertEqual(second["skipped_in_use"], 1)
+        self.assertEqual(second["skipped_in_use_names"], ["Busy.dmg"])
+        explicit = manager.clean(["tools-cache"])
+        self.assertEqual(explicit["skipped_in_use"], 0)
+        self.assertEqual(explicit["skipped_in_use_names"], [])
+
     def test_upload_ttl_out_of_range_values_are_clamped(self):
         low = StorageManager(self.root, upload_max_age_hours=-5)
         high = StorageManager(self.root, upload_max_age_hours=9999)

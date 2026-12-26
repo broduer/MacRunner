@@ -40,7 +40,7 @@ from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
 from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle, support_bundle_entries
-from .transfer import TransferManager
+from .transfer import TransferError, TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import (
     AppError,
@@ -944,6 +944,34 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 created = app.uploads.create(body.get("kind", ""), body.get("filename", ""))
                 self._send_json(200, created)
                 return
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})/lease", path)
+            if match:
+                body = self._read_optional_json()
+                job_name = body.get("job_name", "")
+                if not isinstance(job_name, str):
+                    raise AppError("job_name must be text.", code="bad_request")
+                result = app.uploads.acquire_lease(match.group(1), job_name)
+                self._send_json(200, result)
+                return
+            match = re.fullmatch(r"/api/runtime/storage/uploads/([a-f0-9]{24})/cancel", path)
+            if match:
+                session_id = match.group(1)
+                canceled = app.transfers.cancel_send(session_id)
+                if not canceled:
+                    canceled = app.install_jobs.cancel_session(session_id)
+                if not canceled:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "canceled": False,
+                            "message": "MacRunner has no running job to cancel for this upload session.",
+                            "snapshot": app.storage_payload(),
+                        },
+                    )
+                    return
+                self._send_json(200, {"ok": True, "canceled": True, "snapshot": app.storage_payload()})
+                return
             if path == "/api/install/commit":
                 self._handle_install_commit()
                 return
@@ -1003,7 +1031,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 session_id = body.get("session_id")
                 if not isinstance(session_id, str):
                     raise AppError("session_id is required.", code="bad_request")
-                result = app.transfers.send_uploaded(session_id, folder="MacRunner", open_after=True)
+                try:
+                    result = app.transfers.send_uploaded(session_id, folder="MacRunner", open_after=True)
+                except TransferError as exc:
+                    if exc.code == "transfer_canceled":
+                        self._send_json(200, {"ok": True, "canceled": True})
+                        return
+                    raise
                 self._send_json(200, {"ok": True, **result})
                 return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})/launch", path)
@@ -1151,7 +1185,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 folder = body.get("folder", "MacRunner")
                 if not isinstance(folder, str):
                     raise AppError("folder must be text.", code="bad_request")
-                result = app.transfers.send_uploaded(session_id, folder)
+                try:
+                    result = app.transfers.send_uploaded(session_id, folder)
+                except TransferError as exc:
+                    if exc.code == "transfer_canceled":
+                        self._send_json(200, {"ok": True, "canceled": True, "snapshot": app.storage_payload()})
+                        return
+                    raise
                 self._send_json(200, result)
                 return
             if path == "/api/transfer/prepare-download":
@@ -1193,6 +1233,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "DELETE":
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})/lease", path)
+            if match:
+                released = app.uploads.release_lease(match.group(1))
+                self._send_json(200, {"ok": True, "released": released})
+                return
             match = re.fullmatch(r"/api/runtime/storage/uploads/([a-f0-9]{24})", path)
             if match:
                 removed = app.uploads.remove_session(match.group(1))
@@ -1200,7 +1245,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
             if match:
-                app.uploads.discard(match.group(1))
+                try:
+                    app.uploads.remove_session(match.group(1))
+                except AppError as exc:
+                    if exc.code != "upload_not_found":
+                        raise
                 self._send_json(200, {"ok": True, "canceled": True})
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})", path)

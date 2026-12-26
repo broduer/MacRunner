@@ -169,14 +169,29 @@ class StorageManager:
     def _normalized(path: Path) -> str:
         return os.path.normcase(os.path.abspath(str(path)))
 
-    def _upload_is_owned(self, name: str) -> bool:
+    def _upload_owner(self, name: str) -> str:
         owner_of = getattr(self.uploads, "owner_of", None)
         if not callable(owner_of):
-            return False
+            return ""
         try:
-            return bool(owner_of(name))
+            return str(owner_of(name) or "")
         except Exception:
-            return True
+            return "Upload job"
+
+    def _upload_is_owned(self, name: str) -> bool:
+        return bool(self._upload_owner(name))
+
+    def _stale_in_use_uploads(self, cutoff: float) -> dict[str, str]:
+        owned: dict[str, str] = {}
+        for child in _children(self.uploads_root):
+            if child.name.endswith(".lock") or not self._valid_target("stale-uploads", child):
+                continue
+            _size, _files, newest = _tree_stats(child)
+            if newest and newest < cutoff:
+                owner = self._upload_owner(child.name)
+                if owner:
+                    owned[child.name] = owner
+        return owned
 
     def _allowed_parent(self, item_id: str, target: Path) -> Path | None:
         name = target.name
@@ -446,6 +461,11 @@ class StorageManager:
             failed: list[dict[str, str]] = []
             removed_bytes = 0
             removed_files = 0
+            upload_cutoff = time.time() - self.upload_max_age_hours * 3600
+            report_stale_skips = requested is None or "stale-uploads" in selected_ids
+            skipped_in_use: dict[str, str] = (
+                self._stale_in_use_uploads(upload_cutoff) if report_stale_skips else {}
+            )
 
             for item_id in selected_ids:
                 item = by_id.get(item_id)
@@ -453,8 +473,32 @@ class StorageManager:
                     continue
                 removed_any = False
                 for target in list(item.get("_targets") or []):
-                    if item_id == "stale-uploads" and self._upload_is_owned(target.name):
-                        continue
+                    if item_id == "stale-uploads":
+                        owner = self._upload_owner(target.name)
+                        if owner:
+                            skipped_in_use.setdefault(target.name, owner or "Upload job")
+                            continue
+                        remover = getattr(self.uploads, "remove_session", None)
+                        if callable(remover) and (target / "meta.json").is_file():
+                            if not self._valid_target(item_id, target):
+                                continue
+                            try:
+                                removed = remover(target.name)
+                            except AppError as exc:
+                                if exc.code == "upload_in_use":
+                                    skipped_in_use[target.name] = self._upload_owner(target.name) or "Upload job"
+                                    continue
+                                if exc.code == "upload_not_found":
+                                    continue
+                                failed.append({"id": item_id, "path": str(target), "error": exc.message})
+                                continue
+                            except OSError as exc:
+                                failed.append({"id": item_id, "path": str(target), "error": str(exc)})
+                                continue
+                            removed_bytes += max(0, int(removed.get("removed_bytes") or 0))
+                            removed_files += max(0, int(removed.get("removed_files") or 0))
+                            removed_any = True
+                            continue
                     if not self._valid_target(item_id, target):
                         continue
                     before_bytes, before_files, _newest = _tree_stats(target)
@@ -486,6 +530,8 @@ class StorageManager:
                 "removed_ids": removed_ids,
                 "removed_bytes": removed_bytes,
                 "removed_files": removed_files,
+                "skipped_in_use": len(skipped_in_use),
+                "skipped_in_use_names": list(skipped_in_use.values()),
                 "failed": failed,
                 "snapshot": self._snapshot_unlocked(setup_active=setup_active),
             }

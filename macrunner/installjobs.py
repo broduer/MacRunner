@@ -21,6 +21,7 @@ class InstallJobManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
 
     @staticmethod
     def _target_for(meta: dict[str, Any], source: Path) -> tuple[Path, bool]:
@@ -48,6 +49,7 @@ class InstallJobManager:
             "app": job.get("app"),
             "warnings": list(job.get("warnings") or []),
             "log_id": job.get("log_id", ""),
+            "cancel_requested": bool(job.get("_cancel_requested")),
         }
 
     def _prune_locked(self) -> None:
@@ -86,13 +88,17 @@ class InstallJobManager:
             "warnings": [],
             "log_id": "",
             "_finished_ts": None,
+            "_session_id": session_id,
+            "_cancel_requested": False,
         }
+        cancel_event = threading.Event()
         with self._lock:
             self._prune_locked()
             self._jobs[job_id] = job
+            self._cancel_events[job_id] = cancel_event
         thread = threading.Thread(
             target=self._run,
-            args=(job_id, session_id, meta, target, move_source),
+            args=(job_id, session_id, meta, target, move_source, cancel_event),
             name=f"install-{job_id}",
             daemon=True,
         )
@@ -107,8 +113,25 @@ class InstallJobManager:
             with self._lock:
                 self._jobs.pop(job_id, None)
                 self._threads.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
             raise
         return self._public(job)
+
+    def cancel_session(self, session_id: str) -> bool:
+        """Ask a running install job for this upload session to stop. Returns True when found."""
+        with self._lock:
+            self._prune_locked()
+            for job_id, job in self._jobs.items():
+                if job.get("_session_id") != session_id or job.get("status") != "running":
+                    continue
+                event = self._cancel_events.get(job_id)
+                if event is not None:
+                    event.set()
+                job["_cancel_requested"] = True
+                job["message"] = "Canceling…"
+                job["updated_at"] = now_iso()
+                return True
+        return False
 
     def _update(self, job_id: str, **fields: Any) -> None:
         with self._lock:
@@ -125,8 +148,14 @@ class InstallJobManager:
         meta: dict[str, Any],
         target: Path,
         move_source: bool,
+        cancel_event: threading.Event,
     ) -> None:
+        def check_cancel() -> None:
+            if cancel_event.is_set():
+                raise AppError("The install was canceled.", code="install_canceled", status=409)
+
         def progress(value: float, message: str = "") -> None:
+            check_cancel()
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job is None:
@@ -147,6 +176,7 @@ class InstallJobManager:
                 job["updated_at"] = now_iso()
 
         def log(message: str) -> None:
+            check_cancel()
             text = str(message or "").strip()
             if not text:
                 return
@@ -164,12 +194,14 @@ class InstallJobManager:
 
         keep_upload = False
         try:
+            check_cancel()
             result = self.installer.install_path(
                 target,
                 move_source=move_source,
                 log=log,
                 progress=progress,
             )
+            check_cancel()
             app = result.get("app") if isinstance(result, dict) else None
             if not isinstance(app, dict):
                 raise AppError("MacRunner could not read the installed app details.", code="install_failed")
@@ -193,34 +225,52 @@ class InstallJobManager:
                         }
                     )
         except AppError as exc:
-            keep_upload = exc.code == "pkg_only_dmg"
-            if not keep_upload:
+            if exc.code == "install_canceled" or cancel_event.is_set():
+                keep_upload = False
                 self.uploads.discard(session_id)
-            error: dict[str, Any] = {"code": exc.code, "message": exc.message, "status": exc.status}
-            data = getattr(exc, "data", None)
-            data = dict(data) if isinstance(data, dict) else {}
-            if keep_upload:
-                data["session_id"] = session_id
-            if data:
-                error["data"] = data
-            log_id = str(getattr(exc, "log_id", "") or "")
-            if log_id:
-                error["log_id"] = log_id
-            with self._lock:
-                job = self._jobs.get(job_id)
-                if job is not None:
-                    job.update(
-                        {
-                            "status": "error",
-                            "phase": "error",
-                            "message": "Not installed",
-                            "error": error,
-                            "log_id": log_id,
-                            "finished_at": now_iso(),
-                            "updated_at": now_iso(),
-                            "_finished_ts": time.time(),
-                        }
-                    )
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is not None:
+                        job.update(
+                            {
+                                "status": "canceled",
+                                "phase": "canceled",
+                                "message": "Canceled",
+                                "error": None,
+                                "finished_at": now_iso(),
+                                "updated_at": now_iso(),
+                                "_finished_ts": time.time(),
+                            }
+                        )
+            else:
+                keep_upload = exc.code == "pkg_only_dmg"
+                if not keep_upload:
+                    self.uploads.discard(session_id)
+                error: dict[str, Any] = {"code": exc.code, "message": exc.message, "status": exc.status}
+                data = getattr(exc, "data", None)
+                data = dict(data) if isinstance(data, dict) else {}
+                if keep_upload:
+                    data["session_id"] = session_id
+                if data:
+                    error["data"] = data
+                log_id = str(getattr(exc, "log_id", "") or "")
+                if log_id:
+                    error["log_id"] = log_id
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is not None:
+                        job.update(
+                            {
+                                "status": "error",
+                                "phase": "error",
+                                "message": "Not installed",
+                                "error": error,
+                                "log_id": log_id,
+                                "finished_at": now_iso(),
+                                "updated_at": now_iso(),
+                                "_finished_ts": time.time(),
+                            }
+                        )
         except Exception:
             self.uploads.discard(session_id)
             with self._lock:
@@ -240,6 +290,8 @@ class InstallJobManager:
         finally:
             if not keep_upload:
                 self.uploads.discard(session_id)
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
             release = getattr(self.uploads, "release_owner", None)
             if callable(release):
                 release(session_id)

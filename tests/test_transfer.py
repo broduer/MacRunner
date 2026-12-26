@@ -200,6 +200,46 @@ class TransferManagerTests(unittest.TestCase):
         self.assertEqual(self.uploads.released, ["a" * 24])
         self.assertEqual(self.runtime.checks, 1)
 
+    def test_cancel_send_stops_active_transfer_and_discards_session(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class CancelHost(FakeHost):
+            def send_file(self, source, folder="MacRunner", cancel_event=None):
+                started.set()
+                release.set()
+                if cancel_event is not None:
+                    cancel_event.wait(3)
+                raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409)
+
+        host = CancelHost()
+        runtime = FakeRuntime(host)
+        uploads = FakeUploads(self.source)
+        manager = TransferManager(self.root / "data-cancel", runtime, uploads)
+        outcome = {}
+
+        def run():
+            try:
+                outcome["result"] = manager.send_uploaded("d" * 24)
+            except Exception as exc:  # noqa: BLE001 - keep the thread error for the test
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(started.wait(2))
+        self.assertTrue(manager.cancel_send("d" * 24))
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("result", outcome)
+        self.assertIsInstance(outcome["error"], TransferError)
+        self.assertEqual(outcome["error"].code, "transfer_canceled")
+        self.assertEqual(uploads.discarded, ["d" * 24])
+        self.assertEqual(uploads.released, ["d" * 24])
+        self.assertEqual(runtime.invalidated, 0)
+        self.assertFalse(manager.cancel_send("d" * 24))
+
     def test_send_rejects_folder_upload(self):
         uploads = FakeUploads(self.root, kind="folder")
         manager = TransferManager(self.root / "data2", self.runtime, uploads)
