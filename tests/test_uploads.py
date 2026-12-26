@@ -355,6 +355,72 @@ class UploadStoreTests(unittest.TestCase):
         self.assertFalse(live_dir.exists())
         self.assertEqual([item["session_id"] for item in self.store.active_sessions()], [folder_id])
 
+    def test_claimed_expired_session_stays_visible_and_survives_cleanup_card(self):
+        from macrunner.storage import StorageManager
+
+        session_id = self.begin_file("Long job.dmg")["session_id"]
+        self.store.write_chunk(session_id, None, 0, io.BytesIO(b"part"), 4, total=10)
+        session_dir = self.age_session(session_id, hours=48)
+        old = time.time() - 48 * 3600
+        for path in [session_dir, *session_dir.rglob("*")]:
+            os.utime(path, (old, old))
+        self.store.claim_owner(session_id, "Long job.dmg")
+
+        row = self.store.active_sessions()[0]
+        self.assertTrue(row["in_use"])
+        self.assertEqual(row["job_name"], "Long job.dmg")
+        manager = StorageManager(self.data_dir, uploads=self.store, upload_max_age_hours=24)
+        items = {item["id"]: item for item in manager.snapshot()["items"]}
+        self.assertNotIn("stale-uploads", items)
+        result = manager.clean(["stale-uploads"])
+        self.assertEqual(result["removed_bytes"], 0)
+        self.assertTrue(session_dir.is_dir())
+
+        self.store.release_owner(session_id)
+        self.assertEqual(self.store.active_sessions(), [])
+        items = {item["id"]: item for item in manager.snapshot()["items"]}
+        self.assertIn("stale-uploads", items)
+        result = manager.clean(["stale-uploads"])
+        self.assertEqual(result["removed_ids"], ["stale-uploads"])
+        self.assertFalse(session_dir.exists())
+
+    def test_claimed_session_shows_in_use_and_blocks_remove_until_released(self):
+        session_id = self.begin_file("Busy.dmg")["session_id"]
+        self.store.write_chunk(session_id, None, 0, io.BytesIO(b"abc"), 3, total=10)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        self.store.claim_owner(session_id, "Busy.dmg")
+
+        row = self.store.active_sessions()[0]
+        self.assertTrue(row["in_use"])
+        self.assertEqual(row["job_name"], "Busy.dmg")
+        self.assertEqual(self.store.owner_of(session_id), "Busy.dmg")
+        with self.assertRaises(AppError) as ctx:
+            self.store.remove_session(session_id)
+        self.assertEqual(ctx.exception.code, "upload_in_use")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("Busy.dmg", ctx.exception.message)
+        self.assertTrue(session_dir.is_dir())
+
+        self.store.release_owner(session_id)
+        row = self.store.active_sessions()[0]
+        self.assertFalse(row["in_use"])
+        self.assertEqual(row["job_name"], "")
+        removed = self.store.remove_session(session_id)
+        self.assertEqual(removed["removed"], session_id)
+        self.assertFalse(session_dir.exists())
+
+    def test_claimed_session_survives_stale_cleanup_until_released(self):
+        session_id = self.begin_file("Running.dmg")["session_id"]
+        session_dir = self.age_session(session_id)
+        self.store.claim_owner(session_id, "Running.dmg")
+        try:
+            self.assertEqual(self.store.cleanup_stale(), 0)
+            self.assertTrue(session_dir.is_dir())
+        finally:
+            self.store.release_owner(session_id)
+        self.assertEqual(self.store.cleanup_stale(), 1)
+        self.assertFalse(session_dir.exists())
+
     def test_restart_cleans_old_upload_sessions_and_keeps_recent(self):
         from macrunner.server import AppContext
 

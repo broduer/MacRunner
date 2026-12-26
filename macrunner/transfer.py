@@ -78,20 +78,28 @@ class TransferManager:
         meta, source, _directory = self.uploads.prepare_commit(session_id)
         if meta.get("kind") != "file":
             raise TransferError("Only one file can be sent at a time. Upload a single file to send.", code="invalid_transfer", status=400)
-        host = self.runtime.get_host()
+        claim = getattr(self.uploads, "claim_owner", None)
+        release = getattr(self.uploads, "release_owner", None)
+        if callable(claim):
+            claim(session_id, str(meta.get("filename") or source.name or "File transfer"))
         try:
-            result = host.send_file(source, folder=folder)
-            if open_after:
-                remote_path = str(result.get("remote_path") or f"~/{result.get('folder') or folder}/{result.get('filename') or source.name}")
-                opened = host.run(f"open {_remote_path_expression(remote_path)}", timeout=60)
-                if not opened.ok:
-                    raise RemoteError(parse_remote_error(opened))
-                result = {**result, "opened": True}
-        except RemoteError:
-            self.runtime.invalidate()
-            raise
-        self.uploads.discard(session_id)
-        return {"ok": True, **result}
+            host = self.runtime.get_host()
+            try:
+                result = host.send_file(source, folder=folder)
+                if open_after:
+                    remote_path = str(result.get("remote_path") or f"~/{result.get('folder') or folder}/{result.get('filename') or source.name}")
+                    opened = host.run(f"open {_remote_path_expression(remote_path)}", timeout=60)
+                    if not opened.ok:
+                        raise RemoteError(parse_remote_error(opened))
+                    result = {**result, "opened": True}
+            except RemoteError:
+                self.runtime.invalidate()
+                raise
+            self.uploads.discard(session_id)
+            return {"ok": True, **result}
+        finally:
+            if callable(release):
+                release(session_id)
 
     # ---- receive --------------------------------------------------------
 

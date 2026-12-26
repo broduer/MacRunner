@@ -16,6 +16,14 @@ class FakeUploads:
         self.source = source
         self.kind = kind
         self.discarded = []
+        self.claimed = []
+        self.released = []
+
+    def claim_owner(self, session_id, job_name):
+        self.claimed.append((session_id, job_name))
+
+    def release_owner(self, session_id):
+        self.released.append(session_id)
 
     def prepare_commit(self, session_id):
         meta = {"kind": self.kind, "filename": self.source.name}
@@ -188,6 +196,8 @@ class TransferManagerTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.host.sent, [(self.source, "Downloads")])
         self.assertEqual(self.uploads.discarded, ["a" * 24])
+        self.assertEqual(self.uploads.claimed, [("a" * 24, "note.txt")])
+        self.assertEqual(self.uploads.released, ["a" * 24])
         self.assertEqual(self.runtime.checks, 1)
 
     def test_send_rejects_folder_upload(self):
@@ -204,6 +214,8 @@ class TransferManagerTests(unittest.TestCase):
             self.manager.send_uploaded("c" * 24)
         self.assertEqual(self.runtime.invalidated, 1)
         self.assertEqual(self.uploads.discarded, [])
+        self.assertEqual(self.uploads.claimed, [("c" * 24, "note.txt")])
+        self.assertEqual(self.uploads.released, ["c" * 24])
 
     def test_send_local_file(self):
         local = self.root / "local.txt"

@@ -96,8 +96,26 @@ class UploadStore:
         self.max_age_hours = upload_max_age_hours() if max_age_hours is None else max(0.0, float(max_age_hours))
         self.chunk_size = CHUNK_SIZE
         self._lock = threading.RLock()
+        self._owners: dict[str, str] = {}
 
     # ---- sessions -------------------------------------------------------
+
+    def claim_owner(self, session_id: str, job_name: str) -> None:
+        """Mark a live session as used by a running install or transfer job."""
+        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+            return
+        name = str(job_name or "").strip() or "Upload job"
+        with self._lock:
+            self._owners[session_id] = name[:200]
+
+    def release_owner(self, session_id: str) -> None:
+        """Clear the running job mark for a session."""
+        with self._lock:
+            self._owners.pop(session_id, None)
+
+    def owner_of(self, session_id: str) -> str:
+        with self._lock:
+            return self._owners.get(session_id, "")
 
     def cleanup_stale(self, max_age_hours: float | None = None) -> int:
         """Remove upload sessions with no activity for longer than the time limit."""
@@ -112,6 +130,8 @@ class UploadStore:
             for child in children:
                 try:
                     if child.is_symlink():
+                        continue
+                    if child.is_dir() and child.name in self._owners:
                         continue
                     if child.is_dir() and child.stat().st_mtime < cutoff:
                         shutil.rmtree(child, ignore_errors=True)
@@ -155,7 +175,8 @@ class UploadStore:
                     if not meta_path.is_file():
                         continue
                     last_activity = child.stat().st_mtime
-                    if last_activity < now - ttl_seconds:
+                    owner = self._owners.get(child.name, "")
+                    if not owner and last_activity < now - ttl_seconds:
                         continue
                     meta = read_json(meta_path, None)
                     if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
@@ -179,6 +200,8 @@ class UploadStore:
                             "last_activity_at": _iso_timestamp(last_activity),
                             "expires_at": _iso_timestamp(last_activity + ttl_seconds),
                             "age_seconds": round(max(0.0, now - created), 1),
+                            "in_use": bool(owner),
+                            "job_name": owner,
                         }
                     )
                 except OSError:
@@ -260,6 +283,7 @@ class UploadStore:
         if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
             return
         with self._lock:
+            self._owners.pop(session_id, None)
             shutil.rmtree(self.root / session_id, ignore_errors=True)
 
     def remove_session(self, session_id: str) -> dict[str, Any]:
@@ -270,6 +294,13 @@ class UploadStore:
             directory = self.root / session_id
             if directory.is_symlink() or not directory.is_dir() or not (directory / "meta.json").is_file():
                 raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
+            owner = self._owners.get(session_id, "")
+            if owner:
+                raise AppError(
+                    f"This upload session is in use by {owner}. Wait for that job to finish.",
+                    code="upload_in_use",
+                    status=409,
+                )
             meta = read_json(directory / "meta.json", {})
             filename = meta.get("filename") if isinstance(meta, dict) and isinstance(meta.get("filename"), str) else ""
             kind = meta.get("kind") if isinstance(meta, dict) and meta.get("kind") in ("file", "folder") else ""
@@ -277,6 +308,7 @@ class UploadStore:
             shutil.rmtree(directory, ignore_errors=True)
             if directory.exists():
                 raise AppError("MacRunner could not remove this upload session.", code="upload_failed", status=500)
+            self._owners.pop(session_id, None)
             return {
                 "removed": session_id,
                 "filename": filename,

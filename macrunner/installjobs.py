@@ -67,6 +67,9 @@ class InstallJobManager:
     def start(self, session_id: str) -> dict[str, Any]:
         meta, source, _directory = self.uploads.prepare_commit(session_id)
         target, move_source = self._target_for(meta, source)
+        claim = getattr(self.uploads, "claim_owner", None)
+        if callable(claim):
+            claim(session_id, str(meta.get("filename") or "Install job"))
         job_id = secrets.token_hex(8)
         job: dict[str, Any] = {
             "id": job_id,
@@ -95,7 +98,16 @@ class InstallJobManager:
         )
         with self._lock:
             self._threads[job_id] = thread
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            release = getattr(self.uploads, "release_owner", None)
+            if callable(release):
+                release(session_id)
+            with self._lock:
+                self._jobs.pop(job_id, None)
+                self._threads.pop(job_id, None)
+            raise
         return self._public(job)
 
     def _update(self, job_id: str, **fields: Any) -> None:
@@ -228,6 +240,9 @@ class InstallJobManager:
         finally:
             if not keep_upload:
                 self.uploads.discard(session_id)
+            release = getattr(self.uploads, "release_owner", None)
+            if callable(release):
+                release(session_id)
 
     def status(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:

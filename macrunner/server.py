@@ -1309,6 +1309,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             self._send_json(202, {"ok": True, "job": job})
             return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
+        claim = getattr(app.uploads, "claim_owner", None)
+        release = getattr(app.uploads, "release_owner", None)
+        if callable(claim):
+            claim(session_id, str(meta.get("filename") or "Install job"))
         keep_upload = False
         try:
             if meta["kind"] == "file":
@@ -1336,6 +1340,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         finally:
             if not keep_upload:
                 app.uploads.discard(session_id)
+            if callable(release):
+                release(session_id)
 
     def _handle_install_log_export(self, log_id: str) -> None:
         item = self.app.install_logs.export_path(log_id)
