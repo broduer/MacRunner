@@ -342,7 +342,7 @@ These actions use the same VM operation lock as setup, start, stop, and backups,
 
 ### Free disk space
 
-Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. MacRunner lists only safe disposable files: the setup download cache, old setup staging, abandoned upload sessions (older than 24 hours), old install staging, old removal trash, and old temporary files. Select the items to remove, or run `macrunner cleanup --clean` (optionally with `--ids tools-cache stale-tmp`). The same card lists active upload sessions with their size, age, and expiry time, plus **Remove now** to delete a session and its files. Installed apps, macOS disks, backups, SSH keys, and settings are never listed or removed.
+Open the **Data folder** card on the Runtime page or run `macrunner cleanup`. MacRunner lists only safe disposable files: the setup download cache, old setup staging, abandoned upload sessions (older than 24 hours), old install staging, old removal trash, and old temporary files. Select the items to remove, or run `macrunner cleanup --clean` (optionally with `--ids tools-cache stale-tmp`). The same card lists active upload sessions with their size, age, and expiry time, plus **Remove now** to delete a session and its files. The size, age, and expiry text refresh in place, so focus and the scroll position stay. A session used by a running install or transfer job shows **In use** with the job name, and **Remove now** stays disabled until the job finishes. Installed apps, macOS disks, backups, SSH keys, and settings are never listed or removed.
 
 ## 7. Troubleshooting
 

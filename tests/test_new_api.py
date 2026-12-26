@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from macrunner import cli
+from macrunner.remote import RemoteError
 from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
 from macrunner.util import AppError
 
@@ -401,6 +402,130 @@ class StorageApiTests(ApiTestBase):
         self.assertEqual(error["error"]["code"], "upload_not_found")
         self.assertFalse(session_dir.exists())
 
+    def _complete_upload(self, filename="Busy.dmg", payload=b"file-bytes"):
+        status, _headers, begin = self.json_request(
+            "POST", "/api/install/begin", {"kind": "file", "filename": filename}
+        )
+        self.assertEqual(status, 200, begin)
+        session_id = begin["session_id"]
+        status, _headers, uploaded = self.json_request(
+            "PUT",
+            f"/api/install/upload/{session_id}",
+            raw=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 200, uploaded)
+        return session_id
+
+    def test_remove_now_blocks_busy_transfer_session_and_frees_it(self):
+        session_id = self._complete_upload("Busy note.txt", b"hello")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        started = threading.Event()
+        release = threading.Event()
+        host = mock.Mock()
+
+        def fake_send(source, folder="MacRunner"):
+            started.set()
+            release.wait(5)
+            raise RemoteError("offline")
+
+        host.send_file.side_effect = fake_send
+        result: dict[str, object] = {}
+
+        def run():
+            with mock.patch.object(self.app.runtime, "require_online"), mock.patch.object(
+                self.app.runtime, "get_host", return_value=host
+            ):
+                result["response"] = self.json_request(
+                    "POST", "/api/transfer/send", {"session_id": session_id, "folder": "MacRunner"}
+                )
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        self.assertTrue(started.wait(3))
+        try:
+            status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+            self.assertEqual(status, 200, data)
+            active = {item["session_id"]: item for item in data["active_uploads"]}
+            self.assertIn(session_id, active)
+            self.assertTrue(active[session_id]["in_use"])
+            self.assertEqual(active[session_id]["job_name"], "Busy note.txt")
+            status, _headers, error = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+            self.assertEqual(status, 409, error)
+            self.assertEqual(error["error"]["code"], "upload_in_use")
+            self.assertIn("Busy note.txt", error["error"]["message"])
+            self.assertTrue(session_dir.is_dir())
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        status, _headers, _response = result["response"]
+        self.assertNotEqual(status, 200)
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        active = {item["session_id"]: item for item in data["active_uploads"]}
+        self.assertIn(session_id, active)
+        self.assertFalse(active[session_id]["in_use"])
+        self.assertEqual(active[session_id]["job_name"], "")
+        status, _headers, removed = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 200, removed)
+        self.assertEqual(removed["removed"], session_id)
+        self.assertFalse(session_dir.exists())
+
+    def test_remove_now_blocks_busy_install_job_session(self):
+        session_id = self._complete_upload("Busy Install.dmg", b"dmg-bytes")
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_install_path(path, **kwargs):
+            entered.set()
+            release.wait(5)
+            return {
+                "app": {"id": "abc123abc123", "name": "Busy", "bundle_name": "Busy.app", "version": "1.0", "path": "/apps/busy"},
+                "warnings": [],
+                "log_id": "log1234567890abc",
+            }
+
+        with mock.patch.object(self.app.installer, "install_path", side_effect=fake_install_path):
+            status, _headers, started = self.json_request(
+                "POST", "/api/install/commit", {"session_id": session_id, "background": True}
+            )
+            self.assertEqual(status, 202, started)
+            job_id = started["job"]["id"]
+            self.assertTrue(entered.wait(3))
+            try:
+                status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+                self.assertEqual(status, 200, data)
+                active = {item["session_id"]: item for item in data["active_uploads"]}
+                self.assertIn(session_id, active)
+                self.assertTrue(active[session_id]["in_use"])
+                self.assertEqual(active[session_id]["job_name"], "Busy Install.dmg")
+                status, _headers, error = self.json_request(
+                    "DELETE", f"/api/runtime/storage/uploads/{session_id}"
+                )
+                self.assertEqual(status, 409, error)
+                self.assertEqual(error["error"]["code"], "upload_in_use")
+                self.assertTrue(session_dir.is_dir())
+            finally:
+                release.set()
+            deadline = time.time() + 5
+            job = None
+            while time.time() < deadline:
+                status, _headers, data = self.json_request("GET", f"/api/install/jobs/{job_id}")
+                self.assertEqual(status, 200, data)
+                job = data["job"]
+                if job["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(job)
+            self.assertEqual(job["status"], "done")
+        self.assertFalse(session_dir.exists())
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(session_id, {item["session_id"] for item in data["active_uploads"]})
+
     def test_storage_clean_ignores_unknown_and_path_like_ids(self):
         protected = self.data_dir / "vm" / "macOS.qcow2"
         protected.parent.mkdir(parents=True, exist_ok=True)
@@ -743,20 +868,73 @@ class StaticUiTests(ApiTestBase):
         self.assertEqual(status, 200)
         text = app_js.decode("utf-8")
         for marker in (
+            "./storage.js",
+            "createStorageController",
+            "refreshStorageDom",
+            "loadStorage",
+            "removeActiveUpload",
+            "clean-storage",
+            "onUploadOwnerChange",
+            "state.transfer.sessionId",
+            "fileName: file.name",
+            "inPlace: true",
+        ):
+            self.assertIn(marker, text)
+        for forbidden in (
+            "function storageCardHtml(",
+            "async function loadStorage(",
+            "async function removeActiveUpload(",
+            "function storageSafeIds(",
+            "function syncStorageSelectionUi(",
+            "function openCleanStorageDialog(",
+            "async function cleanStorage(",
+            "/api/runtime/storage/uploads/",
+            "Active uploads",
+            "Remove now",
+        ):
+            self.assertNotIn(forbidden, text)
+        status, _headers, storage_js = self.request("GET", "/static/storage.js")
+        self.assertEqual(status, 200)
+        storage_text = storage_js.decode("utf-8")
+        for marker in (
+            "createStorageController",
+            "storageCardHtml",
+            "storageSafeIds",
+            "syncStorageSelectionUi",
+            "refreshStorageDom",
+            "loadStorage",
+            "removeActiveUpload",
+            "openCleanStorageDialog",
+            "cleanStorage",
+            "handleChange",
+            "refreshActiveUploadTimes",
             "runtime-storage-host",
+            "scan the data folder",
             "clean-storage",
             "active-uploads",
             "Active uploads",
             "remove-active-upload",
             "Remove now",
+            "In use",
+            "data-upload-age",
+            "data-upload-expires",
             "storageUploadBusy",
+            "/api/runtime/storage",
+            "/api/runtime/storage/clean",
             "/api/runtime/storage/uploads/",
         ):
-            self.assertIn(marker, text)
+            self.assertIn(marker, storage_text)
+        self.assertNotIn("/api/install/", storage_text)
+        self.assertNotIn("uploadResumable", storage_text)
+        status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
+        self.assertEqual(status, 200)
+        flow_text = flow_js.decode("utf-8")
+        self.assertIn("onUploadOwnerChange", flow_text)
+        self.assertGreaterEqual(flow_text.count("onUploadOwnerChange()"), 5)
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         css_text = css.decode("utf-8")
-        for marker in (".storage-row", ".confirm-list"):
+        for marker in (".storage-row", ".confirm-list", ".active-upload-in-use"):
             self.assertIn(marker, css_text)
 
 

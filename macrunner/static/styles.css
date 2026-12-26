@@ -1283,6 +1283,7 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .active-upload-row .backup-main { min-width: 0; }
 .active-upload-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .active-upload-remove { flex: none; white-space: nowrap; }
+.active-upload-in-use { border-color: #e3c276; background: #fff7df; color: #77520a; }
 @media (max-width: 600px) {
   .active-upload-row { flex-wrap: wrap; }
   .active-upload-remove { margin-left: auto; }

@@ -23,6 +23,7 @@ export function createInstallFlowController({
   loadDoctor,
   uploadError,
   uploadResumable,
+  onUploadOwnerChange = () => {},
 }) {
   let installRenderTimer = null;
   let dragDepth = 0;
@@ -348,6 +349,7 @@ export function createInstallFlowController({
     }
     job.guideBusy = true;
     job.guideError = "";
+    onUploadOwnerChange();
     renderInstallModal();
     try {
       const result = await api("/api/install/pkg-guide", { method: "POST", json: { session_id: sessionId } });
@@ -362,6 +364,7 @@ export function createInstallFlowController({
       showError(error, "The DMG could not be copied to the Mac.");
     } finally {
       job.guideBusy = false;
+      onUploadOwnerChange();
       renderInstallModal();
     }
   }
@@ -388,6 +391,7 @@ export function createInstallFlowController({
         const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: job.name } });
         job.sessionId = begin.session_id;
         state.install.currentSessionId = begin.session_id;
+        onUploadOwnerChange();
         await uploadResumable(begin.session_id, null, job.file, {
           fileKey: begin.filename,
           total: job.size,
@@ -405,6 +409,7 @@ export function createInstallFlowController({
         const begin = await api("/api/install/begin", { method: "POST", json: { kind: "folder", filename: job.rootName } });
         job.sessionId = begin.session_id;
         state.install.currentSessionId = begin.session_id;
+        onUploadOwnerChange();
         job.uploaded = 0;
         for (let index = 0; index < job.entries.length; index += 1) {
           if (state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
@@ -505,6 +510,7 @@ export function createInstallFlowController({
         try { controller.abort(); } catch { /* ignore */ }
       }
       releaseJobPayload(job);
+      onUploadOwnerChange();
     }
   }
 
@@ -512,6 +518,7 @@ export function createInstallFlowController({
     if (state.install.running) return;
     for (const job of state.install.jobs || []) releaseJobPayload(job);
     state.install.jobs = [];
+    onUploadOwnerChange();
   }
 
   async function cancelInstallUpload() {
@@ -561,6 +568,7 @@ export function createInstallFlowController({
       renderInstallModal();
     }
     state.install.running = false;
+    onUploadOwnerChange();
     renderInstallModal();
     loadInstallLogs();
     await refreshOverview({ silent: true });

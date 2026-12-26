@@ -5,6 +5,7 @@ import { createInstallFlowController, freshInstallState } from "./install-flow.j
 import { createMacPickerController } from "./mac-picker.js";
 import { createReadinessController } from "./readiness.js";
 import { createRuntimeController } from "./runtime.js";
+import { createStorageController } from "./storage.js";
 import { createVmMaintenanceController } from "./vm-maintenance.js";
 import { createVmSetupController } from "./vm-setup.js";
 import { createUploadTransport } from "./upload.js";
@@ -132,7 +133,7 @@ const state = {
   diskError: "",
   diskResult: null,
   diskResizeGb: null,
-  transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "" },
+  transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "", sessionId: "", fileName: "" },
   storage: null,
   storageLoading: false,
   storageBusy: false,
@@ -162,6 +163,29 @@ const readiness = createReadinessController({
   refreshOverview,
   loadBundlePreview,
 });
+
+const storage = createStorageController({
+  state,
+  api,
+  esc,
+  icon,
+  fmtBytes,
+  fmtDateTime,
+  toast,
+  showError,
+  modalShell,
+  openModal,
+  closeModal,
+});
+
+const {
+  cleanStorage,
+  handleChange: handleStorageChange,
+  loadStorage,
+  openCleanStorageDialog,
+  refreshStorageDom,
+  removeActiveUpload,
+} = storage;
 
 const {
   clearFormError,
@@ -363,6 +387,10 @@ const {
   loadDoctor,
   uploadError,
   uploadResumable,
+  onUploadOwnerChange: () => {
+    refreshStorageDom();
+    loadStorage({ silent: true, inPlace: true });
+  },
 });
 
 const {
@@ -947,14 +975,18 @@ async function handleTransferFileInput(event) {
   if (!file || state.transfer.busy) return;
   const folderInput = document.getElementById("transfer-send-folder");
   const folder = String(folderInput?.value ?? state.transfer.folder ?? "MacRunner").trim() || "MacRunner";
-  state.transfer = { ...state.transfer, busy: true, mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder };
+  state.transfer = { ...state.transfer, busy: true, mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder, sessionId: "", fileName: file.name };
   refreshTransferDom(true);
+  refreshStorageDom();
   let sessionId = null;
   try {
     state.transfer.text = `Uploading ${file.name}…`;
     refreshTransferDom(true);
     const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: file.name } });
     sessionId = begin.session_id;
+    state.transfer.sessionId = sessionId;
+    refreshStorageDom();
+    loadStorage({ silent: true, inPlace: true });
     await uploadResumable(sessionId, null, file, {
       fileKey: begin.filename,
       total: file.size,
@@ -970,6 +1002,7 @@ async function handleTransferFileInput(event) {
     refreshTransferDom(true);
     const data = await api("/api/transfer/send", { method: "POST", json: { session_id: sessionId, folder } });
     sessionId = null;
+    state.transfer.sessionId = "";
     state.transfer.progress = 1;
     state.transfer.result = `Sent ${data.filename} (${fmtBytes(data.size_bytes)}) to ${data.remote_path}.`;
     toast(state.transfer.result, "success", 6500);
@@ -981,7 +1014,11 @@ async function handleTransferFileInput(event) {
     toast(state.transfer.error, "error", 7000);
   } finally {
     state.transfer.busy = false;
+    state.transfer.sessionId = "";
+    state.transfer.fileName = "";
     refreshTransferDom(true);
+    refreshStorageDom();
+    await loadStorage({ silent: true, inPlace: true });
   }
 }
 
@@ -1013,203 +1050,6 @@ async function receiveFile() {
   } finally {
     state.transfer.busy = false;
     refreshTransferDom(true);
-  }
-}
-
-/* ---------- Data folder cleanup ---------- */
-
-function fmtUploadAge(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (total < 60) return "just now";
-  const minutes = Math.floor(total / 60);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
-}
-
-function storageSafeIds(snapshot = state.storage) {
-  return (snapshot?.items || []).filter((item) => item.safe_to_remove).map((item) => item.id);
-}
-
-function storageSelectedIds() {
-  const safe = storageSafeIds();
-  if (state.storageSelected === null) return safe;
-  return safe.filter((id) => state.storageSelected.has(id));
-}
-
-function syncStorageSelectionUi() {
-  const selected = storageSelectedIds();
-  const items = state.storage?.items || [];
-  const bytes = items.filter((item) => selected.includes(item.id)).reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
-  const button = document.getElementById("storage-clean-btn");
-  if (button) {
-    button.disabled = !selected.length || state.storageBusy || state.storageLoading || Boolean(state.storageUploadBusy);
-    button.innerHTML = state.storageBusy
-      ? `<span class="spinner"></span>Removing…`
-      : `${icon("trash")}Remove selected${selected.length ? ` (${fmtBytes(bytes)})` : ""}`;
-  }
-}
-
-function storageCardHtml() {
-  const snapshot = state.storage;
-  const items = snapshot?.items || [];
-  const selected = new Set(storageSelectedIds());
-  const loading = state.storageLoading;
-  const busy = state.storageBusy;
-  const uploadBusy = state.storageUploadBusy;
-  const activeUploads = Array.isArray(snapshot?.active_uploads) ? snapshot.active_uploads : [];
-  const activeUploadsHtml = activeUploads.length
-    ? `<div class="active-uploads" id="active-uploads">
-        <div class="active-uploads-head"><h3>Active uploads</h3><span class="tag">${activeUploads.length}</span></div>
-        <p class="hint">Upload sessions still in use. MacRunner removes them automatically when they expire. Remove one now to delete its files.</p>
-        <ul class="backup-list active-upload-list">${activeUploads.map((session) => {
-          const removing = uploadBusy === session.session_id;
-          const disabled = busy || Boolean(uploadBusy);
-          return `
-            <li class="backup-row storage-row active-upload-row" data-upload-session="${esc(session.session_id)}" data-upload-size="${esc(session.bytes)}">
-              <div class="backup-main">
-                <strong>${esc(session.filename || session.session_id)} <span class="tag">${esc(fmtBytes(session.bytes))}</span> <span class="tag">${session.kind === "folder" ? "Folder" : "File"}</span></strong>
-                <span class="storage-reason active-upload-meta"><span>Size ${esc(fmtBytes(session.bytes))}</span><span>·</span><span>Age ${esc(fmtUploadAge(session.age_seconds))}</span><span>·</span><span>Expires <time datetime="${esc(session.expires_at)}" data-upload-expires="${esc(session.expires_at)}">${esc(fmtDateTime(session.expires_at))}</time></span></span>
-              </div>
-              <button class="btn btn-ghost btn-sm active-upload-remove" type="button" data-action="remove-active-upload" data-session-id="${esc(session.session_id)}" ${disabled ? "disabled" : ""}>${removing ? `<span class="spinner"></span>Removing…` : `${icon("trash")}Remove now`}</button>
-            </li>`;
-        }).join("")}</ul>
-      </div>`
-    : `<div class="active-uploads" id="active-uploads">
-        <div class="active-uploads-head"><h3>Active uploads</h3><span class="tag">0</span></div>
-        <p class="hint">No active upload sessions.</p>
-      </div>`;
-  let body = "";
-  if (state.storageError && !snapshot) {
-    body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.storageError)}</span></div>`;
-  } else if (snapshot === null && loading) {
-    body = `<div class="doctor-loading"><span class="spinner"></span>Scanning the data folder…</div>`;
-  } else if (!items.length) {
-    body = `<div class="backup-empty">${icon("check")}<div><strong>Nothing to clean up.</strong><span>MacRunner did not find old download archives, abandoned uploads, or stale temporary folders.</span></div></div>`;
-  } else {
-    body = `<ul class="backup-list">${items.map((item) => {
-      const disabled = !item.safe_to_remove || busy;
-      const checked = selected.has(item.id) ? "checked" : "";
-      return `
-        <li class="backup-row storage-row">
-          <label class="storage-check"><input type="checkbox" data-storage-id="${esc(item.id)}" ${checked} ${disabled ? "disabled" : ""}><span class="sr-only">Select ${esc(item.label || item.id)}</span></label>
-          <div class="backup-main">
-            <strong>${esc(item.label || item.id)} <span class="tag">${esc(fmtBytes(item.bytes))}</span></strong>
-            <span>${esc(item.description || "")}</span>
-            <span class="storage-reason">${esc(item.reason || "")}</span>
-          </div>
-        </li>`;
-    }).join("")}</ul>`;
-  }
-  const total = Number(snapshot?.total_reclaimable_bytes) || 0;
-  return `
-    <section class="form-card backup-card" id="storage-card">
-      <div class="backup-card-head">
-        <div>
-          <h2>Data folder cleanup</h2>
-          <p>Remove old setup downloads, abandoned app uploads, and stale temporary folders. This never touches installed apps, the macOS disk, backups, settings, or SSH keys.</p>
-        </div>
-        <div class="backup-card-actions">
-          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-storage" aria-label="Scan the data folder again" title="Scan again" ${loading || busy || uploadBusy ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
-          <button class="btn btn-soft btn-sm" type="button" id="storage-clean-btn" data-action="clean-storage" ${!selected.size || busy || loading || uploadBusy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Removing…` : `${icon("trash")}Remove selected${selected.size ? ` (${fmtBytes(Array.from(items).filter((item) => selected.has(item.id)).reduce((sum, item) => sum + (Number(item.bytes) || 0), 0))})` : ""}`}</button>
-        </div>
-      </div>
-      ${snapshot && total > 0 ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Safe to remove: ${esc(fmtBytes(total))}. Items used by a running setup stay disabled.</span></p>` : ""}
-      ${state.storageError && snapshot ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.storageError)}</span></div>` : ""}
-      ${body}
-      ${snapshot ? activeUploadsHtml : ""}
-    </section>`;
-}
-
-function refreshStorageDom(force = false) {
-  const host = document.getElementById("runtime-storage-host");
-  if (!host) return;
-  const snapshot = state.storage;
-  const selected = storageSelectedIds();
-  const sig = JSON.stringify([snapshot, state.storageLoading, state.storageError, state.storageBusy, state.storageUploadBusy, selected]);
-  if (!force && host.dataset.sig === sig) return;
-  host.dataset.sig = sig;
-  host.innerHTML = storageCardHtml();
-}
-
-async function loadStorage({ silent = false } = {}) {
-  if (state.storageLoading || state.storageBusy || state.storageUploadBusy) return;
-  state.storageLoading = true;
-  state.storageError = "";
-  refreshStorageDom(true);
-  try {
-    const data = await api("/api/runtime/storage");
-    state.storage = data;
-    const safe = new Set(storageSafeIds(data));
-    if (state.storageSelected === null) state.storageSelected = safe;
-    else state.storageSelected = new Set(Array.from(state.storageSelected).filter((id) => safe.has(id)));
-  } catch (error) {
-    state.storageError = error.message || "MacRunner could not scan the data folder.";
-    if (!silent) showError(error, "MacRunner could not scan the data folder.");
-  } finally {
-    state.storageLoading = false;
-    refreshStorageDom(true);
-  }
-}
-
-function openCleanStorageDialog() {
-  const ids = storageSelectedIds();
-  if (!ids.length || state.storageBusy) return;
-  const items = (state.storage?.items || []).filter((item) => ids.includes(item.id));
-  const bytes = items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
-  openModal(
-    modalShell({
-      title: "Remove old MacRunner files?",
-      subtitle: "Installed apps, the macOS disk, backups, settings, and SSH keys are not touched.",
-      size: "modal-sm",
-      body: `<p class="confirm-copy">MacRunner will remove ${items.length} item group${items.length === 1 ? "" : "s"} and free about ${esc(fmtBytes(bytes))}. Old downloads will be fetched again if setup needs them.</p><ul class="confirm-list">${items.map((item) => `<li><strong>${esc(item.label || item.id)}</strong> · ${esc(fmtBytes(item.bytes))}</li>`).join("")}</ul>`,
-      footer: `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button><button class="btn btn-primary" type="button" data-action="confirm-clean-storage">${icon("trash")}Remove files</button>`,
-    }),
-    { type: "confirm", dismissible: true }
-  );
-}
-
-async function cleanStorage() {
-  const ids = storageSelectedIds();
-  if (!ids.length || state.storageBusy) return;
-  closeModal({ force: true });
-  state.storageBusy = true;
-  state.storageError = "";
-  refreshStorageDom(true);
-  try {
-    const data = await api("/api/runtime/storage/clean", { method: "POST", json: { ids } });
-    state.storage = data.snapshot || state.storage;
-    state.storageSelected = new Set(storageSafeIds(state.storage));
-    toast(`Freed ${fmtBytes(data.removed_bytes)} in ${data.removed_files || 0} files.`, "success", 6000);
-  } catch (error) {
-    state.storageError = error.message || "MacRunner could not remove the selected files.";
-    showError(error, "MacRunner could not remove the selected files.");
-  } finally {
-    state.storageBusy = false;
-    refreshStorageDom(true);
-    syncStorageSelectionUi();
-  }
-}
-
-async function removeActiveUpload(sessionId) {
-  if (!sessionId || state.storageBusy || state.storageLoading || state.storageUploadBusy) return;
-  state.storageUploadBusy = sessionId;
-  state.storageError = "";
-  refreshStorageDom(true);
-  try {
-    const data = await api(`/api/runtime/storage/uploads/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
-    state.storage = data.snapshot || state.storage;
-    state.storageSelected = new Set(storageSafeIds(state.storage));
-    toast(`Removed ${data.filename || "upload session"} (${fmtBytes(data.removed_bytes)}).`, "success", 5000);
-  } catch (error) {
-    state.storageError = error.message || "MacRunner could not remove the upload session.";
-    showError(error, "MacRunner could not remove the upload session.");
-  } finally {
-    state.storageUploadBusy = "";
-    refreshStorageDom(true);
-    syncStorageSelectionUi();
   }
 }
 
@@ -2475,6 +2315,7 @@ function handleDocumentChange(event) {
     return;
   }
   if (handleVmSetupChange(target)) return;
+  if (handleStorageChange(target)) return;
   if (target.id === "file-input") {
     handleFileInputChange(event);
     return;
@@ -2485,14 +2326,6 @@ function handleDocumentChange(event) {
   }
   if (target.id === "transfer-file-input") {
     handleTransferFileInput(event);
-    return;
-  }
-  if (target.matches?.("input[data-storage-id]")) {
-    if (state.storageSelected === null) state.storageSelected = new Set(storageSafeIds());
-    const id = target.dataset.storageId;
-    if (target.checked) state.storageSelected.add(id);
-    else state.storageSelected.delete(id);
-    syncStorageSelectionUi();
     return;
   }
   if (target.closest?.("#runtime-form")) {
@@ -2588,7 +2421,10 @@ async function poll() {
     if (setupIsActive(state.vmSetup)) loadVmSetup({ silent: true });
     const data = await refreshOverview({ silent: true });
     if (data) {
-      if (state.route === "runtime") await loadSshKey({ force: false });
+      if (state.route === "runtime") {
+        await loadSshKey({ force: false });
+        await loadStorage({ silent: true, inPlace: true });
+      }
       syncLive();
       await maybeAutoConnectDisplay();
     }

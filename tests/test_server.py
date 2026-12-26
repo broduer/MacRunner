@@ -161,7 +161,45 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"./install-flow.js", body)
         self.assertIn(b"./upload.js", body)
         self.assertIn(b"./readiness.js", body)
+        self.assertIn(b"./storage.js", body)
+        self.assertIn(b"createStorageController", body)
+        self.assertIn(b"onUploadOwnerChange", body)
+        self.assertIn(b"state.transfer.sessionId", body)
+        self.assertIn(b"inPlace: true", body)
+        self.assertNotIn(b"function storageCardHtml(", body)
+        self.assertNotIn(b"async function loadStorage(", body)
+        self.assertNotIn(b"async function removeActiveUpload(", body)
+        self.assertNotIn(b"/api/runtime/storage/uploads/", body)
         self.assertIn(b"./vm-setup.js", body)
+
+        status, headers, body = self.request("GET", "/static/storage.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createStorageController",
+            b"storageCardHtml",
+            b"refreshStorageDom",
+            b"loadStorage",
+            b"removeActiveUpload",
+            b"openCleanStorageDialog",
+            b"cleanStorage",
+            b"refreshActiveUploadTimes",
+            b"runtime-storage-host",
+            b"clean-storage",
+            b"active-uploads",
+            b"Active uploads",
+            b"remove-active-upload",
+            b"Remove now",
+            b"In use",
+            b"data-upload-age",
+            b"data-upload-expires",
+            b"/api/runtime/storage",
+            b"/api/runtime/storage/clean",
+            b"/api/runtime/storage/uploads/",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"/api/install/", body)
+        self.assertNotIn(b"uploadResumable", body)
 
         status, headers, body = self.request("GET", "/static/display.js")
         self.assertEqual(status, 200)
@@ -289,6 +327,7 @@ class StaticAndBasicsTests(ServerTestBase):
             b"openInstallModal",
             b"restoreInstallModal",
             b"sendPkgToMac",
+            b"onUploadOwnerChange",
             b"installModalHtml",
             b"refreshAppsAfterInstall",
             b"handleDrop",
