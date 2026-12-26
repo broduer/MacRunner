@@ -421,6 +421,209 @@ class BrowserUiTests(BrowserTestBase):
         self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
         self.assert_clean_console()
 
+    def test_runtime_backup_and_disk_actions(self):
+        backup_id = "20260101-120000-abcdef"
+        legacy_id = "20260101-110000-abcde1"
+        backups = [
+            {
+                "id": backup_id,
+                "label": "Before update",
+                "created_at": "2026-01-01T12:00:00Z",
+                "bytes": 1048576,
+                "automatic": False,
+                "sha256": "a" * 64,
+                "disk_format": "qcow2",
+            },
+            {
+                "id": legacy_id,
+                "label": "Old copy",
+                "created_at": "2026-01-01T11:00:00Z",
+                "bytes": 2048,
+                "automatic": True,
+                "sha256": "",
+                "disk_format": "qcow2",
+            },
+        ]
+        disk = {
+            "qemu_img": "C:/fake/qemu-img.exe",
+            "available": True,
+            "disk_format": "qcow2",
+            "disk_path": "C:/fake/vm/macOS.qcow2",
+            "disk_exists": True,
+            "vm_running": False,
+            "virtual_size_bytes": 80 * 1024 ** 3,
+            "actual_size_bytes": 10 * 1024 ** 3,
+            "min_gb": 32,
+            "max_gb": 1024,
+            "can_check": True,
+            "can_compact": True,
+            "can_resize": True,
+            "reason": "",
+        }
+        active_operation = {
+            "id": "op-1",
+            "action": "backup",
+            "status": "running",
+            "progress": 0.5,
+            "bytes_done": 1024,
+            "bytes_total": 2048,
+            "label": "Before update",
+            "message": "Copying disk",
+        }
+        view = {"canceled": False, "resize_body": None}
+        requests: list[tuple[str, str]] = []
+
+        def snapshot(operation=None):
+            total = sum(item["bytes"] for item in backups)
+            return {
+                "ok": True,
+                "backups": list(backups),
+                "total_bytes": total,
+                "dir": "C:/fake/vm/backups",
+                "storage": {
+                    "used_bytes": total,
+                    "keep_count": 3,
+                    "limit_bytes": 0,
+                    "free_bytes": 100 * 1024 ** 3,
+                    "over_limit": False,
+                },
+                "operation": operation,
+            }
+
+        def fulfill(route, payload):
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+        def handle_vm_api(route):
+            method = route.request.method
+            path = route.request.url.split("?", 1)[0]
+            tail = path.split("/api/runtime/vm/", 1)[1]
+            requests.append((method, tail))
+            if tail == "backups" and method == "GET":
+                fulfill(route, snapshot(None if view["canceled"] else active_operation))
+                return
+            if tail == "backups" and method == "POST":
+                fulfill(route, snapshot({
+                    "id": "op-create",
+                    "action": "backup",
+                    "status": "done",
+                    "message": "VM disk backup saved: Before update.",
+                    "backup": {"id": backup_id, "label": "Before update"},
+                }))
+                return
+            if tail == "backups/cancel" and method == "POST":
+                view["canceled"] = True
+                fulfill(route, snapshot({
+                    "id": "op-1",
+                    "action": "backup",
+                    "status": "canceled",
+                    "message": "The backup was canceled.",
+                }))
+                return
+            if tail == f"backups/{backup_id}/restore" and method == "POST":
+                fulfill(route, snapshot({
+                    "id": "op-restore",
+                    "action": "restore",
+                    "status": "done",
+                    "message": "The macOS disk was restored from Before update.",
+                    "restored": {"id": backup_id, "label": "Before update"},
+                }))
+                return
+            if tail == f"backups/{legacy_id}" and method == "DELETE":
+                backups[:] = [item for item in backups if item["id"] != legacy_id]
+                fulfill(route, snapshot())
+                return
+            if tail == "disk" and method == "GET":
+                fulfill(route, {"ok": True, "disk": disk})
+                return
+            if tail == "disk/check" and method == "POST":
+                fulfill(route, {"ok": True, "check": {"ok": True, "output": "No errors."}, "disk": disk})
+                return
+            if tail == "disk/compact" and method == "POST":
+                fulfill(route, {
+                    "ok": True,
+                    "compact": {"reclaimed_bytes": 1048576, "before_bytes": 2097152, "after_bytes": 1048576},
+                    "disk": disk,
+                })
+                return
+            if tail == "disk/resize" and method == "POST":
+                view["resize_body"] = route.request.post_data_json
+                disk["virtual_size_bytes"] = 96 * 1024 ** 3
+                fulfill(route, {
+                    "ok": True,
+                    "resize": {"new_virtual_size_bytes": 96 * 1024 ** 3, "note": "Restart the VM after resizing."},
+                    "disk": disk,
+                })
+                return
+            route.continue_()
+
+        self.open_app()
+        self.page.route("**/api/runtime/vm/**", handle_vm_api)
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        self.page.wait_for_selector('#runtime-backups-host [data-action="cancel-backup"]')
+        self.page.wait_for_selector('#runtime-disk-host [data-action="check-disk"]:not([disabled])')
+        self.assertIn("Creating VM disk backup", self.page.locator("#runtime-backups-host").inner_text())
+
+        self.page.locator('#runtime-backups-host [data-action="cancel-backup"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#runtime-backups-host [data-action=\"cancel-backup\"]')")
+        self.assertIn("The backup was canceled.", self.page.locator("#toast-root").inner_text())
+        self.page.wait_for_selector('#runtime-backups-host [data-action="create-backup"]:not([disabled])')
+        self.assertIn(("POST", "backups/cancel"), requests)
+
+        before_refresh = sum(1 for method, tail in requests if method == "GET" and tail == "backups")
+        self.page.locator('#runtime-backups-host [data-action="refresh-backups"]').click()
+        _wait_until(
+            lambda: sum(1 for method, tail in requests if method == "GET" and tail == "backups") > before_refresh,
+            label="backup refresh request",
+        )
+
+        self.page.locator('#runtime-backups-host [data-action="create-backup"]').click()
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('VM disk backup saved: Before update.')")
+        self.assertIn(("POST", "backups"), requests)
+
+        restore_button = self.page.locator('#runtime-backups-host .backup-row').first.locator('[data-action="restore-backup"]')
+        restore_button.click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Restore this VM disk backup?")
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        restore_button.click()
+        self.page.wait_for_selector('#modal-root [data-action="confirm-restore-backup"]')
+        self.page.locator('#modal-root [data-action="confirm-restore-backup"]').click()
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('The macOS disk was restored from Before update.')")
+        self.assertIn(("POST", f"backups/{backup_id}/restore"), requests)
+
+        delete_button = self.page.locator('#runtime-backups-host .backup-row').nth(1).locator('[data-action="delete-backup"]')
+        delete_button.click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Delete this VM disk backup?")
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        delete_button.click()
+        self.page.wait_for_selector('#modal-root [data-action="confirm-delete-backup"]')
+        self.page.locator('#modal-root [data-action="confirm-delete-backup"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('#runtime-backups-host .backup-row').length === 1")
+        self.assertIn("VM disk backup deleted.", self.page.locator("#toast-root").inner_text())
+        self.assertIn(("DELETE", f"backups/{legacy_id}"), requests)
+
+        self.page.locator('#runtime-disk-host [data-action="check-disk"]').click()
+        self.page.wait_for_function("() => document.querySelector('#runtime-disk-host')?.textContent.includes('Disk check passed. No errors were found.')")
+        self.assertIn(("POST", "disk/check"), requests)
+
+        self.page.locator('#runtime-disk-host [data-action="compact-disk"]').click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Compact the macOS disk?")
+        self.page.locator('#modal-root [data-action="confirm-compact-disk"]').click()
+        self.page.wait_for_function("() => document.querySelector('#runtime-disk-host')?.textContent.includes('Disk compacted. Reclaimed 1.0 MB (2.0 MB to 1.0 MB).')")
+        self.assertIn(("POST", "disk/compact"), requests)
+
+        self.page.locator("#disk-resize-gb").fill("96")
+        self.page.locator('#runtime-disk-host [data-action="resize-disk"]').click()
+        self.page.wait_for_function("() => document.querySelector('#runtime-disk-host')?.textContent.includes('Disk virtual size is now 96.0 GB. Restart the VM after resizing.')")
+        self.assertEqual(view["resize_body"], {"size_gb": 96})
+        self.assertIn(("POST", "disk/resize"), requests)
+        self.assert_clean_console()
+
     def test_support_bundle_link_downloads_one_zip(self):
         self.open_app()
         self.page.locator('a.nav-item[href="#/runtime"]').click()

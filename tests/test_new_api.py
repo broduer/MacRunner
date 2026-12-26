@@ -459,7 +459,10 @@ class StaticUiTests(ApiTestBase):
     def test_disk_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
-        text = app_js.decode("utf-8")
+        self.assertIn("./vm-maintenance.js", app_js.decode("utf-8"))
+        status, _headers, maintenance_js = self.request("GET", "/static/vm-maintenance.js")
+        self.assertEqual(status, 200)
+        text = maintenance_js.decode("utf-8")
         for marker in ("runtime-disk-host", "confirm-compact-disk"):
             self.assertIn(marker, text)
         status, _headers, css = self.request("GET", "/static/styles.css")

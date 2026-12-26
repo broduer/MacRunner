@@ -109,7 +109,7 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"First-boot guide", body)
         self.assertIn(b"backupsStorage", body)
         self.assertIn(b"f-backup-keep", body)
-        self.assertIn(b"backup-tag-ok", body)
+        self.assertIn(b"./vm-maintenance.js", body)
         self.assertIn(b"f-proxy-url", body)
         self.assertIn(b"f-auto-start-vm", body)
         self.assertIn(b"f-auto-connect-display", body)
@@ -168,6 +168,25 @@ class StaticAndBasicsTests(ServerTestBase):
             b"nav-readiness-badge",
             b"recheckFailedFromResult",
             b"overview-preflight-summary-card",
+        ):
+            self.assertIn(marker, body)
+
+        status, headers, body = self.request("GET", "/static/vm-maintenance.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createVmMaintenanceController",
+            b"/api/runtime/vm/backups",
+            b"/api/runtime/vm/disk",
+            b"runtime-backups-host",
+            b"backup-tag-ok",
+            b"create-backup",
+            b"restore-backup",
+            b"runtime-disk-host",
+            b"confirm-compact-disk",
+            b"resize-disk",
+            b"refreshBackupsDom",
+            b"refreshDiskDom",
         ):
             self.assertIn(marker, body)
 
