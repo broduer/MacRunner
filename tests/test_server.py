@@ -134,6 +134,11 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"First-boot guide", body)
         self.assertIn(b"backupsStorage", body)
         self.assertIn(b"./vm-maintenance.js", body)
+        self.assertIn(b"./display.js", body)
+        self.assertNotIn(b"function stageBodyHtml(", body)
+        self.assertNotIn(b"async function connectVNC(", body)
+        self.assertNotIn(b"function askPassword(", body)
+        self.assertNotIn(b"/api/display", body)
         self.assertIn(b"./runtime.js", body)
         self.assertNotIn(b"function runtimePageHtml(", body)
         self.assertNotIn(b"async function startVm(", body)
@@ -157,6 +162,36 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"./upload.js", body)
         self.assertIn(b"./readiness.js", body)
         self.assertIn(b"./vm-setup.js", body)
+
+        status, headers, body = self.request("GET", "/static/display.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createDisplayController",
+            b"stageCardHtml",
+            b"stageArtHtml",
+            b"stagePlaceholderInner",
+            b"stageBodyHtml",
+            b"stageSignature",
+            b"syncStage",
+            b"cleanupVNC",
+            b"connectVNC",
+            b"disconnectVNC",
+            b"toggleVncFullscreen",
+            b"askPassword",
+            b"submitPasswordForm",
+            b"/api/display",
+            b"new RFB",
+            b"./vendor/novnc/core/rfb.js",
+            b"vnc-target",
+            b"fullscreen-vnc",
+            b"password-form",
+            b"This Mac needs a password",
+            b"The Mac display disconnected",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"state.install", body)
+        self.assertNotIn(b"/api/install/", body)
 
         status, headers, body = self.request("GET", "/static/clipboard.js")
         self.assertEqual(status, 200)

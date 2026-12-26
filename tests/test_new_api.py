@@ -528,6 +528,53 @@ class StaticUiTests(ApiTestBase):
             self.assertIn(marker, runtime_text)
         self.assertNotIn("state.install", runtime_text)
 
+    def test_display_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        self.assertIn("./display.js", app_text)
+        self.assertIn("stageCardHtml()", app_text)
+        self.assertNotIn("function stageBodyHtml(", app_text)
+        self.assertNotIn("async function connectVNC(", app_text)
+        self.assertNotIn("async function disconnectVNC(", app_text)
+        self.assertNotIn("async function toggleVncFullscreen(", app_text)
+        self.assertNotIn("function askPassword(", app_text)
+        self.assertNotIn("function submitPasswordForm(", app_text)
+        self.assertNotIn("/api/display", app_text)
+        self.assertNotIn("./vendor/novnc/core/rfb.js", app_text)
+        self.assertNotIn("state.stageSig", app_text)
+        status, _headers, display_js = self.request("GET", "/static/display.js")
+        self.assertEqual(status, 200)
+        display_text = display_js.decode("utf-8")
+        for marker in (
+            "createDisplayController",
+            "stageCardHtml",
+            "stageArtHtml",
+            "stagePlaceholderInner",
+            "stageBodyHtml",
+            "stageSignature",
+            "syncStage",
+            "cleanupVNC",
+            "connectVNC",
+            "disconnectVNC",
+            "toggleVncFullscreen",
+            "askPassword",
+            "submitPasswordForm",
+            "/api/display",
+            "new RFB",
+            "./vendor/novnc/core/rfb.js",
+            "vnc-target",
+            "fullscreen-vnc",
+            "password-form",
+            "This Mac needs a password",
+            "The Mac display disconnected",
+            "clipboard.toolbarButtonHtml()",
+            "clipboard.panelHtml()",
+        ):
+            self.assertIn(marker, display_text)
+        self.assertNotIn("state.install", display_text)
+        self.assertNotIn("/api/install/", display_text)
+
     def test_app_actions_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
