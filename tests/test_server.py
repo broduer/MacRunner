@@ -108,14 +108,10 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"copy-first-boot", body)
         self.assertIn(b"First-boot guide", body)
         self.assertIn(b"backupsStorage", body)
-        self.assertIn(b"f-backup-keep", body)
         self.assertIn(b"./vm-maintenance.js", body)
-        self.assertIn(b"f-proxy-url", body)
-        self.assertIn(b"f-auto-start-vm", body)
-        self.assertIn(b"f-auto-connect-display", body)
-        self.assertIn(b"f-stop-vm-on-exit", body)
-        self.assertIn(b"f-start-at-sign-in", body)
-        self.assertIn(b"Start MacRunner at Windows sign-in", body)
+        self.assertIn(b"./runtime.js", body)
+        self.assertNotIn(b"function runtimePageHtml(", body)
+        self.assertNotIn(b"async function startVm(", body)
         self.assertIn(b"/api/support/bundle", body)
         self.assertIn(b"Download support bundle", body)
         self.assertIn(b"/api/support/bundle/preview", body)
@@ -272,6 +268,35 @@ class StaticAndBasicsTests(ServerTestBase):
             b"handleVmSetupChange",
         ):
             self.assertIn(marker, body)
+
+        status, headers, body = self.request("GET", "/static/runtime.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createRuntimeController",
+            b"runtimePageHtml",
+            b"runtimeFormHtml",
+            b"runtime-live-panel",
+            b"first-boot-host",
+            b"/api/runtime/ssh-key",
+            b"/api/runtime/test",
+            b"/api/runtime/qemu/start",
+            b"/api/runtime/qemu/stop",
+            b"/api/settings",
+            b"f-proxy-url",
+            b"f-backup-keep",
+            b"f-auto-start-vm",
+            b"f-auto-connect-display",
+            b"f-stop-vm-on-exit",
+            b"f-start-at-sign-in",
+            b"Start MacRunner at Windows sign-in",
+            b"copy-first-boot",
+            b"First-boot guide",
+            b"refreshRuntimeLivePanel",
+            b"syncFirstBootPanel",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"state.install", body)
 
         status, headers, body = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)

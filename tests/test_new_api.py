@@ -450,6 +450,38 @@ class StaticUiTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertIn("parseMacVersion", app_js.decode("utf-8"))
 
+    def test_runtime_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        self.assertIn("./runtime.js", app_text)
+        self.assertNotIn("function runtimePageHtml(", app_text)
+        self.assertNotIn("async function startVm(", app_text)
+        self.assertNotIn("function saveRuntimeSettings(", app_text)
+        status, _headers, runtime_js = self.request("GET", "/static/runtime.js")
+        self.assertEqual(status, 200)
+        runtime_text = runtime_js.decode("utf-8")
+        for marker in (
+            "createRuntimeController",
+            "runtimePageHtml",
+            "runtimeFormHtml",
+            "firstBootPanelHtml",
+            "sshKeyPanelHtml",
+            "saveRuntimeSettings",
+            "testRuntime",
+            "startVm",
+            "stopVm",
+            "refreshRuntimeLivePanel",
+            "syncFirstBootPanel",
+            "/api/runtime/ssh-key",
+            "/api/runtime/qemu/start",
+            "/api/runtime/qemu/stop",
+            "/api/runtime/test",
+            "f-proxy-url",
+        ):
+            self.assertIn(marker, runtime_text)
+        self.assertNotIn("state.install", runtime_text)
+
     def test_app_actions_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)

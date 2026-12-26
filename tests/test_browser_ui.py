@@ -946,6 +946,99 @@ class BrowserAutoConnectTests(BrowserTestBase):
         self.assert_clean_console()
 
 
+class BrowserRuntimeActionsTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=True)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.runtime.doctor = _fake_doctor
+
+    def test_runtime_page_actions_and_helpers(self):
+        self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base_url)
+        qemu_running = {"value": False}
+        self.app.qemu.status = lambda config=None: _qemu_status(running=qemu_running["value"])
+        calls = {"test": 0, "start": 0, "stop": 0}
+
+        def fake_test():
+            calls["test"] += 1
+            return {
+                "online": True,
+                "mode": "qemu",
+                "summary": "Mac is online",
+                "reason": "",
+                "macos": {"version": "14.5", "arch": "arm64", "hostname": "mac-test"},
+                "vm": {"running": qemu_running["value"], "setup_ready": True},
+                "ssh": {"configured": True, "user": "macrunner", "host": "127.0.0.1", "port": 2222},
+                "display": {"ready": False, "reason": ""},
+            }
+
+        def fake_start():
+            calls["start"] += 1
+            qemu_running["value"] = True
+            return {"already_running": False}
+
+        def fake_stop(timeout=None):
+            calls["stop"] += 1
+            qemu_running["value"] = False
+            return {"was_running": True, "forced": False, "shutdown": "clean"}
+
+        self.app.runtime.test_connection = fake_test
+        self.app.runtime.start_vm = fake_start
+        self.app.runtime.stop_vm = fake_stop
+        public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey macrunner"
+        key_path = str(self.data_dir / "ssh" / "macrunner_ed25519")
+        created = {"exists": True, "created": True, "key_path": key_path, "public_key": public_key}
+        with mock.patch("macrunner.server.ensure_ssh_key", return_value=created):
+            self.open_app()
+            self.page.locator('a.nav-item[href="#/runtime"]').click()
+            self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+            self.page.wait_for_selector("#runtime-form")
+            self.page.wait_for_selector('#runtime-live-panel [data-action="start-vm"]')
+
+            self.page.locator("#test-runtime-btn").click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('Connected to macOS 14.5 (arm64) on mac-test.')"
+            )
+            self.assertEqual(calls["test"], 1)
+
+            self.page.locator('#runtime-live-panel [data-action="start-vm"]').click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('Starting the macOS VM.')"
+            )
+            self.page.wait_for_selector('#runtime-live-panel [data-action="stop-vm"]')
+            self.assertEqual(calls["start"], 1)
+
+            self.page.locator('#runtime-live-panel [data-action="stop-vm"]').click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('The macOS VM shut down cleanly.')"
+            )
+            self.page.wait_for_selector('#runtime-live-panel [data-action="start-vm"]')
+            self.assertEqual(calls["stop"], 1)
+
+            self.page.wait_for_selector('#ssh-key-host [data-action="create-ssh-key"]')
+            self.page.locator('#ssh-key-host [data-action="create-ssh-key"]').click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('SSH key created and saved in Runtime settings.')"
+            )
+            self.page.wait_for_selector('#ssh-key-host [data-action="copy-ssh-key"]')
+            self.assertEqual(self.page.locator("#f-ssh-key").input_value(), key_path)
+            self.page.locator('#ssh-key-host [data-action="copy-ssh-key"]').click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('Public key copied.')"
+            )
+            self.assertEqual(self.page.evaluate("navigator.clipboard.readText()"), public_key)
+
+            self.page.wait_for_selector('#first-boot-host [data-action="copy-first-boot"]')
+            first_boot_copy = self.page.locator('#first-boot-host [data-action="copy-first-boot"]').first
+            self.assertEqual(first_boot_copy.get_attribute("data-command-id"), "vm-start")
+            first_boot_copy.click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#toast-root')?.textContent.includes('Command copied.')"
+            )
+            self.assertEqual(self.page.evaluate("navigator.clipboard.readText()"), "macrunner vm start")
+            self.assert_clean_console()
+
+
 class BrowserScreenTests(BrowserTestBase):
     def configure_app(self) -> None:
         self.fake_vnc = FakeVncServer(port_range=(5900, 5999)).start()
