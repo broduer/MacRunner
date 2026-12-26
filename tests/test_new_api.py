@@ -490,7 +490,14 @@ class StaticUiTests(ApiTestBase):
         status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
         self.assertEqual(status, 200)
         flow_text = flow_js.decode("utf-8")
-        for marker in ("uploadResumable", "cancelInstallUpload", "uploadError"):
+        for marker in (
+            "uploadResumable",
+            "cancelInstallUpload",
+            "uploadError",
+            "clearInstallJobs",
+            "releaseJobPayload",
+            "freshInstallState",
+        ):
             self.assertIn(marker, flow_text)
         self.assertNotIn("activeXhr", flow_text)
         status, _headers, css = self.request("GET", "/static/styles.css")

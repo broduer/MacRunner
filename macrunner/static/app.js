@@ -1,7 +1,7 @@
 import RFB from "./vendor/novnc/core/rfb.js";
 import { createAppActionsController } from "./app-actions.js";
 import { createClipboardController } from "./clipboard.js";
-import { createInstallFlowController } from "./install-flow.js";
+import { createInstallFlowController, freshInstallState } from "./install-flow.js";
 import { createReadinessController } from "./readiness.js";
 import { createVmMaintenanceController } from "./vm-maintenance.js";
 import { createVmSetupController } from "./vm-setup.js";
@@ -101,7 +101,7 @@ const state = {
   busy: new Set(),
   qemuCommand: null,
   qemuLog: null,
-  install: { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false },
+  install: freshInstallState(),
   installLogs: [],
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
@@ -253,6 +253,7 @@ const { uploadError, uploadResumable } = createUploadTransport({ api, sleep });
 
 const {
   cancelInstallUpload,
+  clearInstallJobs,
   handleDragEnter,
   handleDragLeave,
   handleDragOver,
@@ -3049,6 +3050,7 @@ function closeModal({ force = false } = {}) {
   const root = document.getElementById("modal-root");
   if (root) root.innerHTML = "";
   document.body.classList.remove("modal-open");
+  if (current.type === "install") clearInstallJobs();
   if (current.onClose) {
     try { current.onClose(); } catch { /* ignore */ }
   }

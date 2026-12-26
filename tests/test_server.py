@@ -126,6 +126,8 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
         self.assertIn(b"./app-actions.js", body)
+        self.assertIn(b"freshInstallState", body)
+        self.assertIn(b"clearInstallJobs", body)
         self.assertIn(b"./clipboard.js", body)
         self.assertIn(b"./install-flow.js", body)
         self.assertIn(b"./upload.js", body)
@@ -222,6 +224,9 @@ class StaticAndBasicsTests(ServerTestBase):
             b"/api/install/pkg-guide",
             b"uploadResumable",
             b"cancelInstallUpload",
+            b"clearInstallJobs",
+            b"releaseJobPayload",
+            b"freshInstallState",
             b"openInstallModal",
             b"sendPkgToMac",
             b"installModalHtml",

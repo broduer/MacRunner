@@ -1,5 +1,9 @@
 /* ---------- Install dialog, install jobs, and drag-and-drop ---------- */
 
+export function freshInstallState() {
+  return { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false };
+}
+
 export function createInstallFlowController({
   state,
   api,
@@ -34,6 +38,15 @@ export function createInstallFlowController({
     return `job-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
+  function releaseJobPayload(job) {
+    if (!job) return;
+    if (job.kind === "folder") {
+      job.fileCount = Array.isArray(job.entries) ? job.entries.length : (Number(job.fileCount) || 0);
+      job.entries = [];
+    }
+    job.file = null;
+  }
+
   function makeFileJob(file) {
     const job = {
       id: newId(), kind: "file", name: file.name, file, size: file.size, uploaded: 0, progress: 0,
@@ -59,7 +72,7 @@ export function createInstallFlowController({
     }
     const totalBytes = normalized.reduce((sum, item) => sum + (item.file.size || 0), 0);
     return {
-      id: newId(), kind: "folder", name: root, rootName: root, entries: normalized, size: totalBytes, totalBytes,
+      id: newId(), kind: "folder", name: root, rootName: root, entries: normalized, fileCount: normalized.length, size: totalBytes, totalBytes,
       uploaded: 0, progress: 0, status: "pending", statusText: "Waiting…", error: "", app: null, warnings: [],
     };
   }
@@ -233,7 +246,7 @@ export function createInstallFlowController({
   }
 
   function jobRowHtml(job) {
-    const sizeText = job.kind === "folder" ? `${fmtBytes(job.size)} · ${job.entries.length} files` : fmtBytes(job.size);
+    const sizeText = job.kind === "folder" ? `${fmtBytes(job.size)} · ${job.fileCount ?? job.entries?.length ?? 0} files` : fmtBytes(job.size);
     if (job.status === "done" && job.app) {
       const meta = [job.app.version ? `v${job.app.version}` : "", job.app.min_macos ? `macOS ${job.app.min_macos}+` : "", (job.app.architectures || []).join(", ")].filter(Boolean).join(" · ");
       const warning = job.warnings?.length ? `<div class="detail-warning">${esc(job.warnings[0])}${job.warnings.length > 1 ? ` (+${job.warnings.length - 1} more in Details)` : ""}</div>` : "";
@@ -322,7 +335,7 @@ export function createInstallFlowController({
 
   function openInstallModal() {
     if (state.install.running) return;
-    state.install = { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false };
+    state.install = freshInstallState();
     openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
     loadInstallLogs();
   }
@@ -356,19 +369,23 @@ export function createInstallFlowController({
   }
 
   async function runInstallJob(job) {
-    if (job.error) return;
+    if (job.error) {
+      releaseJobPayload(job);
+      return;
+    }
     job.status = "uploading";
     job.statusText = "Preparing upload…";
     job.progress = 0;
     job.error = "";
     job.errorCode = "";
     job.logId = job.logId || "";
+    const controller = new AbortController();
     state.install.cancelRequested = false;
     state.install.cancellable = true;
-    state.install.abortController = new AbortController();
-    renderInstallModal();
+    state.install.abortController = controller;
     try {
-      const signal = state.install.abortController.signal;
+      renderInstallModal();
+      const signal = controller.signal;
       if (job.kind === "file") {
         const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: job.name } });
         job.sessionId = begin.session_id;
@@ -483,10 +500,20 @@ export function createInstallFlowController({
         }
       }
     } finally {
+      if (state.install.abortController === controller) state.install.abortController = null;
       state.install.cancellable = false;
-      state.install.abortController = null;
       state.install.currentSessionId = null;
+      if (!controller.signal.aborted) {
+        try { controller.abort(); } catch { /* ignore */ }
+      }
+      releaseJobPayload(job);
     }
+  }
+
+  function clearInstallJobs() {
+    if (state.install.running) return;
+    for (const job of state.install.jobs || []) releaseJobPayload(job);
+    state.install.jobs = [];
   }
 
   async function cancelInstallUpload() {
@@ -533,9 +560,10 @@ export function createInstallFlowController({
       return;
     }
     if (state.modal?.type !== "install") {
-      state.install = { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false };
+      state.install = freshInstallState();
       openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
     }
+    for (const previous of state.install.jobs || []) releaseJobPayload(previous);
     state.install.jobs = list;
     state.install.running = true;
     renderInstallModal();
@@ -547,6 +575,7 @@ export function createInstallFlowController({
           if (rest.status === "pending") {
             rest.status = "canceled";
             rest.statusText = "Canceled";
+            releaseJobPayload(rest);
           }
         }
         renderInstallModal();
@@ -628,6 +657,7 @@ export function createInstallFlowController({
 
   return {
     cancelInstallUpload,
+    clearInstallJobs,
     handleDragEnter,
     handleDragLeave,
     handleDragOver,

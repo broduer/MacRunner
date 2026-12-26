@@ -2408,6 +2408,54 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.assertIn("Drop Demo.dmg", self.page.locator("#modal-body").inner_text())
         self.assert_clean_console()
 
+    def test_failed_upload_then_close_and_reopen_dialog(self):
+        self.open_app()
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        self.page.evaluate(
+            """() => {
+              window.__realXhr = window.XMLHttpRequest;
+              window.XMLHttpRequest = class {
+                constructor() {
+                  this.upload = {};
+                  this.status = 0;
+                  this.responseText = "";
+                }
+                open() {}
+                setRequestHeader() {}
+                abort() {}
+                send() {
+                  setTimeout(() => {
+                    this.status = 500;
+                    this.responseText = JSON.stringify({ error: { message: "The upload failed on purpose.", code: "upload_failed" } });
+                    this.onload?.();
+                  }, 0);
+                }
+              };
+            }"""
+        )
+        broken = self.data_dir / "Broken.dmg"
+        broken.write_bytes(b"broken-dmg")
+        self.page.set_input_files("#file-input", str(broken))
+        self.page.wait_for_selector("#modal-body .job-row.is-error", timeout=10000)
+        self.assertIn("The upload failed on purpose.", self.page.locator("#modal-body .job-row.is-error").inner_text())
+        self.assertIn("0 of 1 installed", self.page.locator("#modal-foot").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assertEqual(len(self.app.library.list_apps()), 0)
+
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        self.assertEqual(self.page.locator("#modal-body .job-row").count(), 0)
+        self.assertIn("Drop a DMG or .app here", self.page.locator("#modal-body").inner_text())
+        self.page.evaluate("() => { window.XMLHttpRequest = window.__realXhr; }")
+        bundle = self.data_dir / "MacAppsSource" / "Demo.app"
+        self.page.set_input_files("#folder-input", str(bundle))
+        self.page.wait_for_selector('[data-action="launch-from-job"]', timeout=15000)
+        self.assertIn("1 of 1 installed", self.page.locator("#modal-foot").inner_text())
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="folder app in library")
+        self.assert_clean_console()
+
     def test_shared_upload_transport_chunks_resumes_and_aborts(self):
         self.open_app()
         result = self.page.evaluate(
@@ -2689,6 +2737,372 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.wait_for_function("() => document.querySelector('#page')?.textContent.includes('Demo')")
         self.assert_clean_console()
 
+
+
+class BrowserInstallFlowHardeningTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+
+    def open_harness(self) -> None:
+        self.open_app()
+        self.page.evaluate(
+            r"""async () => {
+              const { createUploadTransport } = await import("/static/upload.js");
+              const { createInstallFlowController, freshInstallState } = await import("/static/install-flow.js");
+              const toasts = [];
+              const errors = [];
+              const apiCalls = [];
+              const requests = [];
+              let mode = "ok";
+              let heldInfo = null;
+              let beginCount = 0;
+
+              class FakeXhr {
+                constructor() {
+                  this.upload = {};
+                  this.status = 0;
+                  this.responseText = "";
+                  this.headers = {};
+                }
+                open(method, url) { this.method = method; this.url = url; }
+                setRequestHeader(name, value) { this.headers[name] = value; }
+                abort() { if (this.onabort) this.onabort(); }
+                send(body) {
+                  const url = new URL(this.url, window.location.origin);
+                  const offset = Number(url.searchParams.get("offset"));
+                  const total = Number(url.searchParams.get("total"));
+                  const size = body && typeof body.size === "number" ? body.size : 0;
+                  const session = url.pathname.split("/").pop();
+                  requests.push({ offset, total, size, session });
+                  if (mode === "hold") {
+                    heldInfo = { xhr: this, offset, size, total };
+                    return;
+                  }
+                  if (mode === "fail" || mode === "fail-once") {
+                    if (mode === "fail-once") mode = "ok";
+                    setTimeout(() => {
+                      this.status = 500;
+                      this.responseText = JSON.stringify({ error: { message: "The upload failed on purpose.", code: "upload_failed" } });
+                      this.onload?.();
+                    }, 0);
+                    return;
+                  }
+                  const uploaded = offset + size;
+                  setTimeout(() => {
+                    this.status = 200;
+                    this.responseText = JSON.stringify({ uploaded, complete: uploaded >= total });
+                    this.onload?.();
+                  }, 0);
+                }
+              }
+              window.XMLHttpRequest = FakeXhr;
+
+              const api = async (path, options = {}) => {
+                const method = options.method || "GET";
+                apiCalls.push([method, path]);
+                if (path === "/api/install/logs?limit=8") return { logs: [] };
+                if (path === "/api/install/begin") {
+                  beginCount += 1;
+                  return { session_id: `sess-${beginCount}`, filename: options.json?.filename || "app", chunk_size: 262144 };
+                }
+                if (method === "DELETE" && path.startsWith("/api/install/upload/")) return { ok: true };
+                if (path === "/api/install/commit") {
+                  return {
+                    job: {
+                      id: `commit-${beginCount}`,
+                      status: "done",
+                      app: { id: `app-${beginCount}`, name: "Demo", bundle_name: "Demo.app" },
+                      warnings: [],
+                      log_id: `log-${beginCount}`,
+                    },
+                  };
+                }
+                if (path.startsWith("/api/install/jobs/")) return { job: { id: "job", status: "done" } };
+                if (path.startsWith("/api/install/upload/")) return { files: {} };
+                return {};
+              };
+              const state = {
+                route: "library",
+                install: freshInstallState(),
+                installLogs: [],
+                modal: null,
+                vnc: { status: "idle" },
+              };
+              const { uploadError, uploadResumable } = createUploadTransport({ api, sleep: async () => {} });
+              const flow = createInstallFlowController({
+                state,
+                api,
+                esc: (value) => String(value ?? ""),
+                icon: () => "",
+                appIcon: () => "",
+                appCardHtml: () => "",
+                fmtBytes: (value) => `${Math.round(Number(value) || 0)} B`,
+                fmtDateTime: () => "",
+                sleep: async () => {},
+                toast: (message, kind) => toasts.push({ message, kind }),
+                showError: (error, fallback) => errors.push(error?.message || fallback),
+                modalShell: ({ body = "", footer = "" } = {}) => body + footer,
+                openModal: (html, meta = {}) => { state.modal = { type: meta.type || "generic" }; },
+                bindAppIcons: () => {},
+                emptyLibraryPanel: () => "",
+                overviewApps: () => [],
+                refreshOverview: async () => {},
+                refreshRuntimeCard: () => {},
+                loadDoctor: () => {},
+                renderLibraryGrid: () => {},
+                renderRoute: () => {},
+                updateSidebar: () => {},
+                uploadError,
+                uploadResumable,
+              });
+
+              const terminal = new Set(["done", "error", "canceled"]);
+              const waitFor = async (check, label) => {
+                for (let i = 0; i < 400; i += 1) {
+                  if (check()) return;
+                  await new Promise((resolve) => setTimeout(resolve, 5));
+                }
+                throw new Error(`Timed out waiting for ${label}`);
+              };
+              window.__installHarness = {
+                state,
+                toasts,
+                errors,
+                apiCalls,
+                requests,
+                setMode(value) { mode = value; },
+                startFile(name, bytes = 1024) {
+                  const file = new File([new Uint8Array(bytes)], name, { type: "application/octet-stream" });
+                  flow.handleFileInputChange({ target: { files: [file], value: "" } });
+                },
+                startFiles(names, bytes = 1024) {
+                  const files = names.map((name) => new File([new Uint8Array(bytes)], name, { type: "application/octet-stream" }));
+                  flow.handleFileInputChange({ target: { files, value: "" } });
+                },
+                startFolder(paths, bytes = 256) {
+                  const files = paths.map((path) => {
+                    const file = new File([new Uint8Array(bytes)], path.split("/").pop(), { type: "application/octet-stream" });
+                    Object.defineProperty(file, "webkitRelativePath", { value: path });
+                    return file;
+                  });
+                  flow.handleFolderInputChange({ target: { files, value: "" } });
+                },
+                waitRequests(count) {
+                  return waitFor(() => requests.length >= count, `${count} upload requests`);
+                },
+                releaseHeld() {
+                  if (!heldInfo) return false;
+                  const { xhr, offset, size, total } = heldInfo;
+                  heldInfo = null;
+                  const uploaded = offset + size;
+                  xhr.status = 200;
+                  xhr.responseText = JSON.stringify({ uploaded, complete: uploaded >= total });
+                  xhr.onload?.();
+                  return true;
+                },
+                async waitIdle() {
+                  await waitFor(() => {
+                    const jobs = state.install.jobs || [];
+                    return !state.install.running && jobs.length > 0 && jobs.every((job) => terminal.has(job.status));
+                  }, "install idle");
+                },
+                clearJobs() {
+                  flow.clearInstallJobs();
+                },
+                snapshot() {
+                  return {
+                    install: {
+                      running: state.install.running,
+                      cancellable: state.install.cancellable,
+                      cancelRequested: state.install.cancelRequested,
+                      abortController: state.install.abortController ? "set" : null,
+                      currentSessionId: state.install.currentSessionId,
+                      jobs: (state.install.jobs || []).map((job) => ({
+                        id: job.id,
+                        name: job.name,
+                        kind: job.kind,
+                        status: job.status,
+                        error: job.error,
+                        hasFile: Boolean(job.file),
+                        fileCount: job.fileCount ?? null,
+                        entryCount: Array.isArray(job.entries) ? job.entries.length : null,
+                        sessionId: job.sessionId ?? null,
+                        logId: job.logId || "",
+                      })),
+                    },
+                    toasts: toasts.slice(),
+                    errors: errors.slice(),
+                    apiCalls: apiCalls.slice(),
+                    requests: requests.slice(),
+                  };
+                },
+              };
+            }"""
+        )
+
+    def test_failed_chunk_upload_cleans_up_job_and_abort_controller(self):
+        self.open_harness()
+        result = self.page.evaluate(
+            """async () => {
+              const h = window.__installHarness;
+              h.setMode("fail");
+              h.startFile("Broken.dmg");
+              await h.waitIdle();
+              const before = h.snapshot();
+              h.clearJobs();
+              return { before, cleared: h.snapshot() };
+            }"""
+        )
+        snap = result["before"]
+        install = snap["install"]
+        self.assertFalse(install["running"])
+        self.assertFalse(install["cancellable"])
+        self.assertIsNone(install["abortController"])
+        self.assertIsNone(install["currentSessionId"])
+        self.assertEqual(len(install["jobs"]), 1)
+        job = install["jobs"][0]
+        self.assertEqual(job["name"], "Broken.dmg")
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["error"], "The upload failed on purpose.")
+        self.assertFalse(job["hasFile"])
+        self.assertIsNone(job["sessionId"])
+        self.assertEqual(snap["errors"], [])
+        self.assertEqual(len(snap["requests"]), 1)
+        self.assertEqual(snap["requests"][0]["session"], "sess-1")
+        self.assertIn(["DELETE", "/api/install/upload/sess-1"], snap["apiCalls"])
+        self.assertEqual(result["cleared"]["install"]["jobs"], [])
+        self.assert_clean_console()
+
+    def test_second_upload_after_failure_succeeds_and_cleans_up(self):
+        self.open_harness()
+        result = self.page.evaluate(
+            """async () => {
+              const h = window.__installHarness;
+              h.setMode("fail");
+              h.startFile("Broken.dmg");
+              await h.waitIdle();
+              const failed = h.snapshot();
+              h.setMode("ok");
+              h.startFile("Good.dmg");
+              await h.waitIdle();
+              return { failed, after: h.snapshot() };
+            }"""
+        )
+        self.assertEqual(result["failed"]["install"]["jobs"][0]["status"], "error")
+        after = result["after"]["install"]
+        self.assertFalse(after["running"])
+        self.assertFalse(after["cancellable"])
+        self.assertIsNone(after["abortController"])
+        self.assertIsNone(after["currentSessionId"])
+        self.assertEqual(len(after["jobs"]), 1)
+        job = after["jobs"][0]
+        self.assertEqual(job["name"], "Good.dmg")
+        self.assertEqual(job["status"], "done")
+        self.assertFalse(job["hasFile"])
+        self.assertIsNone(job["sessionId"])
+        self.assertIn(["POST", "/api/install/commit"], result["after"]["apiCalls"])
+        self.assertEqual([item["session"] for item in result["after"]["requests"]], ["sess-1", "sess-2"])
+        self.assert_clean_console()
+
+    def test_two_installs_at_once_rejects_second_and_cleans_up(self):
+        self.open_harness()
+        result = self.page.evaluate(
+            """async () => {
+              const h = window.__installHarness;
+              h.setMode("hold");
+              h.startFile("First.dmg");
+              await h.waitRequests(1);
+              h.startFile("Second.zip");
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              const during = h.snapshot();
+              const released = h.releaseHeld();
+              await h.waitIdle();
+              const after = h.snapshot();
+              h.setMode("ok");
+              h.startFile("Third.dmg");
+              await h.waitIdle();
+              return { during, released, after, final: h.snapshot() };
+            }"""
+        )
+        during = result["during"]
+        self.assertTrue(during["install"]["running"])
+        self.assertEqual(during["install"]["abortController"], "set")
+        self.assertEqual([job["name"] for job in during["install"]["jobs"]], ["First.dmg"])
+        self.assertEqual(len(during["requests"]), 1)
+        self.assertEqual(
+            [(item["message"], item["kind"]) for item in during["toasts"]],
+            [("Another install is still running. Wait for it to finish, then try again.", "warn")],
+        )
+        self.assertTrue(result["released"])
+        after = result["after"]["install"]
+        self.assertFalse(after["running"])
+        self.assertFalse(after["cancellable"])
+        self.assertIsNone(after["abortController"])
+        self.assertIsNone(after["currentSessionId"])
+        self.assertEqual([job["name"] for job in after["jobs"]], ["First.dmg"])
+        self.assertEqual(after["jobs"][0]["status"], "done")
+        self.assertFalse(after["jobs"][0]["hasFile"])
+        final = result["final"]["install"]
+        self.assertFalse(final["running"])
+        self.assertIsNone(final["abortController"])
+        self.assertEqual([job["name"] for job in final["jobs"]], ["Third.dmg"])
+        self.assertEqual(final["jobs"][0]["status"], "done")
+        self.assert_clean_console()
+
+    def test_folder_and_multi_job_cleanup_paths(self):
+        self.open_harness()
+        result = self.page.evaluate(
+            """async () => {
+              const h = window.__installHarness;
+              h.setMode("fail");
+              h.startFolder([
+                "Demo.app/Contents/Info.plist",
+                "Demo.app/Contents/MacOS/Demo",
+              ]);
+              await h.waitIdle();
+              const folder = h.snapshot();
+              h.setMode("fail-once");
+              h.startFiles(["Bad.dmg", "Good.dmg"]);
+              await h.waitIdle();
+              return { folder, batch: h.snapshot() };
+            }"""
+        )
+        folder_install = result["folder"]["install"]
+        self.assertFalse(folder_install["running"])
+        self.assertIsNone(folder_install["abortController"])
+        self.assertIsNone(folder_install["currentSessionId"])
+        self.assertEqual(len(folder_install["jobs"]), 1)
+        folder_job = folder_install["jobs"][0]
+        self.assertEqual(folder_job["kind"], "folder")
+        self.assertEqual(folder_job["name"], "Demo.app")
+        self.assertEqual(folder_job["status"], "error")
+        self.assertEqual(folder_job["error"], "The upload failed on purpose.")
+        self.assertFalse(folder_job["hasFile"])
+        self.assertEqual(folder_job["fileCount"], 2)
+        self.assertEqual(folder_job["entryCount"], 0)
+        self.assertIsNone(folder_job["sessionId"])
+        self.assertIn(["DELETE", "/api/install/upload/sess-1"], result["folder"]["apiCalls"])
+
+        batch = result["batch"]
+        batch_install = batch["install"]
+        self.assertFalse(batch_install["running"])
+        self.assertFalse(batch_install["cancellable"])
+        self.assertIsNone(batch_install["abortController"])
+        self.assertIsNone(batch_install["currentSessionId"])
+        self.assertEqual([job["name"] for job in batch_install["jobs"]], ["Bad.dmg", "Good.dmg"])
+        self.assertEqual([job["status"] for job in batch_install["jobs"]], ["error", "done"])
+        for job in batch_install["jobs"]:
+            self.assertFalse(job["hasFile"])
+            self.assertIsNone(job["sessionId"])
+        self.assertEqual([item["session"] for item in batch["requests"]], ["sess-1", "sess-2", "sess-3"])
+        self.assertIn(["DELETE", "/api/install/upload/sess-2"], batch["apiCalls"])
+        self.assertNotIn(["DELETE", "/api/install/upload/sess-3"], batch["apiCalls"])
+        self.assertIn(["POST", "/api/install/commit"], batch["apiCalls"])
+        self.assert_clean_console()
 
 
 class BrowserPreflightPreviewQueueTests(BrowserTestBase):
