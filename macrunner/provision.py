@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -22,10 +23,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, power
 from .config import ConfigError, ConfigStore, DEFAULT_CPU_MODEL
-from .dmg import find_7zip
+from .dmg import find_7zip, managed_7zip_dir
 from .macrecovery import RecoveryError, fetch_recovery_image, request_image_info
+from .net import open_url_with_network
 from .opencore import build_opencore_image, build_ovmf_vars
 from .qemu import find_qemu, inspect_vm_files
 from .util import AppError, atomic_write_json, disk_free_bytes, format_bytes, is_windows, now_iso, read_json, total_memory_bytes, truncate
@@ -54,6 +56,15 @@ QEMU_FALLBACK = {
     "label": "QEMU for Windows (build 20261218)",
 }
 QEMU_EXTRACT_PATTERNS = ("qemu-system-x86_64.exe", "qemu-img.exe", "*.dll", "share/*")
+SEVENZIP_RELEASE = {
+    "version": "26.06",
+    "filename": "7z2606-x64.msi",
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi",
+    "fallback_url": "https://www.7-zip.org/a/7z2606-x64.msi",
+    "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
+    "size": 2003456,
+    "label": "7-Zip 26.06 (64-bit)",
+}
 OPENCORE_VERSION = "1.0.8"
 
 ARTIFACTS: tuple[dict[str, str], ...] = (
@@ -174,6 +185,21 @@ def find_qemu_img(qemu_exe: str | Path | None) -> str | None:
             if candidate.is_file():
                 return str(candidate)
     return shutil.which("qemu-img")
+
+
+def _qcow2_disk_gb(path: Path) -> int:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(32)
+    except OSError:
+        return DEFAULT_DISK_GB
+    if len(header) < 32 or header[:4] != b"QFI\xfb":
+        return DEFAULT_DISK_GB
+    virtual_bytes = struct.unpack(">Q", header[24:32])[0]
+    if not virtual_bytes:
+        return DEFAULT_DISK_GB
+    gb = int(round(virtual_bytes / (1024 ** 3)))
+    return gb if gb >= 1 else DEFAULT_DISK_GB
 
 
 def _qemu_image_name() -> str:
@@ -415,16 +441,23 @@ class VmProvisioner:
                     "Set Accelerator in Runtime settings to match this PC, or use a Remote Mac instead.",
                 )
 
-        sevenzip = find_7zip()
+        sevenzip = find_7zip(self.data_dir)
         if sevenzip:
             add("sevenzip", "7-Zip", "ok", sevenzip)
+        elif is_windows():
+            add(
+                "sevenzip",
+                "7-Zip",
+                "ok",
+                f"{SEVENZIP_RELEASE['label']} will be downloaded automatically during setup.",
+            )
         else:
             add(
                 "sevenzip",
                 "7-Zip",
                 "warn",
                 "7-Zip was not found. MacRunner needs it to unpack QEMU and read DMG files on Windows.",
-                "Install 7-Zip from 7-zip.org (or run install.cmd again) and reopen MacRunner.",
+                "Install 7-Zip with your package manager, then reopen MacRunner.",
             )
 
         blockers = sum(1 for check in checks if check["status"] == "fail")
@@ -451,6 +484,235 @@ class VmProvisioner:
         with self._lock:
             return self._state.get("status") in ACTIVE_STATUSES
 
+    def _import_qemu(self, source: Path, vm_dir: Path) -> dict[str, Any] | None:
+        candidates: list[Path] = []
+        bases: list[Path] = []
+        for base in (source, vm_dir.parent, vm_dir):
+            if base not in bases:
+                bases.append(base)
+        for base in bases:
+            for parts in (("tools", "qemu"), ("qemu",)):
+                candidate = base.joinpath(*parts)
+                if candidate.is_dir() and candidate not in candidates:
+                    candidates.append(candidate)
+        if any((source / name).is_file() for name in ("qemu-system-x86_64.exe", "qemu-system-x86_64", "qemu-system-x86_64w.exe")):
+            if source not in candidates:
+                candidates.append(source)
+        for candidate in candidates:
+            exe = find_qemu(str(candidate))
+            if not exe:
+                continue
+            base = Path(exe).parent
+            if self._qemu_ready(base, exe):
+                return {
+                    "qemu_dir": str(base),
+                    "qemu_path": str(exe),
+                    "qemu_img": find_qemu_img(exe) or "",
+                    "package": "imported",
+                    "message": f"Using imported QEMU from {base}.",
+                }
+        return None
+
+    def import_existing(self, folder: str | Path, *, macos_version: str | None = None) -> dict[str, Any]:
+        """Use an existing MacRunner data folder or VM folder in place, without downloading."""
+        if not isinstance(folder, (str, Path)) or not str(folder).strip():
+            raise VmProvisionError("Enter the folder that holds the existing VM files.", code="import_path_required", status=400)
+        requested_version = str(macos_version or "").strip()
+        if requested_version and requested_version not in MACOS_VERSIONS:
+            raise VmProvisionError("The macOS version must be sonoma, sequoia, or tahoe.", code="invalid_macos_version", status=400)
+        acquired = False
+        with self._lock:
+            if self._state.get("status") in ACTIVE_STATUSES:
+                raise VmProvisionError("The macOS VM setup is already running. Wait for it to finish, then import the VM files.", code="vm_setup_busy", status=409)
+            if self.gate is not None and not self.gate.acquire("setup"):
+                owner = self.gate.owner()
+                if owner in ("backup", "restore"):
+                    message = "A VM disk backup or restore is running. Wait for it to finish, then import the VM files."
+                elif owner == "vm-start":
+                    message = "The VM is starting. Wait for it to finish, then import the VM files."
+                elif owner == "vm-stop":
+                    message = "The macOS VM is stopping. Wait for it to finish, then import the VM files."
+                else:
+                    message = "The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then import the VM files."
+                raise VmProvisionError(message, code="vm_busy", status=409)
+            acquired = True
+        try:
+            if self.qemu is not None and self.qemu.status().get("running"):
+                raise VmProvisionError(
+                    "The macOS VM is running. Stop the VM first, then import the VM files. MacRunner never changes VM files while macOS is using them.",
+                    code="vm_running",
+                    status=409,
+                )
+            source = Path(str(folder)).expanduser()
+            try:
+                source = source.resolve()
+            except OSError:
+                source = source.absolute()
+            if not source.is_dir():
+                raise VmProvisionError(f"The VM import folder was not found: {source}", code="import_source_missing", status=400)
+            vm_dir = source / "vm" if (source / "vm").is_dir() else source
+
+            def first_file(*candidates: Path | None) -> Path | None:
+                for candidate in candidates:
+                    if candidate is not None and candidate.is_file():
+                        return candidate
+                return None
+
+            disk = first_file(vm_dir / "macOS.qcow2")
+            opencore = first_file(vm_dir / "OpenCore.img")
+            installer = first_file(vm_dir / "BaseSystem.img")
+            missing = []
+            if disk is None:
+                missing.append("macOS.qcow2")
+            if opencore is None:
+                missing.append("OpenCore.img")
+            if installer is None:
+                missing.append("BaseSystem.img")
+            if missing:
+                raise VmProvisionError(
+                    "The import folder is missing required VM files: "
+                    + ", ".join(missing)
+                    + ". Use a MacRunner data folder (with vm/ and tools/qemu/) or a folder with macOS.qcow2, OpenCore.img, BaseSystem.img, and QEMU/OVMF files.",
+                    code="import_incomplete",
+                    status=400,
+                )
+            assert disk is not None and opencore is not None and installer is not None
+            try:
+                with disk.open("rb") as handle:
+                    magic = handle.read(4)
+            except OSError as exc:
+                raise VmProvisionError(f"MacRunner could not read the imported disk: {exc}", code="import_failed", status=400) from None
+            if magic != b"QFI\xfb":
+                raise VmProvisionError(
+                    f"The imported disk is not a qcow2 disk: {disk}. MacRunner can only import a macOS.qcow2 disk.",
+                    code="disk_invalid",
+                    status=400,
+                )
+            for path, name in ((opencore, "OpenCore.img"), (installer, "BaseSystem.img")):
+                try:
+                    size = path.stat().st_size
+                except OSError as exc:
+                    raise VmProvisionError(f"MacRunner could not read the imported {name}: {exc}", code="import_failed", status=400) from None
+                if size <= 0:
+                    raise VmProvisionError(f"The imported {name} is empty: {path}", code="import_incomplete", status=400)
+
+            qemu_info = self._import_qemu(source, vm_dir)
+            if qemu_info is None:
+                qemu_info = self._external_qemu()
+            if qemu_info is None:
+                raise VmProvisionError(
+                    "The import folder does not contain a usable QEMU folder (tools/qemu with qemu-system-x86_64, qemu-img, and share/edk2-x86_64-code.fd), and MacRunner did not find QEMU installed on this PC.",
+                    code="import_qemu_missing",
+                    status=400,
+                )
+            qemu_dir = Path(qemu_info["qemu_dir"])
+            ovmf_code = first_file(vm_dir / "OVMF_CODE.fd", source / "OVMF_CODE.fd", qemu_dir / "share" / "edk2-x86_64-code.fd")
+            if ovmf_code is None:
+                raise VmProvisionError(
+                    "The imported VM files are missing OVMF firmware. Add OVMF_CODE.fd or a QEMU folder with share/edk2-x86_64-code.fd.",
+                    code="import_incomplete",
+                    status=400,
+                )
+            ovmf_vars = first_file(vm_dir / "OVMF_VARS.fd", source / "OVMF_VARS.fd", self.vm_dir / "OVMF_VARS.fd")
+            generate_vars = ovmf_vars is None
+            if ovmf_vars is None:
+                ovmf_vars = self.vm_dir / "OVMF_VARS.fd"
+
+            version = requested_version
+            if not version:
+                meta = read_json(vm_dir / "recovery.json", {})
+                candidate_version = str(meta.get("macos_version") or "") if isinstance(meta, dict) else ""
+                if candidate_version in MACOS_VERSIONS:
+                    version = candidate_version
+            if not version:
+                current_version = str(self.config_store.load()["runtime"]["qemu"].get("vm_macos_version") or "")
+                version = current_version if current_version in MACOS_VERSIONS else DEFAULT_MACOS_VERSION
+            disk_gb = _qcow2_disk_gb(disk)
+
+            if generate_vars:
+                try:
+                    self.vm_dir.mkdir(parents=True, exist_ok=True)
+                    ovmf_vars.write_bytes(build_ovmf_vars())
+                except OSError as exc:
+                    raise VmProvisionError(
+                        f"MacRunner could not create OVMF_VARS.fd for the imported VM: {exc}", code="import_failed", status=400
+                    ) from None
+
+            current = self.config_store.load()
+            runtime = copy.deepcopy(current["runtime"])
+            qemu_cfg = runtime["qemu"]
+            runtime["mode"] = "qemu"
+            if not qemu_cfg.get("osk"):
+                qemu_cfg["osk"] = DEFAULT_OSK
+            if not qemu_cfg.get("cpu_model") or "Penryn" in str(qemu_cfg.get("cpu_model")):
+                qemu_cfg["cpu_model"] = DEFAULT_CPU_MODEL
+            qemu_cfg.update(
+                {
+                    "qemu_dir": str(qemu_dir),
+                    "disk_image": str(disk),
+                    "disk_format": "qcow2",
+                    "opencore_image": str(opencore),
+                    "ovmf_code": str(ovmf_code),
+                    "ovmf_vars": str(ovmf_vars),
+                    "installer_image": str(installer),
+                    "vm_macos_version": version,
+                }
+            )
+            try:
+                self.config_store.update({"runtime": runtime})
+            except ConfigError as exc:
+                raise VmProvisionError(f"MacRunner could not save the imported VM settings: {exc.message}", code="config_failed", status=400) from None
+            except OSError as exc:
+                raise VmProvisionError(f"MacRunner could not save the imported VM settings: {exc}", code="config_failed", status=400) from None
+
+            info = MACOS_VERSIONS[version]
+            label = f"{info['label']} ({info['version']})"
+            stamp = time.strftime("%H:%M:%S")
+            state = _empty_state()
+            state.update(
+                {
+                    "status": "done",
+                    "started_at": now_iso(),
+                    "finished_at": now_iso(),
+                    "macos_version": version,
+                    "macos_label": label,
+                    "disk_gb": disk_gb,
+                    "current_step": None,
+                    "message": "Your macOS VM is ready from imported files. Click Start VM, then connect to the display.",
+                    "logs": [
+                        f"{stamp} Imported existing VM files from {source}."
+                        + (" Created OVMF_VARS.fd." if generate_vars else "")
+                    ],
+                }
+            )
+            messages = {
+                "qemu": f"Using imported QEMU from {qemu_dir}.",
+                "opencore": "Using the imported OpenCore boot image.",
+                "recovery": "Using the imported macOS recovery image.",
+                "disk": "Using the imported macOS disk.",
+                "configure": "Imported VM settings saved.",
+            }
+            details = {
+                "qemu": str(qemu_info.get("qemu_path") or qemu_dir),
+                "opencore": str(opencore),
+                "recovery": str(installer),
+                "disk": str(disk),
+                "configure": "",
+            }
+            for step in state["steps"]:
+                step["status"] = "done"
+                step["message"] = messages.get(step["id"], "Done.")
+                step["detail"] = details.get(step["id"], "")
+            with self._lock:
+                self._state = state
+                self._last_save = 0.0
+                self._save()
+            self._log("Imported VM files are ready to start.")
+            return self.status()
+        finally:
+            if acquired:
+                self._release_setup_gate()
+
     # ---- public control ------------------------------------------------
 
     def _validate(self, macos_version: str, disk_gb: Any) -> tuple[str, int]:
@@ -472,24 +734,34 @@ class VmProvisioner:
         with self._lock:
             if self._state.get("status") in ACTIVE_STATUSES:
                 raise VmProvisionError("The macOS VM setup is already running.", code="vm_setup_busy", status=409)
-            if self.qemu is not None and self.qemu.status().get("running"):
-                raise VmProvisionError(
-                    "The macOS VM is running. Stop the VM first, then run setup again. Setup never changes VM files while macOS is using them.",
-                    code="vm_running",
-                    status=409,
-                )
             version, disk = self._validate(macos_version, disk_gb)
-            preflight = self._preflight(self.config_store.load())
-            if not preflight["ok"]:
-                blockers = [f"{check['detail']} {check['fix']}".strip() for check in preflight["checks"] if check["status"] == "fail"]
-                raise VmProvisionError("MacRunner cannot start setup. " + " ".join(blockers), code="preflight_failed", status=409)
-            info = MACOS_VERSIONS[version]
             if self.gate is not None and not self.gate.acquire("setup"):
                 owner = self.gate.owner()
                 if owner in ("backup", "restore"):
                     raise VmProvisionError("A VM disk backup or restore is running. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
-                raise VmProvisionError("The VM is busy with another action. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "vm-start":
+                    raise VmProvisionError("The VM is starting. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "vm-stop":
+                    raise VmProvisionError("The macOS VM is stopping. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                if owner == "setup":
+                    raise VmProvisionError("VM setup is already running in MacRunner or a terminal. Wait for it to finish.", code="vm_busy", status=409)
+                raise VmProvisionError(
+                    "The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then run setup again.",
+                    code="vm_busy",
+                    status=409,
+                )
             try:
+                if self.qemu is not None and self.qemu.status().get("running"):
+                    raise VmProvisionError(
+                        "The macOS VM is running. Stop the VM first, then run setup again. Setup never changes VM files while macOS is using them.",
+                        code="vm_running",
+                        status=409,
+                    )
+                preflight = self._preflight(self.config_store.load())
+                if not preflight["ok"]:
+                    blockers = [f"{check['detail']} {check['fix']}".strip() for check in preflight["checks"] if check["status"] == "fail"]
+                    raise VmProvisionError("MacRunner cannot start setup. " + " ".join(blockers), code="preflight_failed", status=409)
+                info = MACOS_VERSIONS[version]
                 self._cancel = threading.Event()
                 state = _empty_state()
                 state.update(
@@ -508,15 +780,31 @@ class VmProvisioner:
                 self._state = state
                 self._last_save = 0.0
                 self._save()
-            finally:
-                if self.gate is not None:
-                    self.gate.release("setup")
+            except BaseException:
+                self._release_setup_gate()
+                raise
         return {"macos_version": version, "disk_gb": disk, "force": bool(force)}
+
+    def _release_setup_gate(self) -> None:
+        if self.gate is not None:
+            self.gate.release("setup")
 
     def start(self, macos_version: str = DEFAULT_MACOS_VERSION, disk_gb: int = DEFAULT_DISK_GB, force: bool = False) -> dict[str, Any]:
         options = self._prepare(macos_version, disk_gb, force)
-        self._thread = threading.Thread(target=self._run_thread, args=(options,), name="macrunner-vm-setup", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run_thread, args=(options,), name="macrunner-vm-setup", daemon=True)
+        with self._lock:
+            self._thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            try:
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._finish_error("internal_error", "MacRunner could not start the background setup task.")
+            finally:
+                self._release_setup_gate()
+            raise
         return self.status()
 
     def run_sync(self, macos_version: str = DEFAULT_MACOS_VERSION, disk_gb: int = DEFAULT_DISK_GB, force: bool = False) -> dict[str, Any]:
@@ -542,12 +830,14 @@ class VmProvisioner:
     # ---- worker --------------------------------------------------------
 
     def _run_thread(self, options: dict[str, Any]) -> None:
-        try:
-            self._run(options)
-        finally:
-            with self._lock:
-                if self._thread is threading.current_thread():
-                    self._thread = None
+        with power.keep_awake(power.SETUP_REASON):
+            try:
+                self._run(options)
+            finally:
+                with self._lock:
+                    if self._thread is threading.current_thread():
+                        self._thread = None
+                self._release_setup_gate()
 
     def _run(self, options: dict[str, Any]) -> None:
         macos_version = options["macos_version"]
@@ -643,6 +933,28 @@ class VmProvisioner:
             self._save()
         self._log("Setup failed: " + message)
 
+    # ---- network helpers -----------------------------------------------
+
+    def _network_config(self) -> dict[str, Any]:
+        try:
+            network = self.config_store.load().get("network")
+            return network if isinstance(network, dict) else {}
+        except Exception:
+            return {}
+
+    def _url_opener(self) -> Callable[..., Any]:
+        network = self._network_config()
+
+        def open_url(request: Any, timeout: float = 30.0) -> Any:
+            return open_url_with_network(request, network=network, timeout=timeout)
+
+        return open_url
+
+    def _network_error_hint(self) -> str:
+        if str(self._network_config().get("proxy_url") or "").strip():
+            return " Check the proxy settings in Runtime settings."
+        return ""
+
     # ---- download helpers ---------------------------------------------
 
     @staticmethod
@@ -689,7 +1001,7 @@ class VmProvisioner:
                 headers["Range"] = f"bytes={existing}-"
             request = urllib.request.Request(url, headers=headers)
             try:
-                response = urllib.request.urlopen(request, timeout=45)
+                response = self._url_opener()(request, timeout=45)
             except urllib.error.HTTPError as exc:
                 if exc.code == 416 and existing:
                     try:
@@ -697,10 +1009,10 @@ class VmProvisioner:
                     except OSError:
                         pass
                     continue
-                raise VmProvisionError(f"Could not download {label}: the server answered HTTP {exc.code}. Try again later.") from None
+                raise VmProvisionError(f"Could not download {label}: the server answered HTTP {exc.code}. Try again later.{self._network_error_hint()}") from None
             except Exception as exc:
                 reason = getattr(exc, "reason", exc)
-                raise VmProvisionError(f"Could not download {label}. Check your Internet connection and try again. ({truncate(str(reason), 140)})") from None
+                raise VmProvisionError(f"Could not download {label}. Check your Internet connection and try again. ({truncate(str(reason), 140)}){self._network_error_hint()}") from None
             try:
                 status = getattr(response, "status", 200) or 200
                 append = bool(existing and status == 206)
@@ -721,7 +1033,7 @@ class VmProvisioner:
                             block = response.read(512 * 1024)
                         except Exception as exc:
                             reason = getattr(exc, "reason", exc)
-                            raise VmProvisionError(f"The download of {label} was interrupted. ({truncate(str(reason), 140)}) Click Prepare macOS VM to continue.") from None
+                            raise VmProvisionError(f"The download of {label} was interrupted. ({truncate(str(reason), 140)}) Click Prepare macOS VM to continue.{self._network_error_hint()}") from None
                         if not block:
                             break
                         handle.write(block)
@@ -808,21 +1120,152 @@ class VmProvisioner:
             }
         return None
 
+    def _is_managed_7zip(self, path: str) -> bool:
+        try:
+            return Path(path).resolve().parent == managed_7zip_dir(self.data_dir).resolve()
+        except OSError:
+            return False
+
+    def _ensure_7zip(self) -> str:
+        sevenzip = find_7zip(self.data_dir)
+        if sevenzip:
+            if is_windows() and self._is_managed_7zip(sevenzip):
+                try:
+                    self._run_tool([sevenzip, "i"], label="The managed 7-Zip copy could not start", timeout=30.0)
+                except VmProvisionError:
+                    self._log("The managed 7-Zip copy could not start. Downloading a fresh copy.")
+                    return self._install_7zip()
+            return sevenzip
+        if not is_windows():
+            raise VmProvisionError(
+                "7-Zip is needed to unpack QEMU. Install 7-Zip, then click Prepare macOS VM again.",
+                code="sevenzip_missing",
+            )
+        return self._install_7zip()
+
+    def _install_7zip(self) -> str:
+        release = SEVENZIP_RELEASE
+        label = str(release["label"])
+        self._log("7-Zip was not found. Downloading a checked copy into MacRunner's tools folder.")
+        msi_path = self.cache_dir / release["filename"]
+        self._set_step("qemu", "active", f"Downloading {label}…", progress=None)
+
+        def on_progress(done: int, total: int) -> None:
+            self._set_step(
+                "qemu",
+                "active",
+                f"Downloading {label}… {format_bytes(done)}" + (f" of {format_bytes(total)}" if total else ""),
+                progress={"done": done, "total": total or int(release.get("size") or 0), "unit": "bytes"},
+            )
+
+        urls = [str(release.get("url") or ""), str(release.get("fallback_url") or "")]
+        urls = [url for url in urls if url]
+        last_error: VmProvisionError | None = None
+        for index, url in enumerate(urls):
+            if index:
+                self._log("The first 7-Zip download source failed. Trying the second source.")
+            try:
+                self._download_file(url, msi_path, label=label, sha256=str(release["sha256"]), progress=on_progress)
+                last_error = None
+                break
+            except VmProvisionError as exc:
+                last_error = exc
+                if index + 1 < len(urls):
+                    try:
+                        msi_path.with_name(msi_path.name + ".part").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        if not msi_path.is_file():
+            raise VmProvisionError(f"MacRunner could not download {label}. Try again later.", code="sevenzip_download_failed")
+
+        self._check_cancel()
+        self._set_step("qemu", "active", f"Unpacking {label}…", progress=None)
+        self.tools_dir.mkdir(parents=True, exist_ok=True)
+        final_dir = managed_7zip_dir(self.data_dir)
+        extract_dir = self.tools_dir / "7zip-extract"
+        staging = self.tools_dir / "7zip.new"
+        backup = self.tools_dir / "7zip.old"
+        for stale in (extract_dir, staging):
+            if stale.exists():
+                shutil.rmtree(stale, ignore_errors=True)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        msiexec = Path(system_root) / "System32" / "msiexec.exe"
+        command = f'"{msiexec}" /a "{msi_path.resolve()}" /qn /norestart TARGETDIR="{extract_dir.resolve()}"'
+        try:
+            self._run_tool(command, label="Windows Installer could not unpack 7-Zip", timeout=300.0)
+            self._check_cancel()
+            candidates = [path for path in extract_dir.rglob("7z.exe") if path.is_file()]
+            if not candidates:
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain 7z.exe. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            candidates.sort(key=lambda path: (len(path.relative_to(extract_dir).parts), str(path).lower()))
+            source_dir = candidates[0].parent
+            if not (source_dir / "7z.dll").is_file():
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain 7z.dll. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            staging.mkdir(parents=True, exist_ok=True)
+            for filename in ("7z.exe", "7z.dll", "License.txt", "readme.txt"):
+                source = source_dir / filename
+                if source.is_file():
+                    shutil.copy2(source, staging / filename)
+            if not (staging / "7z.exe").is_file() or not (staging / "7z.dll").is_file():
+                raise VmProvisionError(
+                    "The downloaded 7-Zip package did not contain the files MacRunner needs. Try setup again.",
+                    code="sevenzip_extract_failed",
+                )
+            self._run_tool([str(staging / "7z.exe"), "i"], label="The downloaded 7-Zip could not start", timeout=60.0)
+            self._check_cancel()
+            if final_dir.exists():
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+                try:
+                    os.replace(final_dir, backup)
+                except OSError as exc:
+                    raise VmProvisionError(f"MacRunner could not replace its 7-Zip copy. ({exc})") from None
+            try:
+                os.replace(staging, final_dir)
+            except OSError as exc:
+                if backup.exists() and not final_dir.exists():
+                    try:
+                        os.replace(backup, final_dir)
+                    except OSError:
+                        pass
+                raise VmProvisionError(f"MacRunner could not put 7-Zip in its tools folder. ({exc})") from None
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            for stale in (extract_dir, staging):
+                if stale.exists():
+                    shutil.rmtree(stale, ignore_errors=True)
+        try:
+            msi_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        sevenzip = str(final_dir / "7z.exe")
+        self._log(f"{label} is ready at {sevenzip}.")
+        return sevenzip
+
     def _ensure_qemu(self, force: bool) -> dict[str, Any]:
         if not force:
             if self._qemu_ready(self.qemu_dir):
+                if is_windows():
+                    self._ensure_7zip()
                 return self._managed_qemu_info("existing", "Using the QEMU copy that MacRunner already prepared.")
             detected = self._external_qemu()
             if detected is not None:
+                if is_windows():
+                    self._ensure_7zip()
                 self._log(detected["message"])
                 return detected
-        sevenzip = find_7zip()
-        if not sevenzip:
-            raise VmProvisionError(
-                "7-Zip is needed to unpack QEMU. Install 7-Zip from 7-zip.org (or run the MacRunner installer with Internet access), then click Prepare macOS VM again.",
-                code="sevenzip_missing",
-            )
-        release = resolve_qemu_release()
+        sevenzip = self._ensure_7zip()
+        release = resolve_qemu_release(opener=self._url_opener())
         filename = release["filename"]
         self._log(f"QEMU download: {release['label']}.")
         setup_path = self.cache_dir / filename
@@ -968,6 +1411,7 @@ class VmProvisioner:
     def _ensure_recovery(self, macos_version: str, force: bool, qemu_info: dict[str, Any]) -> dict[str, Any]:
         info = MACOS_VERSIONS[macos_version]
         dmg_path = self.vm_dir / "BaseSystem.dmg"
+        part_path = dmg_path.with_name(dmg_path.name + ".part")
         chunklist_path = self.vm_dir / "BaseSystem.chunklist"
         image_path = self.vm_dir / "BaseSystem.img"
         meta_path = self.vm_dir / "recovery.json"
@@ -981,11 +1425,20 @@ class VmProvisioner:
         # installer lives in recovery_pending.json so a failed or canceled
         # switch never removes the installer that still works.
         pending_path = self.vm_dir / "recovery_pending.json"
+        if force:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         pending = read_json(pending_path, {})
         if not isinstance(pending, dict) or pending.get("macos_version") != macos_version:
             pending = {}
         stored_version = meta.get("macos_version")
         if not force and image_path.is_file() and image_path.stat().st_size > 1024 * 1024 and meta.get("installer_ready") and stored_version == macos_version:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             return {
                 "installer_image": str(image_path),
                 "product": meta.get("product", ""),
@@ -1040,11 +1493,12 @@ class VmProvisioner:
                     info["os_type"],
                     progress=on_recovery,
                     cancel_event=self._cancel,
+                    opener=self._url_opener(),
                 )
             except RecoveryError as exc:
                 if self._cancel.is_set():
                     raise SetupCanceled() from None
-                raise VmProvisionError(exc.message, code=exc.code) from None
+                raise VmProvisionError(exc.message + self._network_error_hint(), code=exc.code) from None
             product = str(result.get("product") or "")
             dmg_sha256 = str(result.get("sha256") or "")
             pending = {
@@ -1090,7 +1544,7 @@ class VmProvisioner:
             atomic_write_json(meta_path, final_meta)
         except OSError as exc:
             raise VmProvisionError(f"MacRunner could not save the recovery image details: {exc}", code="recovery_meta_failed") from None
-        for path in (dmg_path, chunklist_path, pending_path):
+        for path in (dmg_path, chunklist_path, pending_path, part_path):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -1198,7 +1652,7 @@ class VmProvisioner:
 
     # ---- subprocess helper ---------------------------------------------
 
-    def _run_tool(self, cmd: list[str], *, label: str, timeout: float = 600.0) -> str:
+    def _run_tool(self, cmd: list[str] | str, *, label: str, timeout: float = 600.0) -> str:
         self._check_cancel()
         kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
         if is_windows():
@@ -1209,7 +1663,20 @@ class VmProvisioner:
             raise VmProvisionError(f"{label}: the program file was not found.", code="tool_missing") from None
         except OSError as exc:
             raise VmProvisionError(f"{label}: {exc}", code="tool_failed") from None
+        output_chunks: list[bytes] = []
+
+        def read_output() -> None:
+            try:
+                if proc.stdout is not None:
+                    output_chunks.append(proc.stdout.read())
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=read_output, name="macrunner-tool-output", daemon=True)
+        reader.start()
         deadline = time.monotonic() + timeout
+        canceled = False
+        timed_out = False
         try:
             while proc.poll() is None:
                 if self._cancel.is_set():
@@ -1218,23 +1685,36 @@ class VmProvisioner:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         pass
-                    raise SetupCanceled()
+                    canceled = True
+                    break
                 if time.monotonic() > deadline:
                     proc.kill()
                     try:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         pass
-                    raise VmProvisionError(f"{label}: the action took too long and was stopped.", code="tool_timeout")
+                    timed_out = True
+                    break
                 time.sleep(0.1)
-            output = proc.stdout.read() if proc.stdout is not None else b""
+            if not canceled and not timed_out:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            reader.join(timeout=5)
         finally:
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except Exception:
                     pass
+        if canceled:
+            raise SetupCanceled()
+        if timed_out:
+            raise VmProvisionError(f"{label}: the action took too long and was stopped.", code="tool_timeout")
+        output = output_chunks[0] if output_chunks else b""
         text = output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)
+        text = text.replace("\r\n", "\n")
         if proc.returncode != 0:
             detail = truncate("\n".join(text.strip().splitlines()[-6:]), 500)
             raise VmProvisionError(f"{label}. {detail}" if detail else f"{label}.", code="tool_failed", detail=detail)

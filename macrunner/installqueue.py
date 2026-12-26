@@ -1,0 +1,386 @@
+"""Persistent serial queue for installing library apps on the Mac."""
+
+from __future__ import annotations
+
+import logging
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .util import AppError, atomic_write_json, now_iso, read_json
+
+LOG = logging.getLogger("macrunner.installqueue")
+ITEM_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+MAX_FINISHED_ITEMS = 50
+STATUSES = ("waiting", "running", "done", "failed")
+
+
+def _default_reason(status: str) -> str:
+    if status == "waiting":
+        return "Waiting for an earlier install."
+    if status == "running":
+        return "Installing on the Mac…"
+    if status == "done":
+        return "Installed on the Mac."
+    return "Install failed."
+
+
+class InstallQueueManager:
+    """Run Mac app installs one at a time and save the queue to disk."""
+
+    def __init__(self, data_dir: Path, library: Any, runtime: Any, preflight: Any):
+        self.data_dir = Path(data_dir)
+        self.path = self.data_dir / "install_queue.json"
+        self.library = library
+        self.runtime = runtime
+        self.preflight = preflight
+        self._lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._items: list[dict[str, Any]] = self._load()
+
+    def _load(self) -> list[dict[str, Any]]:
+        raw = read_json(self.path, None)
+        entries: Any = raw.get("items") if isinstance(raw, dict) else raw
+        if not isinstance(entries, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("id") or "")
+            app_id = str(entry.get("app_id") or "")
+            if not ITEM_ID_RE.fullmatch(item_id) or not app_id:
+                continue
+            status = str(entry.get("status") or "waiting")
+            if status not in STATUSES:
+                status = "waiting"
+            items.append(
+                {
+                    "id": item_id,
+                    "app_id": app_id,
+                    "app_name": str(entry.get("app_name") or "App"),
+                    "bundle_name": str(entry.get("bundle_name") or ""),
+                    "status": status,
+                    "reason": str(entry.get("reason") or _default_reason(status)),
+                    "created_at": str(entry.get("created_at") or now_iso()),
+                    "started_at": str(entry.get("started_at") or ""),
+                    "finished_at": str(entry.get("finished_at") or ""),
+                    "updated_at": str(entry.get("updated_at") or now_iso()),
+                }
+            )
+        return items
+
+    def _recover_if_idle_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if self._recover_locked():
+            self._persist_locked()
+
+    def _recover_locked(self) -> bool:
+        changed = False
+        now = now_iso()
+        for item in self._items:
+            if item["status"] == "running":
+                item["status"] = "waiting"
+                item["reason"] = "Waiting to continue after MacRunner restarted."
+                item["started_at"] = ""
+                item["updated_at"] = now
+                changed = True
+            elif item["status"] not in STATUSES:
+                item["status"] = "waiting"
+                item["reason"] = _default_reason("waiting")
+                item["updated_at"] = now
+                changed = True
+        return changed
+
+    def _prune_finished_locked(self) -> None:
+        finished = [item for item in self._items if item["status"] in ("done", "failed")]
+        if len(finished) <= MAX_FINISHED_ITEMS:
+            return
+        excess = len(finished) - MAX_FINISHED_ITEMS
+        remove_ids = {item["id"] for item in finished[:excess]}
+        self._items = [item for item in self._items if item["id"] not in remove_ids]
+
+    def _persist_locked(self) -> None:
+        try:
+            atomic_write_json(
+                self.path,
+                {"version": 1, "updated_at": now_iso(), "items": self._items},
+            )
+        except OSError:
+            LOG.warning("MacRunner could not save the install queue.", exc_info=True)
+
+    @staticmethod
+    def _public(item: dict[str, Any], position: int = 0) -> dict[str, Any]:
+        status = str(item.get("status") or "waiting")
+        return {
+            "id": item["id"],
+            "position": position,
+            "app_id": item["app_id"],
+            "app_name": item.get("app_name") or "App",
+            "bundle_name": item.get("bundle_name") or "",
+            "status": status,
+            "reason": item.get("reason") or _default_reason(status),
+            "created_at": item.get("created_at") or "",
+            "started_at": item.get("started_at") or "",
+            "finished_at": item.get("finished_at") or "",
+            "updated_at": item.get("updated_at") or "",
+        }
+
+    def items(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._public(item, index + 1) for index, item in enumerate(self._items)]
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            items = [self._public(item, index + 1) for index, item in enumerate(self._items)]
+            return {
+                "items": items,
+                "active": any(item.get("status") in ("waiting", "running") for item in items),
+            }
+
+    def start(self) -> None:
+        """Resume waiting items, for example after the app starts again."""
+        with self._lock:
+            self._stop_event.clear()
+            self._recover_if_idle_locked()
+            if any(item.get("status") == "waiting" for item in self._items):
+                self._ensure_worker_locked()
+
+    def close(self) -> None:
+        self._stop_event.set()
+
+    def add(self, app_id: str) -> dict[str, Any]:
+        if not isinstance(app_id, str) or not app_id.strip():
+            raise AppError("Choose an app to add to the Mac install queue.", code="bad_request", status=400)
+        record = self.library.get_app(app_id) if self.library is not None else None
+        if record is None and self.library is not None and hasattr(self.library, "find_app"):
+            record = self.library.find_app(app_id)
+        if record is None:
+            raise AppError("That app is not in the library.", code="app_not_found", status=404)
+        canonical_id = str(record.get("id") or app_id)
+        with self._lock:
+            self._recover_if_idle_locked()
+            duplicate = next(
+                (
+                    item
+                    for item in self._items
+                    if item.get("app_id") == canonical_id and item.get("status") in ("waiting", "running")
+                ),
+                None,
+            )
+            if duplicate is not None:
+                raise AppError(
+                    "This app is already in the Mac install queue.",
+                    code="already_queued",
+                    status=409,
+                    data={"item": self._public(duplicate)},
+                )
+            now = now_iso()
+            has_active = any(entry.get("status") in ("waiting", "running") for entry in self._items)
+            item: dict[str, Any] = {
+                "id": secrets.token_hex(8),
+                "app_id": canonical_id,
+                "app_name": str(record.get("name") or record.get("bundle_name") or "App"),
+                "bundle_name": str(record.get("bundle_name") or ""),
+                "status": "waiting",
+                "reason": "Waiting for an earlier install." if has_active else "Waiting to start.",
+                "created_at": now,
+                "started_at": "",
+                "finished_at": "",
+                "updated_at": now,
+            }
+            self._items.append(item)
+            self._prune_finished_locked()
+            self._persist_locked()
+            self._ensure_worker_locked()
+            return self._public(item, len(self._items))
+
+    def remove(self, item_id: str) -> dict[str, Any]:
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                raise AppError("This queue item was not found. It may have been removed.", code="queue_item_not_found", status=404)
+            if item.get("status") == "running":
+                raise AppError(
+                    "This app is installing now. Wait for it to finish before you remove it.",
+                    code="queue_item_running",
+                    status=409,
+                )
+            self._items = [entry for entry in self._items if entry.get("id") != item_id]
+            self._persist_locked()
+            return self._public(item)
+
+    def wait(self, timeout: float = 30.0) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._lock:
+                thread = self._thread
+                active = any(item.get("status") in ("waiting", "running") for item in self._items)
+            if not active and (thread is None or not thread.is_alive()):
+                return self.snapshot()
+            if time.monotonic() >= deadline:
+                return self.snapshot()
+            time.sleep(0.02)
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        thread = threading.Thread(target=self._worker_loop, name="macrunner-install-queue", daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def _worker_loop(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if self._stop_event.is_set():
+                        self._thread = None
+                        return
+                    item = next((entry for entry in self._items if entry.get("status") == "waiting"), None)
+                    if item is None:
+                        self._thread = None
+                        return
+                    item["status"] = "running"
+                    item["reason"] = "Starting the install…"
+                    item["started_at"] = now_iso()
+                    item["finished_at"] = ""
+                    item["updated_at"] = now_iso()
+                    for waiting in self._items:
+                        if waiting is not item and waiting.get("status") == "waiting":
+                            waiting["reason"] = "Waiting for an earlier install."
+                            waiting["updated_at"] = item["updated_at"]
+                    item_id = str(item["id"])
+                    app_id = str(item["app_id"])
+                    self._persist_locked()
+                try:
+                    self._run_item(item_id, app_id)
+                except Exception:
+                    LOG.error("MacRunner install queue item %s failed with an error.", item_id, exc_info=True)
+                    self._finish(
+                        item_id,
+                        "failed",
+                        "MacRunner could not install the app on the Mac. Check the server console for details.",
+                    )
+        except Exception:
+            LOG.error("The Mac install queue worker stopped with an error.", exc_info=True)
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+    def _set_reason(self, item_id: str, reason: str) -> None:
+        text = str(reason or "").strip()
+        if not text:
+            return
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                return
+            if item.get("reason") == text:
+                return
+            item["reason"] = text[:500]
+            item["updated_at"] = now_iso()
+            self._persist_locked()
+
+    def _finish(self, item_id: str, status: str, reason: str) -> None:
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                return
+            item["status"] = status
+            item["reason"] = str(reason or _default_reason(status))[:1000]
+            item["updated_at"] = now_iso()
+            item["finished_at"] = now_iso()
+            self._prune_finished_locked()
+            self._persist_locked()
+
+    def _run_item(self, item_id: str, app_id: str) -> None:
+        record = self.library.get_app(app_id) if self.library is not None else None
+        if record is None:
+            self._finish(item_id, "failed", "The app is no longer in the library.")
+            return
+        try:
+            result = self.preflight.run(app_id)
+        except AppError as exc:
+            self._finish(item_id, "failed", exc.message)
+            return
+        except Exception:
+            LOG.error("MacRunner preflight failed for queue item %s.", item_id, exc_info=True)
+            self._finish(item_id, "failed", "MacRunner could not check the Mac connection before this install.")
+            return
+        if not isinstance(result, dict) or not result.get("ok"):
+            failed_check = next(
+                (
+                    check
+                    for check in (result.get("checks") if isinstance(result, dict) else []) or []
+                    if isinstance(check, dict) and not check.get("ok")
+                ),
+                None,
+            )
+            if failed_check:
+                reason = f"Preflight failed ({failed_check.get('label') or 'check'}): {failed_check.get('message') or ''}".rstrip(": ")
+            else:
+                reason = "Preflight failed. Check the Mac connection before installing again."
+            self._finish(item_id, "failed", reason)
+            return
+
+        self._set_reason(item_id, "Preflight passed. Checking the app on the Mac…")
+        try:
+            host = self.runtime.get_host()
+        except Exception as exc:
+            message = exc.message if isinstance(exc, AppError) else str(exc)
+            self._finish(item_id, "failed", message or "Could not connect to the Mac.")
+            return
+
+        last: dict[str, Any] = {"phase": "", "bucket": None, "text": ""}
+
+        def progress(event: Any) -> None:
+            if not isinstance(event, dict):
+                return
+            phase = str(event.get("phase") or "")
+            message = str(event.get("message") or "")
+            bucket: int | None = None
+            text = message
+            if phase == "copying":
+                try:
+                    done = max(0, int(event.get("bytes_done") or 0))
+                    total = max(0, int(event.get("bytes_total") or 0))
+                except (TypeError, ValueError):
+                    done = total = 0
+                if total > 0:
+                    percent = max(0, min(100, int(done * 100 / total)))
+                    bucket = percent // 10
+                    text = f"{message} {percent}%".strip()
+                else:
+                    bucket = -1
+            elif not text and phase == "installing":
+                text = "Installing on the Mac…"
+            if not text:
+                return
+            if phase == last["phase"] and bucket == last["bucket"] and text == last["text"]:
+                return
+            last.update(phase=phase, bucket=bucket, text=text)
+            self._set_reason(item_id, text)
+
+        try:
+            installed_now = host.ensure_installed(record, self.library, progress=progress)
+        except AppError as exc:
+            self._finish(item_id, "failed", exc.message)
+            return
+        except Exception:
+            LOG.error("MacRunner install queue item %s failed.", item_id, exc_info=True)
+            self._finish(
+                item_id,
+                "failed",
+                "MacRunner could not install the app on the Mac. Check the server console for details.",
+            )
+            return
+        if installed_now:
+            self._finish(item_id, "done", "Installed on the Mac.")
+        else:
+            self._finish(item_id, "done", "Already installed on the Mac.")

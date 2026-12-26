@@ -5,8 +5,10 @@ Installs MacRunner for the current Windows user. Administrator rights are not ne
 .DESCRIPTION
 Copies the app to %LOCALAPPDATA%\Programs\MacRunner (or -InstallDir), finds or
 installs Python 3.10 or newer, adds a "macrunner" command to the user PATH,
-tries to make sure 7-Zip is available, creates Start Menu and desktop shortcuts,
-registers an uninstall entry in Windows Settings > Apps, and starts MacRunner.
+checks for 7-Zip and tries winget if it is missing, creates Start Menu and
+desktop shortcuts, registers an uninstall entry in Windows Settings > Apps, and
+starts MacRunner. If 7-Zip is still missing, MacRunner downloads a checked copy
+during VM setup.
 
 .PARAMETER InstallDir
 Install folder. Default: %LOCALAPPDATA%\Programs\MacRunner
@@ -18,10 +20,14 @@ Do not create Start Menu or desktop shortcuts.
 Create the Start Menu shortcut only.
 
 .PARAMETER No7Zip
-Do not try to install 7-Zip with winget. QEMU setup needs 7-Zip later.
+Do not try to install 7-Zip with winget. MacRunner downloads a checked copy
+during VM setup if it is missing.
 
 .PARAMETER NoPath
 Do not add the "macrunner" command to the user PATH.
+
+.PARAMETER NoRegister
+Do not add MacRunner to Windows Settings > Apps. Use for a temporary or test install.
 
 .PARAMETER NoLaunch
 Do not start MacRunner after setup.
@@ -33,7 +39,8 @@ param(
     [switch]$NoDesktopShortcut,
     [switch]$No7Zip,
     [switch]$NoPath,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$NoRegister
 )
 
 $ErrorActionPreference = "Stop"
@@ -235,6 +242,7 @@ function Find-SevenZip {
         $candidates += (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe")
         $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\7z.exe")
     }
+    if ($dataDir) { $candidates += (Join-Path $dataDir "tools\7zip\7z.exe") }
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
@@ -393,8 +401,9 @@ if sys.stdout is None or sys.stderr is None:
 from macrunner.cli import main
 
 if __name__ == "__main__":
-    code = main(["serve"])
-    if code:
+    args = sys.argv[1:] or ["serve"]
+    code = main(args)
+    if code and "--tray" not in args:
         try:
             import ctypes
 
@@ -471,7 +480,7 @@ $sevenZip = Find-SevenZip
 if ($sevenZip) {
     Write-Note "Found 7-Zip at $sevenZip"
 } elseif ($No7Zip) {
-    Write-Note "Skipped 7-Zip (-No7Zip). Install 7-Zip from https://www.7-zip.org/ before preparing the macOS VM."
+    Write-Note "Skipped 7-Zip (-No7Zip). MacRunner will download a checked copy during VM setup if it is missing."
 } elseif ($winget) {
     Write-Note "7-Zip was not found. Trying winget (Windows may ask for permission)..."
     $zipCode = Invoke-Native -FilePath $winget -Arguments @(
@@ -485,10 +494,10 @@ if ($sevenZip) {
     if ($sevenZip) {
         Write-Note "Installed 7-Zip at $sevenZip"
     } else {
-        Write-Host "    WARNING: 7-Zip is still missing. Install it from https://www.7-zip.org/ so MacRunner can unpack QEMU and read DMG files." -ForegroundColor Yellow
+        Write-Note "7-Zip will be downloaded automatically during VM setup."
     }
 } else {
-    Write-Host "    WARNING: 7-Zip was not found. Install it from https://www.7-zip.org/ so MacRunner can unpack QEMU and read DMG files." -ForegroundColor Yellow
+    Write-Note "7-Zip was not found. MacRunner will download a checked copy during VM setup."
 }
 
 # 7. Shortcuts.
@@ -550,6 +559,7 @@ $marker = [ordered]@{
 [IO.File]::WriteAllText((Join-Path $InstallDir ".macrunner-install"), ($marker | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MacRunner"
+if (-not $NoRegister) {
 New-Item -Path $uninstallKey -Force | Out-Null
 $uninstallCommand = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'uninstall.ps1')`""
 $installedBytes = 0
@@ -576,9 +586,21 @@ if (Test-Path -LiteralPath $icon -PathType Leaf) {
     New-ItemProperty -Path $uninstallKey -Name "DisplayIcon" -Value "$icon,0" -PropertyType String -Force | Out-Null
 }
 
+}
+
 # 9. Start MacRunner.
 Write-Step "MacRunner $Version is installed"
-Write-Note "Open MacRunner from the Start Menu or the desktop shortcut."
+if (-not $NoShortcuts) {
+    if ($NoDesktopShortcut) {
+        Write-Note "Open MacRunner from the Start Menu shortcut."
+    } else {
+        Write-Note "Open MacRunner from the Start Menu or the desktop shortcut."
+    }
+} elseif (-not $NoLaunch) {
+    Write-Note "MacRunner will start now."
+} else {
+    Write-Note "Start MacRunner with: `"$(Join-Path $InstallDir 'bin\macrunner.cmd')`" serve"
+}
 if ($dataDir -and (Test-Path -LiteralPath $dataDir)) {
     Write-Note "Your existing MacRunner data in $dataDir is kept."
 } else {
@@ -590,7 +612,6 @@ if ($NoLaunch) {
 } else {
     Write-Step "Starting MacRunner"
     Start-Process -FilePath $pythonw -ArgumentList $launchArgs -WorkingDirectory $InstallDir
-    Write-Note "MacRunner is starting. Your browser opens http://127.0.0.1:3000/ in a moment."
     Write-Note "On first use, open Runtime and click Prepare macOS VM."
 }
 exit 0

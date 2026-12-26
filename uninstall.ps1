@@ -320,6 +320,22 @@ try {
     Write-Verbose "Desktop shortcut removal failed: $($_.Exception.Message)"
 }
 
+# 3b. Windows sign-in entry.
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (Test-Path -LiteralPath $runKey) {
+    try {
+        $runValue = (Get-ItemProperty -Path $runKey -Name "MacRunner" -ErrorAction SilentlyContinue).MacRunner
+        if ($runValue) {
+            $runText = [string]$runValue
+            if ($runText.IndexOf($installDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $runText.IndexOf("-m macrunner", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                Remove-ItemProperty -Path $runKey -Name "MacRunner" -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        Write-Verbose "Sign-in entry removal failed: $($_.Exception.Message)"
+    }
+}
+
 # 4. User PATH entry.
 $binDir = (Join-Path $installDir "bin").TrimEnd("\")
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -350,11 +366,13 @@ if (Test-Path -LiteralPath $regPath) {
     Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 6. Program files. If a file is still locked, a short hidden PowerShell
+# 6. Program files. When this script runs from the install folder, a short hidden
 #    command removes the folder after this script exits.
 $removed = $false
 try {
-    Remove-Item -LiteralPath $installDir -Recurse -Force
+    if (-not ($scriptDir -ieq $installDir)) {
+        Remove-Item -LiteralPath $installDir -Recurse -Force
+    }
     $removed = -not (Test-Path -LiteralPath $installDir)
 } catch {
     Write-Verbose "Direct removal failed: $($_.Exception.Message)"

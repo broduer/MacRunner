@@ -11,6 +11,9 @@ requires-python = ">=3.10"
 authors = [{ name = "MacRunner contributors" }]
 dependencies = []
 
+[project.optional-dependencies]
+browser-tests = ["playwright>=1.40"]
+
 [project.scripts]
 macrunner = "macrunner.cli:main"
 

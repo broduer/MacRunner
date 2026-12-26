@@ -1,4 +1,14 @@
-import RFB from "./vendor/novnc/core/rfb.js";
+import { createAppActionsController } from "./app-actions.js";
+import { createClipboardController } from "./clipboard.js";
+import { createDisplayController } from "./display.js";
+import { createInstallFlowController, freshInstallState } from "./install-flow.js";
+import { createMacPickerController } from "./mac-picker.js";
+import { createReadinessController } from "./readiness.js";
+import { createRuntimeController } from "./runtime.js";
+import { createStorageController } from "./storage.js";
+import { createVmMaintenanceController } from "./vm-maintenance.js";
+import { createVmSetupController } from "./vm-setup.js";
+import { createUploadTransport } from "./upload.js";
 
 const ROUTES = ["overview", "library", "runtime", "guide"];
 const ICON_PATHS = {
@@ -8,6 +18,7 @@ const ICON_PATHS = {
   guide: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 22V5.5Z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5A2.5 2.5 0 0 1 20 22V5.5Z"/>',
   install: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>',
   upload: '<path d="M12 16V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  download: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
   play: '<path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
   trash: '<path d="M4 7h16M9 7V4.8A.8.8 0 0 1 9.8 4h4.4a.8.8 0 0 1 .8.8V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 11v5.5M14 11v5.5"/>',
@@ -85,28 +96,368 @@ const state = {
   loading: true,
   bootError: null,
   vnc: { status: "idle", rfb: null },
-  stageSig: "",
+  autoConnectDone: false,
   library: { query: "", sort: "recent" },
   settingsDirty: false,
   formMode: "qemu",
   busy: new Set(),
   qemuCommand: null,
   qemuLog: null,
-  install: { jobs: [], running: false },
+  install: freshInstallState(),
+  installLogs: [],
+  bundlePreview: { data: null, loading: false, error: "", folder: "" },
+  installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
+  launch: null,
   modal: null,
   lastFocus: null,
   pollFailures: 0,
   vmSetup: null,
   vmSetupForm: null,
   vmSetupError: "",
+  vmSetupImportPath: "",
   setupTimer: null,
   sshKey: null,
   backups: null,
   backupsTotal: 0,
+  backupsStorage: null,
   backupsDir: "",
   backupsLoading: false,
   backupsError: "",
+  backupsOperation: null,
+  backupsTimer: null,
+  backupsPollBusy: false,
+  backupsNotifiedKey: "",
+  disk: null,
+  diskLoading: false,
+  diskBusy: "",
+  diskError: "",
+  diskResult: null,
+  diskResizeGb: null,
+  transfer: { busy: false, phase: "", mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "", sessionId: "", fileName: "" },
+  storage: null,
+  storageLoading: false,
+  storageBusy: false,
+  storageUploadBusy: "",
+  storageCancelBusy: "",
+  storageCleanSkipped: null,
+  storageError: "",
+  storageSelected: null,
 };
+
+const clipboard = createClipboardController({
+  api,
+  icon,
+  toast,
+  showError,
+  getConnection: () => state.vnc,
+  hasModal: () => Boolean(state.modal),
+});
+
+const readiness = createReadinessController({
+  state,
+  api,
+  icon,
+  esc,
+  fmtDateTime,
+  toast,
+  showError,
+  copyText,
+  refreshOverview,
+  loadBundlePreview,
+});
+
+const storage = createStorageController({
+  state,
+  api,
+  esc,
+  icon,
+  fmtBytes,
+  fmtDateTime,
+  toast,
+  showError,
+  modalShell,
+  openModal,
+  closeModal,
+  cancelUploadJob: (sessionId) => cancelUploadJob(sessionId),
+});
+
+const {
+  cancelActiveUpload,
+  cancelAllInstallJobs,
+  cleanStorage,
+  handleChange: handleStorageChange,
+  loadStorage,
+  openCancelAllDialog,
+  openCancelUploadDialog,
+  openCleanStorageDialog,
+  refreshStorageDom,
+  removeActiveUpload,
+} = storage;
+
+const {
+  clearFormError,
+  copyFirstBootCommand,
+  copySshKey,
+  createSshKey,
+  handleRuntimeModeChange,
+  handleRuntimeSubmit,
+  loadSshKey,
+  refreshDoctorDom,
+  refreshRuntimeLivePanel,
+  runtimePageHtml,
+  startVm,
+  stopVm,
+  syncFirstBootPanel,
+  testRuntime,
+} = createRuntimeController({
+  state,
+  api,
+  esc,
+  icon,
+  isBusy,
+  setBusy,
+  toast,
+  showError,
+  copyText,
+  backupOpBusy,
+  disconnectVNC: (...args) => display.disconnectVNC(...args),
+  doctorSummaryHtml,
+  renderCheckRow,
+  runtimeCardInner,
+  runtimeCardSignature,
+  syncDiagnosticsButtons,
+  syncDoctorButtons,
+  syncStage: (...args) => display.syncStage(...args),
+  updateDirtyNote,
+  refreshOverview,
+  refreshOverviewChecks,
+  refreshRuntimeCard,
+  refreshDiskDom: (...args) => refreshDiskDom(...args),
+  refreshTransferDom,
+  refreshStorageDom,
+  refreshBackupsDom: (...args) => refreshBackupsDom(...args),
+  renderRoute,
+  loadCommandPreview,
+  loadDoctor,
+  loadVmLogs,
+  loadVmSetup: (...args) => loadVmSetup(...args),
+  maybeAutoConnectDisplay: (...args) => maybeAutoConnectDisplay(...args),
+});
+
+const display = createDisplayController({
+  state,
+  api,
+  esc,
+  icon,
+  clipboard,
+  modalShell,
+  openModal,
+  closeModal,
+  toast,
+  showError,
+  refreshOverview,
+  refreshRuntimeCard,
+  refreshRuntimeLivePanel,
+  syncLive,
+  isBusy,
+  backupOpBusy,
+  runtimeModeLabel,
+});
+
+const {
+  stageCardHtml,
+  syncStage,
+  cleanupVNC,
+  connectVNC,
+  disconnectVNC,
+  toggleVncFullscreen,
+  submitPasswordForm,
+} = display;
+
+const {
+  setupIsActive,
+  loadVmSetup,
+  openVmSetupModal,
+  startVmSetupFromForm,
+  importVmFiles,
+  cancelVmSetup,
+  startVmFromSetupModal,
+  connectDisplayFromSetup,
+  connectDisplayFromGuide,
+  maybeAutoConnectDisplay,
+  refreshRuntimeSetupCard,
+  handleVmSetupInput,
+  handleVmSetupChange,
+} = createVmSetupController({
+  state,
+  api,
+  esc,
+  icon,
+  titleCase,
+  fmtBytes,
+  isBusy,
+  setBusy,
+  toast,
+  showError,
+  sleep,
+  modalShell,
+  openModal,
+  closeModal,
+  backupOpBusy,
+  refreshSettings,
+  refreshOverview,
+  loadDoctor,
+  loadCommandPreview,
+  renderRoute,
+  syncLive,
+  refreshRuntimeCard,
+  refreshRuntimeLivePanel,
+  syncStage,
+  updateSidebar,
+  startVm,
+  connectVNC,
+});
+
+const {
+  refreshBackupsDom,
+  loadBackups,
+  createBackup,
+  openRestoreBackupDialog,
+  restoreBackup,
+  cancelBackupOperation,
+  openDeleteBackupDialog,
+  deleteBackup,
+  refreshDiskDom,
+  loadDisk,
+  diskCheck,
+  openCompactDiskDialog,
+  compactDisk,
+  resizeDisk,
+} = createVmMaintenanceController({
+  state,
+  api,
+  esc,
+  icon,
+  fmtBytes,
+  fmtDateTime,
+  isBusy,
+  setBusy,
+  toast,
+  showError,
+  modalShell,
+  openModal,
+  closeModal,
+  replaceCardHtml,
+  setupIsActive,
+  backupOperationActive,
+  backupOperationKey,
+  refreshOverview,
+  loadDoctor,
+  loadVmLogs,
+  refreshRuntimeSetupCard,
+  refreshRuntimeCard,
+  refreshRuntimeLivePanel,
+  syncFirstBootPanel,
+  syncStage,
+});
+
+const { uploadError, uploadResumable } = createUploadTransport({ api, sleep });
+
+const {
+  cancelInstallUpload,
+  clearInstallJobs,
+  handleDragEnter,
+  handleDragLeave,
+  handleDragOver,
+  handleDrop,
+  handleFileInputChange,
+  handleFolderInputChange,
+  openInstallModal,
+  restoreInstallModal,
+  sendPkgToMac,
+} = createInstallFlowController({
+  state,
+  api,
+  esc,
+  icon,
+  appIcon,
+  fmtBytes,
+  fmtDateTime,
+  sleep,
+  toast,
+  showError,
+  modalShell,
+  openModal,
+  bindAppIcons,
+  refreshOverview,
+  refreshAppsAfterInstall: refreshAppsAfterLibraryChange,
+  loadDoctor,
+  uploadError,
+  uploadResumable,
+  onUploadOwnerChange: () => {
+    refreshStorageDom();
+    loadStorage({ silent: true, inPlace: true });
+  },
+  onUploadProgress: () => refreshStorageDom(),
+});
+
+const {
+  handleChange: handleMacAppChange,
+  handleInput: handleMacAppInput,
+  loadMacApps,
+  openMacAppPicker,
+  returnMacApp,
+} = createMacPickerController({
+  state,
+  api,
+  esc,
+  icon,
+  fmtDate,
+  toast,
+  modalShell,
+  openModal,
+  closeModal,
+  isInstallRunning: () => Boolean(state.install?.running),
+  refreshOverview,
+  refreshLibraryAfterReturn: refreshAppsAfterLibraryChange,
+  refreshRuntimeLivePanel,
+  loadDoctor,
+});
+
+const {
+  confirmRemoveApp,
+  launchApp,
+  openAppDetail,
+  openRemoveDialog,
+  quitApp,
+} = createAppActionsController({
+  state,
+  api,
+  esc,
+  icon,
+  appIcon,
+  appMetaTags,
+  findApp,
+  compatibility,
+  categoryLabel,
+  fmtBytes,
+  fmtDate,
+  isBusy,
+  setBusy,
+  modalShell,
+  openModal,
+  closeModal,
+  sleep,
+  toast,
+  showError,
+  syncAppCards,
+  refreshRuntimeCard,
+  refreshRuntimeLivePanel,
+  refreshOverview,
+  syncLive,
+  loadDoctor,
+  renderRoute,
+});
 
 /* ---------- Small helpers ---------- */
 
@@ -170,8 +521,18 @@ function isBusy(key) {
   return state.busy.has(key);
 }
 
+function backupOperationActive(operation = state.backupsOperation) {
+  return Boolean(operation && (operation.status === "running" || operation.status === "canceling"));
+}
+
+function backupOperationKey(operation) {
+  if (!operation) return "";
+  if (operation.id) return String(operation.id);
+  return [operation.action, operation.started_at, operation.backup_id || operation.label || ""].join(":");
+}
+
 function backupOpBusy() {
-  return isBusy("create-backup") || isBusy("restore-backup");
+  return isBusy("create-backup") || isBusy("restore-backup") || backupOperationActive();
 }
 
 function setBusy(key, value) {
@@ -205,6 +566,8 @@ async function api(path, options = {}) {
     error.code = data?.error?.code || "error";
     error.status = response.status;
     error.detail = data?.error?.detail || "";
+    error.data = data?.error?.data || null;
+    error.logId = error.data?.log_id || "";
     throw error;
   }
   return data;
@@ -236,6 +599,32 @@ async function copyText(text) {
     return ok;
   } catch {
     return false;
+  }
+}
+
+function replaceCardHtml(host, html) {
+  const active = document.activeElement;
+  let keep = null;
+  if (active && host.contains(active) && active.matches?.("input:not([type=checkbox]):not([type=file])") && active.id) {
+    let start = null;
+    let end = null;
+    try {
+      if (typeof active.selectionStart === "number") {
+        start = active.selectionStart;
+        end = active.selectionEnd;
+      }
+    } catch { /* number inputs do not support selection */ }
+    keep = { id: active.id, value: active.value, start, end };
+  }
+  host.innerHTML = html;
+  if (!keep) return;
+  const input = document.getElementById(keep.id);
+  if (!input) return;
+  input.value = keep.value;
+  if (input.disabled) return;
+  input.focus({ preventScroll: true });
+  if (keep.start !== null) {
+    try { input.setSelectionRange(keep.start, keep.end ?? keep.start); } catch { /* ignore */ }
   }
 }
 
@@ -329,7 +718,31 @@ function archBadges(app) {
   return badges.join("");
 }
 
+function parseMacVersion(value) {
+  const match = String(value || "").trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] || 0), Number(match[3] || 0)];
+}
+
+function compareMacVersions(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] < right[index] ? -1 : 1;
+  }
+  return 0;
+}
+
 function compatibility(app, runtime) {
+  const onlineVersion = runtime?.online ? runtime.macos?.version : "";
+  const minVersion = parseMacVersion(app.min_macos);
+  const currentVersion = parseMacVersion(onlineVersion);
+  if (minVersion && currentVersion && compareMacVersions(currentVersion, minVersion) < 0) {
+    return {
+      level: "error",
+      short: "Needs newer macOS",
+      message: `This app needs macOS ${app.min_macos} or newer. The connected Mac has macOS ${onlineVersion}.`,
+      blocked: true,
+    };
+  }
   const archs = Array.isArray(app.architectures) ? app.architectures : [];
   const macArch = runtime?.online ? runtime.macos?.arch : "";
   if (!archs.length || !["arm64", "x86_64"].includes(macArch)) return { level: "unknown", message: "", blocked: false };
@@ -337,6 +750,7 @@ function compatibility(app, runtime) {
     if (archs.some((a) => a === "x86_64" || a === "i386")) return { level: "ok", message: "", blocked: false };
     return {
       level: "error",
+      short: "Needs Apple Silicon",
       message: "This app is built for Apple Silicon only. The connected Mac has an Intel CPU.",
       blocked: true,
     };
@@ -406,6 +820,7 @@ function updateSidebar() {
     badge.hidden = count === 0;
     badge.textContent = String(count);
   }
+  readiness.updateSidebarBadge();
 }
 
 function updateNav() {
@@ -415,207 +830,7 @@ function updateNav() {
   });
 }
 
-/* ---------- Stage and runtime summary ---------- */
-
-const LOGO_MARK = `<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="17" fill="rgba(255,255,255,.14)"/><path d="M17 45V21l15 13 15-13v24" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="47.5" cy="17.5" r="5" fill="#FFB454"/></svg>`;
-
-function stageArtHtml() {
-  return `
-    <div class="stage-art" aria-hidden="true">
-      <span class="orbit orbit-1"></span>
-      <span class="orbit orbit-2"></span>
-      <svg class="bridge-path" viewBox="0 0 370 186" preserveAspectRatio="none">
-        <path d="M38 150 C92 86, 132 118, 185 96 S280 40, 332 64"/>
-      </svg>
-      <div class="mac-window">
-        <div class="mac-window-bar"><i></i><i></i><i></i></div>
-        <div class="mac-window-body">
-          <span class="mac-window-logo">${LOGO_MARK}</span>
-          <span class="mac-window-lines"><span></span><span></span></span>
-        </div>
-        <span class="mac-window-dock"><i></i><i></i><i></i></span>
-      </div>
-      <span class="pc-chip"><i></i>this PC</span>
-      <span class="mac-chip"><i></i>macOS</span>
-    </div>`;
-}
-
-function stageChipHtml(runtime) {
-  if (state.vnc.status === "connecting") return `<span class="dot busy"></span>Opening display…`;
-  if (state.vnc.status === "connected") return `<span class="dot online"></span>Live screen`;
-  if (!runtime) return `<span class="dot off"></span>Loading…`;
-  if (runtime.online && runtime.display.ready) return `<span class="dot online"></span>Display ready`;
-  if (runtime.online) return `<span class="dot warn"></span>Display not ready`;
-  if (runtime.mode === "qemu" && runtime.vm?.running) return `<span class="dot busy"></span>Starting macOS…`;
-  const setup = runtime.mode === "qemu" ? runtime.vm?.setup : null;
-  if (setup?.running) return `<span class="dot busy"></span>${setup.status === "canceling" ? "Stopping setup…" : "Setting up VM…"}`;
-  if (runtime.mode === "qemu" && runtime.vm?.setup_ready) return `<span class="dot off"></span>VM stopped`;
-  if (runtime.mode === "qemu") return `<span class="dot off"></span>Setup needed`;
-  return `<span class="dot off"></span>Mac offline`;
-}
-
-function stagePlaceholderInner() {
-  const runtime = state.overview?.runtime;
-  if (!runtime) {
-    return `<div class="stage-placeholder"><h3>Loading your Mac…</h3><p>Checking the runtime and library.</p></div>`;
-  }
-  if (runtime.online && runtime.display.ready) {
-    return `${stageArtHtml()}
-      <h3>Your Mac is ready.</h3>
-      <p>Open the live screen to use macOS apps with this PC's mouse and keyboard.</p>
-      <div class="stage-cta">
-        <button class="btn btn-primary btn-lg" type="button" data-action="connect-vnc">${icon("play")}Connect display</button>
-        <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
-      </div>`;
-  }
-  if (runtime.online) {
-    const canRetry = runtime.display.ready === false;
-    return `${stageArtHtml()}
-      <h3>The Mac is online, but its screen is not.</h3>
-      <p>${esc(runtime.display.reason || "The VNC display is not ready yet.")}</p>
-      <div class="stage-cta">
-        ${canRetry ? `<button class="btn btn-primary btn-lg" type="button" data-action="connect-vnc">${icon("refresh")}Try display again</button>` : ""}
-        <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
-      </div>`;
-  }
-  if (runtime.mode === "qemu") {
-    const vm = runtime.vm || {};
-    if (vm.running) {
-      return `${stageArtHtml()}
-        <h3>The VM is starting up.</h3>
-        <p>QEMU is running. Wait for macOS to finish booting; this panel will notice when the Mac answers. The first boot can take a few minutes and shows the OpenCore boot menu in the display.</p>
-        <div class="stage-cta">
-          <a class="btn btn-on-dark btn-lg" href="#/runtime">${icon("runtime")}Watch VM logs</a>
-        </div>`;
-    }
-    const setup = vm.setup || {};
-    const setupReady = Boolean(vm.setup_ready);
-    if (setup.running) {
-      return `${stageArtHtml()}
-        <h3>Setting up your macOS VM…</h3>
-        <p>${esc(setup.message || "MacRunner is getting QEMU, OpenCore, and the macOS recovery image ready.")}</p>
-        <div class="stage-cta">
-          <button class="btn btn-primary btn-lg" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>
-          <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
-        </div>`;
-    }
-    if (!setupReady) {
-      const failure = setup.status === "error" || setup.status === "canceled";
-      return `${stageArtHtml()}
-        <h3>${failure ? "Finish setting up your macOS VM." : "Your Mac runs in a local VM."}</h3>
-        <p>${failure ? esc(setup.message || "The last setup did not finish. Finished downloads are reused.") : "MacRunner downloads QEMU, OpenCore, and Apple's recovery image, builds the boot disk, creates the macOS disk, and sets up the Apple OSK. You only need Windows Hypervisor Platform and an Internet connection."}</p>
-        <div class="stage-cta">
-          <button class="btn btn-primary btn-lg" type="button" data-action="open-vm-setup" ${backupOpBusy() ? "disabled" : ""}>${icon("bolt")}${failure ? "Try setup again" : "Prepare macOS VM"}</button>
-          <a class="btn btn-on-dark btn-lg" href="#/guide">Setup guide</a>
-        </div>`;
-    }
-    return `${stageArtHtml()}
-      <h3>Your macOS VM is ready.</h3>
-      <p>Click Start VM to boot macOS. On the first boot, connect the display, pick the macOS installer in the OpenCore boot menu, and install macOS from the Recovery screen. Later boots start the installed macOS.</p>
-      <div class="stage-cta">
-        <button class="btn btn-primary btn-lg" type="button" data-action="start-vm" ${isBusy("start-vm") || backupOpBusy() ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>
-        <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
-      </div>`;
-  }
-  return `${stageArtHtml()}
-    <h3>Waiting for your Mac.</h3>
-    <p>${esc(runtime.reason || "MacRunner could not reach the Mac.")}</p>
-    <div class="stage-cta">
-      <button class="btn btn-primary btn-lg" type="button" data-action="test-runtime" ${isBusy("test-runtime") ? "disabled" : ""}>${isBusy("test-runtime") ? `<span class="spinner"></span>Testing…` : `${icon("plug")}Test connection`}</button>
-      <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
-    </div>`;
-}
-
-function stageBodyHtml() {
-  if (state.vnc.status !== "idle") {
-    const connected = state.vnc.status === "connected";
-    return `
-      <div class="vnc-shell" id="vnc-shell">
-        <div class="vnc-screen" id="vnc-screen">
-          <div class="vnc-target" id="vnc-target" aria-label="Mac screen. Click inside to send keys."></div>
-          <div class="vnc-connecting" id="vnc-connecting" ${connected ? "hidden" : ""}>
-            <span class="spinner spinner-lg"></span>
-            <span>Opening the Mac display…</span>
-          </div>
-        </div>
-        <div class="vnc-toolbar">
-          <span class="vnc-hint">Click the screen, then type. Keyboard and mouse input go to the Mac.</span>
-          <span class="vnc-tools">
-            <button class="btn btn-on-dark btn-sm" type="button" data-action="fullscreen-vnc">${icon("fullscreen")}Fullscreen</button>
-            <button class="btn btn-on-dark btn-sm" type="button" data-action="disconnect-vnc">${icon("power")}Disconnect</button>
-          </span>
-        </div>
-      </div>`;
-  }
-  return `<div class="stage-placeholder">${stagePlaceholderInner()}</div>`;
-}
-
-function stageSignature() {
-  const runtime = state.overview?.runtime;
-  return JSON.stringify([
-    state.vnc.status,
-    runtime?.mode,
-    runtime?.online,
-    runtime?.reason,
-    runtime?.display?.ready,
-    runtime?.display?.reason,
-    runtime?.vm?.running,
-    runtime?.vm?.setup_ready,
-    runtime?.vm?.setup?.status,
-    runtime?.vm?.setup?.running,
-    runtime?.vm?.setup?.message,
-    isBusy("test-runtime"),
-    isBusy("start-vm"),
-  ]);
-}
-
-function renderStageHeader() {
-  const runtime = state.overview?.runtime;
-  const chip = document.getElementById("stage-chip");
-  if (chip) {
-    const live = state.vnc.status === "connected";
-    chip.className = `stage-chip ${live ? "is-live" : ""}`;
-    chip.innerHTML = stageChipHtml(runtime);
-  }
-  const foot = document.getElementById("stage-foot");
-  if (foot) {
-    const mode = runtime ? runtimeModeLabel(runtime.mode) : "Runtime";
-    const displayLabel = state.vnc.status === "connected" ? "Streaming now" : runtime?.display?.ready ? "Ready to connect" : "Waiting";
-    foot.innerHTML = `<span class="stage-foot-group">${icon("lock", "icon-sm")}<span>Apps run inside macOS. Only the screen and input come here.</span></span><span class="stage-foot-group"><span>${esc(mode)}</span><span>·</span><strong>${esc(displayLabel)}</strong></span>`;
-  }
-}
-
-function renderStageBody() {
-  const body = document.getElementById("stage-body");
-  if (!body) return;
-  body.innerHTML = stageBodyHtml();
-}
-
-function syncVncOverlay() {
-  const overlay = document.getElementById("vnc-connecting");
-  if (overlay) overlay.hidden = state.vnc.status === "connected";
-}
-
-function syncStage(force = false) {
-  if (!document.getElementById("stage-card")) return;
-  const sig = stageSignature();
-  if (state.vnc.status === "idle") {
-    if (force || sig !== state.stageSig) {
-      state.stageSig = sig;
-      renderStageBody();
-    }
-  } else {
-    state.stageSig = sig;
-    if (force) renderStageBody();
-    syncVncOverlay();
-  }
-  renderStageHeader();
-}
-
-function updateVncOverlay() {
-  syncVncOverlay();
-  renderStageHeader();
-}
+/* ---------- Runtime summary ---------- */
 
 function runtimeCardInner() {
   const runtime = state.overview?.runtime;
@@ -642,7 +857,7 @@ function runtimeCardInner() {
   if (mode === "qemu") {
     const setup = vm.setup || {};
     if (vm.running) {
-      modeAction = `<button class="btn btn-danger-soft" type="button" data-action="stop-vm" ${stopBusy ? "disabled" : ""}>${stopBusy ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Stop VM`}</button>`;
+      modeAction = `<button class="btn btn-danger-soft" type="button" data-action="stop-vm" ${stopBusy ? "disabled" : ""}${stopBusy ? "" : ` title="Ask macOS to shut down cleanly. MacRunner forces the VM to stop if macOS does not exit in time."`}>${stopBusy ? `<span class="spinner"></span>Shutting down…` : `${icon("stop")}Stop VM`}</button>`;
     } else if (setup.running) {
       modeAction = `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>`;
     } else if (!vm.setup_ready) {
@@ -669,7 +884,7 @@ function runtimeCardInner() {
       <div class="meta-row"><dt>Connection</dt><dd>${esc(connection)}</dd></div>
       ${vmRow}
       ${mode === "qemu" ? `<div class="meta-row"><dt>Apple OSK</dt><dd>${vm.osk_configured ? "Configured" : "Not set"}</dd></div>` : ""}
-      <div class="meta-row"><dt>Display</dt><dd>${runtime.display.ready ? (state.vnc.status === "connected" ? "Connected" : "Ready") : "Not ready"}</dd></div>
+      <div class="meta-row"><dt>Display</dt><dd>${runtime.display.ready ? (state.vnc.status === "connected" ? "Connected" : "Ready") : String(runtime.display?.reason || "").startsWith("Open the display") ? "On demand" : "Not ready"}</dd></div>
     </dl>
     <div class="card-actions">
       ${modeAction}
@@ -683,7 +898,7 @@ function runtimeCardSignature() {
     runtime?.mode, runtime?.online, runtime?.summary, runtime?.reason, runtime?.macos, runtime?.ssh,
     runtime?.vm?.running, runtime?.vm?.pid, runtime?.vm?.setup_ready, runtime?.vm?.setup?.running,
     runtime?.vm?.osk_configured, runtime?.display?.ready, state.vnc.status,
-    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"), isBusy("create-backup"), isBusy("restore-backup"),
+    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"), backupOpBusy(),
   ]);
 }
 
@@ -696,655 +911,402 @@ function refreshRuntimeCard() {
   card.innerHTML = runtimeCardInner();
 }
 
-/* ---------- Local macOS VM setup ---------- */
+/* ---------- SSH file transfer ---------- */
 
-function setupIsActive(setup) {
-  return Boolean(setup?.running) || setup?.status === "running" || setup?.status === "canceling";
-}
-
-function setupIsComplete(setup) {
-  return Boolean(setup?.ready) && setup?.status === "done";
-}
-
-const VM_SETUP_MODAL = {
-  title: "Prepare macOS VM",
-  subtitle: "MacRunner gets QEMU, OpenCore, and Apple's recovery image, builds the boot disk, creates the macOS disk, and sets up the Apple OSK.",
-};
-
-function vmSetupModalConfig() {
-  return { ...VM_SETUP_MODAL, body: vmSetupModalBody(), footer: vmSetupModalFooter(), size: "modal-lg" };
-}
-
-function labelForMacosVersion(id) {
-  const versions = state.vmSetup?.macos_versions || [];
-  const found = versions.find((item) => item.id === id);
-  return found ? `${found.label} (${found.version})` : id ? titleCase(id) : "";
-}
-
-function ensureVmSetupForm() {
-  const setup = state.vmSetup || {};
-  const ids = (setup.macos_versions || []).map((item) => item.id);
-  const fallback = setup.current_macos_version || setup.macos_version || setup.default_macos_version || "sonoma";
-  const safeVersion = ids.includes(fallback) ? fallback : ids[0] || "sonoma";
-  const baselineDisk = Number(setup.disk_gb) || Number(setup.default_disk_gb) || 80;
-  if (!state.vmSetupForm) {
-    state.vmSetupForm = { macos_version: safeVersion, disk_gb: baselineDisk, force: false };
-  } else {
-    if (!ids.includes(state.vmSetupForm.macos_version)) state.vmSetupForm.macos_version = safeVersion;
-    if (!Number.isFinite(Number(state.vmSetupForm.disk_gb)) || Number(state.vmSetupForm.disk_gb) <= 0) state.vmSetupForm.disk_gb = baselineDisk;
-  }
-  return state.vmSetupForm;
-}
-
-function vmSetupPercent(step) {
-  const progress = step?.progress;
-  if (!progress || !progress.total) return null;
-  return Math.max(0, Math.min(100, Math.round((Number(progress.done) / Number(progress.total)) * 100)));
-}
-
-function vmSetupStepsHtml(setup, { compact = false } = {}) {
-  const steps = setup?.steps || [];
-  if (!steps.length) return "";
-  return `<ol class="setup-steps ${compact ? "is-compact" : ""}">${steps.map((step) => {
-    let stateIcon = `<span class="setup-step-icon"><span class="setup-step-dot"></span></span>`;
-    if (step.status === "done") stateIcon = `<span class="setup-step-icon is-done">${icon("check")}</span>`;
-    else if (step.status === "active") stateIcon = `<span class="setup-step-icon is-active"><span class="spinner"></span></span>`;
-    else if (step.status === "error") stateIcon = `<span class="setup-step-icon is-error">${icon("x")}</span>`;
-    else if (step.status === "canceled") stateIcon = `<span class="setup-step-icon is-canceled">${icon("x")}</span>`;
-    const pct = vmSetupPercent(step);
-    let bar = "";
-    if (step.status === "active") {
-      bar = pct !== null ? `<div class="progress"><span style="width:${pct}%"></span></div>` : `<div class="progress is-indeterminate"><span></span></div>`;
-    }
-    const message = step.status === "pending" ? "" : step.message || "";
-    const detail = step.status === "done" && step.detail ? `<span class="setup-step-detail" title="${esc(step.detail)}">${esc(step.detail)}</span>` : "";
-    const badge = step.status === "done" ? `<span class="setup-step-badge">Done</span>` : step.status === "error" ? `<span class="setup-step-badge is-error">Failed</span>` : step.status === "canceled" ? `<span class="setup-step-badge">Canceled</span>` : step.status === "active" ? `<span class="setup-step-badge is-active">${pct !== null ? `${pct}%` : "Working"}</span>` : "";
-    return `<li class="setup-step is-${esc(step.status)}">${stateIcon}<div class="setup-step-main"><div class="setup-step-top"><strong>${esc(step.label)}</strong>${badge}</div>${message ? `<span class="setup-step-msg">${esc(message)}</span>` : ""}${bar}${detail}</div></li>`;
-  }).join("")}</ol>`;
-}
-
-function setupPillHtml(setup) {
-  if (!setup) return `<span class="status-pill is-off"><span class="dot off"></span>Not checked</span>`;
-  if (setupIsActive(setup)) return `<span class="status-pill is-warn"><span class="dot busy"></span>${setup.status === "canceling" ? "Stopping" : "Setting up"}</span>`;
-  if (setupIsComplete(setup)) return `<span class="status-pill is-ok"><span class="dot"></span>Ready</span>`;
-  if (setup.status === "error") return `<span class="status-pill is-warn"><span class="dot warn"></span>Needs attention</span>`;
-  return `<span class="status-pill is-off"><span class="dot off"></span>Not set up</span>`;
-}
-
-function activeSetupStepMessage(setup) {
-  const active = (setup?.steps || []).find((step) => step.status === "active");
-  return active?.message || setup?.message || "Working…";
-}
-
-function setupActiveBannerHtml(setup) {
-  return `<div class="setup-banner is-active"><span class="spinner"></span><div><strong>${setup.status === "canceling" ? "Stopping the setup…" : "Setting up your macOS VM"}</strong><span>${esc(activeSetupStepMessage(setup))}</span></div></div>`;
-}
-
-function setupErrorHtml(setup) {
-  return `<div class="form-error" role="alert">${icon("alert")}<span>${esc(setup.message || "The VM setup stopped.")}</span></div>`;
-}
-
-function setupCancelButtonHtml(setup) {
-  const canceling = setup.status === "canceling" || isBusy("cancel-setup");
-  return `<button class="btn btn-danger-soft" type="button" data-action="cancel-vm-setup" ${canceling ? "disabled" : ""}>${canceling ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Cancel setup`}</button>`;
-}
-
-function setupPreflightHtml(preflight, { ready = false } = {}) {
-  const checks = (preflight?.checks || []).filter((check) => check.status === "fail" || check.status === "warn");
-  if (!checks.length) return "";
-  const blockers = checks.filter((check) => check.status === "fail").length;
-  const title = blockers ? (ready ? "Setup is ready; check these before the next setup" : "Setup needs attention") : "Setup checks";
-  const note = blockers
-    ? (ready ? "Your VM files are ready. Fix the failed check before you run setup again." : "Fix the failed check before setup can start.")
-    : "Warnings do not stop setup.";
+function transferCardHtml() {
+  const online = Boolean(state.overview?.runtime?.online);
+  const transfer = state.transfer;
+  const busy = transfer.busy;
+  const percent = Math.round(Math.max(0, Math.min(1, Number(transfer.progress) || 0)) * 100);
+  const status = transfer.error
+    ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(transfer.error)}</span></div>`
+    : transfer.busy
+      ? `<div class="transfer-progress"><div class="progress"><span style="width:${Math.max(4, percent)}%"></span></div><span>${esc(transfer.text || "Working…")}</span></div>`
+      : transfer.result
+        ? `<div class="backup-note">${icon("check", "icon-sm")}<span>${esc(transfer.result)}</span></div>`
+        : "";
   return `
-    <div class="setup-preflight">
-      <div class="setup-preflight-head">${icon(blockers ? "alert" : "info", "icon-sm")}<strong>${esc(title)}</strong><span>${esc(note)}</span></div>
-      <ul class="setup-preflight-list">
-        ${checks.map((check) => `
-          <li class="setup-preflight-row is-${esc(check.status)}">
-            <span class="setup-preflight-icon" role="img" aria-label="${check.status === "fail" ? "Failed" : "Warning"}">${icon(check.status === "fail" ? "x" : "alert")}</span>
-            <div>
-              <strong>${esc(check.label)}</strong>
-              <span>${esc(check.detail)}</span>
-              ${check.fix ? `<span class="setup-preflight-fix">${esc(check.fix)}</span>` : ""}
-            </div>
-          </li>`).join("")}
-      </ul>
-    </div>`;
-}
-
-function vmSetupFormHtml(setup) {
-  const form = ensureVmSetupForm();
-  const versions = setup.macos_versions || [];
-  const diskValues = [...new Set([64, 80, 128, Number(form.disk_gb)])].filter((value) => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
-  const ready = setupIsComplete(setup);
-  return `
-    <div class="setup-form">
-      <fieldset class="setup-version-picker">
-        <legend>macOS version</legend>
-        <div class="setup-version-grid">
-          ${versions.map((version) => `
-            <label class="setup-version ${form.macos_version === version.id ? "is-selected" : ""}">
-              <input type="radio" name="setup-macos" value="${esc(version.id)}" ${form.macos_version === version.id ? "checked" : ""}>
-              <span class="setup-version-card">
-                <span class="setup-version-top"><strong>${esc(version.label)}</strong><span class="setup-version-num">${esc(version.version)}</span></span>
-                <span class="setup-version-note">${version.recommended ? "Recommended. The best match for most Intel Mac apps." : version.id === "sequoia" ? "Newer release. Pick it when an app asks for macOS 15." : "Newest release. Pick it when an app asks for macOS 26."}</span>
-                ${version.recommended ? `<span class="setup-version-badge">Recommended</span>` : ""}
-              </span>
-            </label>`).join("")}
-        </div>
-      </fieldset>
-      <div class="field-grid setup-disk-row">
-        <div class="field">
-          <label for="setup-disk-gb">New disk size</label>
-          <select class="input" id="setup-disk-gb" ${ready ? "disabled" : ""}>
-            ${diskValues.map((gb) => `<option value="${gb}" ${Number(form.disk_gb) === gb ? "selected" : ""}>${gb} GB</option>`).join("")}
-          </select>
-          <span class="hint">${ready ? "Your existing macOS disk is kept. This size applies only after you move that disk away." : "A QEMU disk starts small and grows with macOS. An existing disk is always kept."}</span>
-        </div>
-        <div class="field">
-          <label>MacRunner prepares</label>
-          <ul class="setup-included">
-            <li>${icon("check")}QEMU for Windows</li>
-            <li>${icon("check")}OpenCore 1.0.8 with Lilu, VirtualSMC, and WhateverGreen</li>
-            <li>${icon("check")}Apple recovery image for ${esc(labelForMacosVersion(form.macos_version) || "macOS")}</li>
-            <li>${icon("check")}macOS disk and a default Apple OSK</li>
-          </ul>
-        </div>
-      </div>
-      <label class="checkbox-field"><input type="checkbox" id="setup-force" ${form.force ? "checked" : ""}> <span>Download QEMU, OpenCore, and the recovery image again. Your existing macOS disk is kept.</span></label>
-    </div>`;
-}
-
-function vmSetupFactsHtml(setup, { inline = false, versionLabel = "" } = {}) {
-  const checks = setup?.checks || {};
-  const installer = versionLabel || setup?.macos_label || labelForMacosVersion(setup?.macos_version);
-  const recovery = checks.installer_exists ? `Ready · ${esc(fmtBytes(checks.installer_bytes))}` : inline ? "Not ready" : "Missing";
-  const disk = checks.disk_exists ? "Ready" : inline ? "Not created" : "Missing";
-  return `
-        <dl class="setup-facts${inline ? " setup-facts-inline" : ""}">
-          <div><dt>Installer</dt><dd>${esc(installer || (inline ? "Not chosen" : "Ready"))}</dd></div>
-          <div><dt>Recovery image</dt><dd>${recovery}</dd></div>
-          <div><dt>${inline ? "macOS disk" : "Disk"}</dt><dd>${disk}</dd></div>
-          <div><dt>Apple OSK</dt><dd>${checks.osk_configured ? "Configured" : "Not set"}</dd></div>
-        </dl>`;
-}
-
-function vmSetupSuccessHtml(setup) {
-  return `
-    <div class="setup-success">
-      <span class="setup-success-icon">${icon("check")}</span>
-      <div class="setup-success-copy">
-        <h3>Your macOS VM is ready.</h3>
-        <p>Start the VM and connect the display. On the first boot, pick the macOS installer in the OpenCore boot menu, then use macOS Recovery to erase the disk and install macOS. Later boots start the installed macOS.</p>
-        ${vmSetupFactsHtml(setup)}
-      </div>
-    </div>`;
-}
-
-function vmSetupModalBody() {
-  const setup = state.vmSetup;
-  if (!setup) return `<div class="doctor-loading"><span class="spinner"></span>Loading VM setup status…</div>`;
-  const active = setupIsActive(setup);
-  const ready = setupIsComplete(setup);
-  const hasActivity = active || setup.status === "error" || setup.status === "canceled" || (setup.steps || []).some((step) => step.status !== "pending");
-  const parts = [];
-  if (state.vmSetupError) parts.push(`<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.vmSetupError)}</span></div>`);
-  if (active) {
-    parts.push(setupActiveBannerHtml(setup));
-  } else if (setup.status === "error") {
-    parts.push(setupErrorHtml(setup));
-  } else if (setup.status === "canceled") {
-    parts.push(`<div class="setup-banner"><span class="setup-banner-icon">${icon("info")}</span><div><strong>Setup was canceled</strong><span>${esc(setup.message || "Finished downloads are kept and reused next time.")}</span></div></div>`);
-  }
-  if (ready) parts.push(vmSetupSuccessHtml(setup));
-  const preflightBlock = setupPreflightHtml(setup.preflight, { ready });
-  const stepsBlock = `<div class="setup-steps-block"><h3 class="setup-subhead">Setup progress</h3>${vmSetupStepsHtml(setup)}</div>`;
-  const optionsBlock = `<div class="setup-options"><h3 class="setup-subhead">${ready ? "Prepare again or change options" : "Choose setup options"}</h3>${vmSetupFormHtml(setup)}${ready ? `<p class="hint setup-hint">Your existing macOS disk and macOS installation are never erased. Changing the version replaces the recovery installer only; “Download everything again” also refreshes QEMU and OpenCore. Open “Setup details, options, and log” above to pick options, then click “Prepare again”.</p>` : `<p class="hint setup-hint">Expect about 1 GB of downloads. Files are stored in your MacRunner data folder. Setup runs in the background, so you can close this window and keep using MacRunner.</p>`}</div>`;
-  const logs = setup.logs || [];
-  const logBlock = logs.length ? `<details class="advanced"${setup.status === "error" && !active ? " open" : ""}><summary>Setup log</summary><div class="advanced-body"><pre class="code-block is-log">${esc(logs.slice(-40).join("\n"))}</pre></div></details>` : "";
-  if (active) {
-    parts.push(stepsBlock);
-    parts.push(logBlock);
-  } else if (ready) {
-    parts.push(`<details class="advanced"><summary>Setup details, options, and log</summary><div class="advanced-body setup-details-body">${preflightBlock}${stepsBlock}${optionsBlock}${logBlock}</div></details>`);
-  } else {
-    if (preflightBlock) parts.push(preflightBlock);
-    parts.push(optionsBlock);
-    parts.push(stepsBlock);
-    if (hasActivity || logs.length) parts.push(logBlock);
-  }
-  return parts.filter(Boolean).join("");
-}
-
-function vmSetupModalFooter() {
-  const setup = state.vmSetup;
-  if (setupIsActive(setup)) {
-    return `<button class="btn btn-ghost" type="button" data-action="close-modal">Close</button>${setupCancelButtonHtml(setup)}`;
-  }
-  const ready = setupIsComplete(setup);
-  if (ready) {
-    const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
-    if (vmRunning) {
-      return `<button class="btn btn-ghost" type="button" data-action="close-modal">Close</button><button class="btn btn-primary" type="button" data-action="connect-from-setup">${icon("play")}Connect display</button>`;
-    }
-    const busy = isBusy("start-setup");
-    return `<button class="btn btn-ghost" type="button" data-action="close-modal">Close</button><button class="btn btn-ghost" type="button" data-action="start-vm-setup" title="Run setup again with the options under Setup details" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Starting…` : `${icon("refresh")}Prepare again`}</button><button class="btn btn-primary" type="button" data-action="start-vm-from-setup" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>`;
-  }
-  const retry = setup?.status === "error" || setup?.status === "canceled";
-  return `<button class="btn btn-ghost" type="button" data-action="close-modal">Close</button><button class="btn btn-primary" type="button" data-action="start-vm-setup" ${isBusy("start-setup") ? "disabled" : ""}>${isBusy("start-setup") ? `<span class="spinner"></span>Starting…` : `${icon("bolt")}${retry ? "Try setup again" : "Prepare macOS VM"}`}</button>`;
-}
-
-function renderVmSetupModal() {
-  if (!state.modal || state.modal.type !== "vm-setup") return;
-  const root = document.getElementById("modal-root");
-  if (!root) return;
-  const bodyNode = root.querySelector(".modal-body");
-  const openDetails = new Set();
-  root.querySelectorAll("details").forEach((node, index) => { if (node.open) openDetails.add(index); });
-  const scrollTop = bodyNode ? bodyNode.scrollTop : 0;
-  root.innerHTML = modalShell(vmSetupModalConfig());
-  root.querySelectorAll("details").forEach((node, index) => { if (openDetails.has(index)) node.open = true; });
-  const nextBody = root.querySelector(".modal-body");
-  if (nextBody) nextBody.scrollTop = scrollTop;
-}
-
-function ensureSetupPolling() {
-  const running = setupIsActive(state.vmSetup);
-  if (running && !state.setupTimer) {
-    state.setupTimer = window.setInterval(() => {
-      if (!document.hidden) loadVmSetup({ silent: true });
-    }, 1000);
-  } else if (!running && state.setupTimer) {
-    window.clearInterval(state.setupTimer);
-    state.setupTimer = null;
-  }
-}
-
-function syncVmSetupUi() {
-  ensureSetupPolling();
-  renderVmSetupModal();
-  refreshRuntimeSetupCard();
-  refreshRuntimeCard();
-  refreshRuntimeLivePanel(false);
-  syncStage(false);
-  updateSidebar();
-}
-
-async function handleVmSetupFinished(setup) {
-  if (setup.status === "done") toast("Your macOS VM is ready. Start the VM and connect the display.", "success", 7000);
-  else if (setup.status === "error") toast(`VM setup stopped: ${setup.message || "Unknown error"}`, "error", 9000);
-  else if (setup.status === "canceled") toast("VM setup was canceled. Finished downloads will be reused.", "info", 4000);
-  await refreshSettings();
-  await refreshOverview({ refresh: true, silent: true });
-  loadDoctor({ quiet: true });
-  loadCommandPreview();
-  if (state.route === "runtime" && !state.settingsDirty) renderRoute({ preserveFocus: true });
-  syncLive();
-  refreshRuntimeSetupCard(true);
-}
-
-async function loadVmSetup({ silent = true } = {}) {
-  let data;
-  try {
-    data = await api("/api/runtime/vm/setup");
-  } catch (error) {
-    if (!silent) showError(error, "Could not read the VM setup state.");
-    return null;
-  }
-  const wasRunning = Boolean(state.vmSetup?.running);
-  state.vmSetup = data;
-  if (wasRunning && !data.running) {
-    syncVmSetupUi();
-    handleVmSetupFinished(data);
-    return data;
-  }
-  syncVmSetupUi();
-  return data;
-}
-
-async function openVmSetupModal() {
-  state.vmSetupError = "";
-  if (!state.vmSetup) await loadVmSetup({ silent: true });
-  if (!state.vmSetup) {
-    toast("MacRunner could not read the VM setup state. Try again.", "error");
-    return;
-  }
-  ensureVmSetupForm();
-  openModal(modalShell(vmSetupModalConfig()), { type: "vm-setup" });
-  ensureSetupPolling();
-}
-
-async function startVmSetupFromForm() {
-  if (isBusy("start-setup")) return;
-  const version = document.querySelector('input[name="setup-macos"]:checked')?.value || ensureVmSetupForm().macos_version;
-  const diskGb = Number(document.getElementById("setup-disk-gb")?.value || ensureVmSetupForm().disk_gb);
-  const force = Boolean(document.getElementById("setup-force")?.checked);
-  state.vmSetupForm = { ...ensureVmSetupForm(), macos_version: version, disk_gb: diskGb, force };
-  state.vmSetupError = "";
-  setBusy("start-setup", true);
-  renderVmSetupModal();
-  try {
-    const data = await api("/api/runtime/vm/setup", { method: "POST", json: { macos_version: version, disk_gb: diskGb, force } });
-    state.vmSetup = data.setup;
-    ensureSetupPolling();
-    await refreshOverview({ silent: true });
-    syncVmSetupUi();
-    syncLive();
-  } catch (error) {
-    state.vmSetupError = error.message || "The VM setup could not start.";
-    toast(state.vmSetupError, "error");
-  } finally {
-    setBusy("start-setup", false);
-    renderVmSetupModal();
-    refreshRuntimeSetupCard();
-  }
-}
-
-async function cancelVmSetup() {
-  if (isBusy("cancel-setup")) return;
-  setBusy("cancel-setup", true);
-  renderVmSetupModal();
-  refreshRuntimeSetupCard();
-  try {
-    const data = await api("/api/runtime/vm/setup/cancel", { method: "POST", json: {} });
-    state.vmSetup = data.setup;
-    ensureSetupPolling();
-    syncVmSetupUi();
-  } catch (error) {
-    state.vmSetupError = error.message || "The setup could not be stopped.";
-    toast(state.vmSetupError, "error");
-  } finally {
-    setBusy("cancel-setup", false);
-    renderVmSetupModal();
-    refreshRuntimeSetupCard();
-  }
-}
-
-async function startVmFromSetupModal() {
-  closeModal({ force: true });
-  await startVm();
-  refreshRuntimeSetupCard(true);
-}
-
-async function connectDisplayFromSetup() {
-  closeModal({ force: true });
-  if (state.route !== "overview") {
-    window.location.hash = "#/overview";
-    await sleep(140);
-  }
-  await refreshOverview({ silent: true });
-  syncLive();
-  await connectVNC();
-}
-
-function runtimeSetupCardHtml() {
-  const setup = state.vmSetup;
-  if (!setup) {
-    return `<section class="form-card setup-card"><div class="doctor-loading"><span class="spinner"></span>Loading local VM setup…</div></section>`;
-  }
-  const running = setupIsActive(setup);
-  const ready = setupIsComplete(setup);
-  const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
-  const opBusy = backupOpBusy();
-  const opAttrs = opBusy ? ' disabled title="Wait for the backup or restore to finish."' : "";
-  const versionLabel = setup.macos_label || labelForMacosVersion(state.vmSetupForm?.macos_version || setup.macos_version);
-  return `
-    <section class="form-card setup-card" id="runtime-setup-card">
-      <div class="setup-card-head">
-        <div>
-          <span class="guide-badge">${icon("desktop", "icon-sm")}On this PC · Recommended</span>
-          <h2>Local macOS VM</h2>
-          <p>MacRunner prepares QEMU, OpenCore, the Apple recovery image, the disk, and the Apple OSK for you. The first boot shows OpenCore's boot menu: choose the macOS installer to open Recovery and install macOS.</p>
-        </div>
-        <div class="setup-card-side">${setupPillHtml(setup)}</div>
-      </div>
-      ${running ? setupActiveBannerHtml(setup) : ""}
-      ${setup.status === "error" && !running ? setupErrorHtml(setup) : ""}
-      ${ready && !running ? `<p class="setup-ready-note">${icon("check")}<span>VM files are ready. ${vmRunning ? "The VM is running." : "Click Start VM to boot macOS."}</span></p>` : ""}
-      ${vmSetupStepsHtml(setup, { compact: true })}
-      ${vmSetupFactsHtml(setup, { inline: true, versionLabel })}
-      ${setupPreflightHtml(setup.preflight, { ready: ready && !running })}
-      <div class="card-actions setup-card-actions">
-        ${running
-          ? `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>${setupCancelButtonHtml(setup)}`
-          : ready
-            ? (vmRunning
-              ? `<button class="btn btn-soft" type="button" data-action="open-vm-setup">${icon("check")}VM setup details</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup"${opAttrs}>Re-prepare</button>`
-              : `<button class="btn btn-primary" type="button" data-action="start-vm" ${isBusy("start-vm") || opBusy ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup"${opAttrs}>${icon("refresh")}Re-prepare</button>`)
-            : `<button class="btn btn-primary" type="button" data-action="open-vm-setup"${opAttrs}>${icon("bolt")}${setup.status === "error" || setup.status === "canceled" ? "Try setup again" : "Prepare macOS VM"}</button><a class="btn btn-ghost" href="#/guide">View guide</a>`}
-      </div>
-    </section>`;
-}
-
-function refreshRuntimeSetupCard(force = false) {
-  const host = document.getElementById("runtime-setup-host");
-  if (!host) return;
-  const setup = state.vmSetup;
-  const sig = JSON.stringify([
-    setup?.status, setup?.ready, setup?.running, setup?.message, setup?.macos_label, setup?.macos_version, setup?.checks, setup?.preflight,
-    (setup?.steps || []).map((step) => [step.status, step.message, step.progress, step.detail]),
-    state.vmSetupForm?.macos_version, state.overview?.runtime?.vm?.running, isBusy("start-vm"), isBusy("cancel-setup"), backupOpBusy(),
-  ]);
-  if (!force && host.dataset.sig === sig) return;
-  host.dataset.sig = sig;
-  host.innerHTML = runtimeSetupCardHtml();
-}
-
-/* ---------- VM disk backups ---------- */
-
-function backupsCardHtml() {
-  const items = state.backups || [];
-  const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
-  const setupBusy = setupIsActive(state.vmSetup);
-  const restoring = isBusy("restore-backup");
-  const creating = isBusy("create-backup");
-  const deleting = isBusy("delete-backup");
-  const working = creating || restoring || deleting;
-  const loading = state.backupsLoading;
-  const blockReason = setupBusy
-    ? "Wait for VM setup to finish before you create or restore a backup."
-    : vmRunning
-      ? "Stop the VM before you create or restore a backup."
-      : "";
-  const blocked = Boolean(blockReason);
-  const total = Number(state.backupsTotal) || items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
-  let body = "";
-  if (state.backupsError && !items.length) {
-    body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>`;
-  } else if (state.backups === null) {
-    body = `<div class="doctor-loading"><span class="spinner"></span>Loading VM disk backups…</div>`;
-  } else if (!items.length) {
-    body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk backups yet.</strong><span>Create a backup before you update macOS or make a major change. A backup copies the whole macOS disk, so it can be large.</span></div></div>`;
-  } else {
-    body = `<ul class="backup-list">${items.map((item) => `
-      <li class="backup-row">
-        <div class="backup-main">
-          <strong>${esc(item.label || item.id)}${item.automatic ? `<span class="backup-tag">Auto</span>` : ""}</strong>
-          <span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))} · <code>${esc(item.id)}</code></span>
-        </div>
-        <div class="backup-actions">
-          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${blocked || working ? "disabled" : ""} title="${esc(blockReason || "Replace the macOS disk with this backup")}">${icon("refresh")}Restore</button>
-          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="delete-backup" data-backup-id="${esc(item.id)}" aria-label="Delete backup ${esc(item.label || item.id)}" title="Delete backup" ${working ? "disabled" : ""}>${icon("trash")}</button>
-        </div>
-      </li>`).join("")}</ul>`;
-  }
-  return `
-    <section class="form-card backup-card" id="backup-card">
+    <section class="form-card backup-card" id="transfer-card">
       <div class="backup-card-head">
         <div>
-          <h2>VM disk backups</h2>
-          <p>Save a copy of the stopped macOS disk before you change macOS. Backups stay in your MacRunner data folder.</p>
-        </div>
-        <div class="backup-card-actions">
-          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-backups" aria-label="Refresh VM disk backups" title="Refresh backups" ${loading ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
-          <button class="btn btn-primary btn-sm" type="button" data-action="create-backup" ${blocked || working || loading ? "disabled" : ""} title="${esc(blockReason || "Copy the stopped macOS disk to a new backup")}">${creating ? `<span class="spinner"></span>Saving…` : `${icon("folder")}Create backup`}</button>
+          <h2>Transfer files</h2>
+          <p>Send one file from this PC to the Mac, download one file from the Mac, or bring an installed app into your library. All three use your SSH login and keep working when the screen is closed.</p>
         </div>
       </div>
-      ${blockReason ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(blockReason)}</span></p>` : ""}
-      ${restoring ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Restoring the macOS disk. This can take a while for a large disk.</span></p>` : ""}
-      ${state.backupsError && items.length ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>` : ""}
-      ${body}
-      ${items.length ? `<div class="backup-foot"><span>${items.length} backup${items.length === 1 ? "" : "s"} · ${esc(fmtBytes(total))}</span><span class="mono">${esc(state.backupsDir || "")}</span></div>` : ""}
+      ${!online ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Connect to the Mac before you send or download files. In local VM mode, start the VM and wait for SSH.</span></p>` : ""}
+      <div class="field-grid">
+        <div class="field">
+          <label for="transfer-send-folder">Send to a folder in the Mac home</label>
+          <input class="input" id="transfer-send-folder" value="${esc(transfer.folder)}" placeholder="MacRunner" autocomplete="off" ${busy ? "disabled" : ""}>
+          <span class="hint">Relative to the Mac user's home folder. MacRunner creates the folder when needed.</span>
+          <div class="card-actions">
+            <button class="btn btn-soft btn-sm" type="button" data-action="pick-transfer-file" ${!online || busy ? "disabled" : ""}>${busy && transfer.mode === "send" ? `<span class="spinner"></span>Sending…` : `${icon("upload")}Send file…`}</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="transfer-receive-path">File path on the Mac</label>
+          <input class="input mono" id="transfer-receive-path" value="${esc(transfer.remotePath)}" placeholder="~/Documents/report.pdf" autocomplete="off" ${busy ? "disabled" : ""}>
+          <span class="hint">Use a path inside the Mac user's home, or a full path such as /tmp/file.zip.</span>
+          <div class="card-actions">
+            <button class="btn btn-soft btn-sm" type="button" data-action="receive-file" ${!online || busy ? "disabled" : ""}>${busy && transfer.mode === "receive" ? `<span class="spinner"></span>Preparing…` : `${icon("download")}Download from Mac`}</button>
+          </div>
+        </div>
+      </div>
+      <div class="transfer-mac-row">
+        <div class="transfer-mac-copy">
+          <strong>Installed app on the Mac</strong>
+          <span class="hint">Copy an app from /Applications into your library, such as one installed by a .pkg.</span>
+        </div>
+        <button class="btn btn-soft btn-sm" type="button" data-action="open-mac-app-picker" ${!online ? "disabled" : ""}>${icon("download")}Get app from Mac…</button>
+      </div>
+      ${status}
     </section>`;
 }
 
-function refreshBackupsDom(force = false) {
-  const host = document.getElementById("runtime-backups-host");
+function refreshTransferDom(force = false) {
+  const host = document.getElementById("runtime-transfer-host");
   if (!host) return;
-  const items = state.backups || [];
+  const transfer = state.transfer;
   const sig = JSON.stringify([
-    state.backups === null, items.map((item) => [item.id, item.label, item.created_at, item.bytes, item.automatic]),
-    state.backupsTotal, state.backupsDir, state.backupsLoading, state.backupsError,
-    state.overview?.runtime?.vm?.running, setupIsActive(state.vmSetup),
-    isBusy("create-backup"), isBusy("restore-backup"), isBusy("delete-backup"), isBusy("refresh-backups"),
+    state.overview?.runtime?.online, transfer.busy, transfer.mode, transfer.progress,
+    transfer.text, transfer.error, transfer.result, transfer.fileName, transfer.folder, transfer.remotePath,
   ]);
   if (!force && host.dataset.sig === sig) return;
   host.dataset.sig = sig;
-  host.innerHTML = backupsCardHtml();
+  replaceCardHtml(host, transferCardHtml());
 }
 
-async function loadBackups({ silent = false } = {}) {
-  if (state.backupsLoading) return;
-  state.backupsLoading = true;
-  state.backupsError = "";
-  refreshBackupsDom(true);
+let transferAbortController = null;
+
+async function cancelUploadJob(sessionId) {
+  if (!sessionId) return { handled: false };
+  if (
+    state.transfer.busy &&
+    state.transfer.sessionId === sessionId &&
+    state.transfer.phase !== "send" &&
+    transferAbortController
+  ) {
+    transferAbortController.abort();
+    return { handled: true };
+  }
+  if (state.install.currentSessionId === sessionId && state.install.cancellable) {
+    await cancelInstallUpload();
+    return { handled: true };
+  }
+  return { handled: false };
+}
+
+async function handleTransferFileInput(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file || state.transfer.busy) return;
+  const folderInput = document.getElementById("transfer-send-folder");
+  const folder = String(folderInput?.value ?? state.transfer.folder ?? "MacRunner").trim() || "MacRunner";
+  const controller = new AbortController();
+  transferAbortController = controller;
+  state.transfer = { ...state.transfer, busy: true, phase: "upload", mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder, sessionId: "", fileName: file.name };
+  refreshTransferDom(true);
+  refreshStorageDom();
+  let sessionId = null;
   try {
-    const data = await api("/api/runtime/vm/backups");
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || "";
-  } catch (error) {
-    state.backupsError = error.message || "MacRunner could not load the backups.";
-    if (!silent) showError(error, "MacRunner could not load the VM disk backups.");
-  } finally {
-    state.backupsLoading = false;
-    refreshBackupsDom(true);
-  }
-}
-
-async function createBackup() {
-  if (isBusy("create-backup") || isBusy("restore-backup") || isBusy("delete-backup")) return;
-  if (state.overview?.runtime?.vm?.running) {
-    toast("Stop the VM before you create a backup.", "warn");
-    return;
-  }
-  if (setupIsActive(state.vmSetup)) {
-    toast("Wait for VM setup to finish before you create a backup.", "warn");
-    return;
-  }
-  setBusy("create-backup", true);
-  refreshBackupsDom(true);
-  refreshRuntimeCard();
-  refreshRuntimeSetupCard();
-  refreshRuntimeLivePanel(true);
-  try {
-    const data = await api("/api/runtime/vm/backups", { method: "POST", json: {} });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
-    toast(`VM disk backup saved: ${data.backup?.label || "Backup"}.`, "success", 5000);
-  } catch (error) {
-    showError(error, "MacRunner could not create the VM disk backup.");
-  } finally {
-    setBusy("create-backup", false);
-    refreshBackupsDom(true);
-    refreshRuntimeCard();
-    refreshRuntimeSetupCard();
-    refreshRuntimeLivePanel(true);
-  }
-}
-
-function openRestoreBackupDialog(backupId) {
-  const item = (state.backups || []).find((backup) => backup.id === backupId);
-  if (!item) return;
-  openModal(
-    modalShell({
-      title: "Restore this VM disk backup?",
-      subtitle: "MacRunner replaces the current macOS disk with the backup.",
-      size: "modal-sm",
-      body: `
-        <p class="confirm-copy">MacRunner will stop if the VM is running or VM setup is active. Before it replaces the disk, it also saves the current disk as an automatic safety backup.</p>
-        <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
-      footer: `
-        <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
-        <button class="btn btn-primary" type="button" data-action="confirm-restore-backup" data-backup-id="${esc(item.id)}" ${isBusy("restore-backup") ? "disabled" : ""}>${icon("refresh")}Restore backup</button>`,
-    }),
-    { type: "confirm", dismissible: true }
-  );
-}
-
-async function restoreBackup(backupId) {
-  if (!backupId || isBusy("restore-backup") || isBusy("create-backup") || isBusy("delete-backup")) return;
-  setBusy("restore-backup", true);
-  closeModal({ force: true });
-  refreshBackupsDom(true);
-  refreshRuntimeCard();
-  refreshRuntimeSetupCard();
-  refreshRuntimeLivePanel(true);
-  try {
-    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", json: {} });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
-    toast(`The macOS disk was restored from ${data.restored?.label || backupId}.${data.safety_backup ? " The previous disk is saved as a safety backup." : ""}`, "success", 6500);
-    await refreshOverview({ silent: true });
-    if (state.route === "runtime") {
-      loadVmLogs();
-      loadDoctor({ refresh: true, quiet: true });
+    state.transfer.text = `Uploading ${file.name}…`;
+    refreshTransferDom(true);
+    const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: file.name } });
+    sessionId = begin.session_id;
+    state.transfer.sessionId = sessionId;
+    refreshStorageDom();
+    loadStorage({ silent: true, inPlace: true });
+    await uploadResumable(sessionId, null, file, {
+      fileKey: begin.filename,
+      total: file.size,
+      chunkSize: begin.chunk_size,
+      signal: controller.signal,
+      lease: true,
+      onProgress: (loaded) => {
+        state.transfer.progress = file.size ? Math.min(0.96, (loaded / file.size) * 0.96) : 0.5;
+        state.transfer.text = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(file.size)}…`;
+        refreshTransferDom(true);
+        refreshStorageDom();
+      },
+    });
+    state.transfer.phase = "send";
+    state.transfer.progress = 0.97;
+    state.transfer.text = "Sending the file to the Mac through SSH…";
+    refreshTransferDom(true);
+    refreshStorageDom();
+    const data = await api("/api/transfer/send", { method: "POST", json: { session_id: sessionId, folder } });
+    sessionId = null;
+    state.transfer.sessionId = "";
+    if (data?.canceled) {
+      state.transfer.progress = 0;
+      state.transfer.result = `Canceled sending ${file.name}.`;
+      toast("The file transfer was canceled.", "info", 4000);
+    } else {
+      state.transfer.progress = 1;
+      state.transfer.result = `Sent ${data.filename} (${fmtBytes(data.size_bytes)}) to ${data.remote_path}.`;
+      toast(state.transfer.result, "success", 6500);
     }
   } catch (error) {
-    showError(error, "MacRunner could not restore the backup.");
-    await loadBackups({ silent: true });
+    const canceled = error.code === "upload_canceled" || error.code === "transfer_canceled" || controller.signal.aborted;
+    if (sessionId) {
+      try { await api(`/api/install/upload/${sessionId}`, { method: "DELETE" }); } catch { /* ignore cleanup error */ }
+    }
+    if (canceled) {
+      state.transfer.error = "";
+      state.transfer.result = `Canceled sending ${file.name}.`;
+      toast("The file transfer was canceled.", "info", 4000);
+    } else {
+      state.transfer.error = error.message || "MacRunner could not send the file to the Mac.";
+      toast(state.transfer.error, "error", 7000);
+    }
   } finally {
-    setBusy("restore-backup", false);
-    refreshBackupsDom(true);
-    refreshRuntimeCard();
-    refreshRuntimeSetupCard();
-    refreshRuntimeLivePanel(true);
+    if (transferAbortController === controller) transferAbortController = null;
+    state.transfer.busy = false;
+    state.transfer.phase = "";
+    state.transfer.sessionId = "";
+    state.transfer.fileName = "";
+    refreshTransferDom(true);
+    refreshStorageDom();
+    await loadStorage({ silent: true, inPlace: true });
   }
 }
 
-function openDeleteBackupDialog(backupId) {
-  const item = (state.backups || []).find((backup) => backup.id === backupId);
-  if (!item) return;
-  openModal(
-    modalShell({
-      title: "Delete this VM disk backup?",
-      subtitle: "This cannot be undone.",
-      size: "modal-sm",
-      body: `
-        <p class="confirm-copy">MacRunner deletes this saved copy of the macOS disk from this PC. The current macOS disk is not changed.</p>
-        <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
-      footer: `
-        <button class="btn btn-ghost" type="button" data-action="close-modal">Keep backup</button>
-        <button class="btn btn-danger" type="button" data-action="confirm-delete-backup" data-backup-id="${esc(item.id)}" ${isBusy("delete-backup") ? "disabled" : ""}>${icon("trash")}Delete backup</button>`,
-    }),
-    { type: "confirm", dismissible: true }
-  );
+async function receiveFile() {
+  if (state.transfer.busy) return;
+  const input = document.getElementById("transfer-receive-path");
+  const remotePath = String(input?.value ?? state.transfer.remotePath ?? "").trim();
+  state.transfer.remotePath = remotePath;
+  if (!remotePath) {
+    toast("Enter the path of a file on the Mac, such as ~/Documents/report.pdf.", "warn");
+    return;
+  }
+  state.transfer = { ...state.transfer, busy: true, mode: "receive", progress: 0.2, text: "Copying the file from the Mac through SSH…", error: "", result: "" };
+  refreshTransferDom(true);
+  try {
+    const data = await api("/api/transfer/prepare-download", { method: "POST", json: { path: remotePath } });
+    state.transfer.progress = 1;
+    const link = document.createElement("a");
+    link.href = `/api/transfer/download/${encodeURIComponent(data.token)}`;
+    link.download = data.filename || "download";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    state.transfer.result = `Download started: ${data.filename} (${fmtBytes(data.size_bytes)}).`;
+    toast(state.transfer.result, "success", 6000);
+  } catch (error) {
+    state.transfer.error = error.message || "MacRunner could not download that file from the Mac.";
+    toast(state.transfer.error, "error", 7000);
+  } finally {
+    state.transfer.busy = false;
+    refreshTransferDom(true);
+  }
 }
 
-async function deleteBackup(backupId) {
-  if (!backupId || isBusy("delete-backup") || isBusy("create-backup") || isBusy("restore-backup")) return;
-  setBusy("delete-backup", true);
-  closeModal({ force: true });
-  refreshBackupsDom(true);
+/* ---------- Support bundle preview and install queue ---------- */
+
+function bundlePreviewCardHtml() {
+  const preview = state.bundlePreview;
+  if (preview.loading && !preview.data) {
+    return `<section class="form-card backup-card" id="bundle-preview-card"><div class="doctor-loading"><span class="spinner"></span>Reading the support bundle contents…</div></section>`;
+  }
+  if (preview.error && !preview.data) {
+    return `
+      <section class="form-card backup-card" id="bundle-preview-card">
+        <div class="backup-card-head">
+          <div><h2>Support bundle preview</h2><p>Secrets are hidden before the ZIP is built.</p></div>
+          <div class="backup-card-actions"><button class="btn btn-primary btn-sm" type="button" data-action="refresh-bundle-preview">${icon("refresh")}Try again</button></div>
+        </div>
+        <div class="form-error" role="alert">${icon("alert")}<span>${esc(preview.error)}</span></div>
+      </section>`;
+  }
+  const data = preview.data;
+  if (!data) return `<div id="bundle-preview-card"></div>`;
+  const files = Array.isArray(data.files) ? data.files : [];
+  const note = data.note || "Secrets are hidden.";
+  return `
+    <section class="form-card backup-card" id="bundle-preview-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Support bundle preview</h2>
+          <p>${esc(note)}</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-bundle-preview" aria-label="Refresh support bundle preview" title="Refresh file list" ${preview.loading ? "disabled" : ""}>${preview.loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="open-support-folder">${icon("folder")}Open support folder</button>
+          <a class="btn btn-primary btn-sm" href="${esc(data.download_url || "/api/support/bundle")}" download>${icon("download")}Download support bundle</a>
+        </div>
+      </div>
+      <ul class="bundle-file-list">${files.map((file) => `<li class="bundle-file-row" data-bundle-file="${esc(file.path)}"><span class="bundle-file-path mono">${esc(file.path)}</span><span class="bundle-file-size">${esc(fmtBytes(file.size_bytes))}</span></li>`).join("")}</ul>
+      <p class="hint">${files.length} file${files.length === 1 ? "" : "s"}. Secrets are hidden before download. The manifest lists every file.</p>
+      ${preview.folder ? `<p class="hint bundle-folder-path">Support folder: <code>${esc(preview.folder)}</code></p>` : ""}
+    </section>`;
+}
+
+function refreshBundlePreviewDom(force = false) {
+  const host = document.getElementById("runtime-bundle-host");
+  if (!host) return;
+  const preview = state.bundlePreview;
+  const sig = JSON.stringify([preview.data, preview.loading, preview.error, preview.folder]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = bundlePreviewCardHtml();
+}
+
+async function openSupportFolder() {
+  const button = document.querySelector('#bundle-preview-card button[data-action="open-support-folder"]');
+  if (button) button.disabled = true;
   try {
-    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}`, { method: "DELETE" });
-    state.backups = data.backups || [];
-    state.backupsTotal = data.total_bytes || 0;
-    state.backupsDir = data.dir || state.backupsDir;
-    state.backupsError = "";
-    toast("VM disk backup deleted.", "success");
+    const data = await api("/api/support/bundle/open-folder", { method: "POST", json: {} });
+    state.bundlePreview.folder = data.path || "";
+    refreshBundlePreviewDom(true);
+    toast(`Support folder opened: ${data.path || "support"}`, "success", 6000);
   } catch (error) {
-    showError(error, "MacRunner could not delete the VM disk backup.");
-    await loadBackups({ silent: true });
+    showError(error, "Could not open the support folder.");
   } finally {
-    setBusy("delete-backup", false);
-    refreshBackupsDom(true);
+    const current = document.querySelector('#bundle-preview-card button[data-action="open-support-folder"]');
+    if (current) current.disabled = false;
+  }
+}
+
+async function loadBundlePreview({ silent = false } = {}) {
+  if (state.bundlePreview.loading) return;
+  state.bundlePreview.loading = true;
+  refreshBundlePreviewDom(true);
+  try {
+    const data = await api("/api/support/bundle/preview");
+    state.bundlePreview.data = data;
+    state.bundlePreview.error = "";
+  } catch (error) {
+    state.bundlePreview.error = error.message || "Could not preview the support bundle.";
+    if (!silent) showError(error, "Could not preview the support bundle.");
+  } finally {
+    state.bundlePreview.loading = false;
+    refreshBundlePreviewDom(true);
+  }
+}
+
+function queueStatusLabel(status) {
+  return { waiting: "Waiting", running: "Running", done: "Done", failed: "Failed" }[status] || titleCase(status);
+}
+
+function installQueueHtml() {
+  const queue = state.installQueue || { items: [], error: "" };
+  const items = Array.isArray(queue.items) ? queue.items : [];
+  const body = !items.length
+    ? `<div class="backup-empty">${icon("install")}<div><strong>No apps in the Mac install queue.</strong><span>Open Library and click Install on Mac to add an app. One app installs at a time.</span></div></div>`
+    : `<ol class="backup-list queue-list">${items.map((item, index) => {
+        const status = item.status || "waiting";
+        const removable = status !== "running";
+        const busy = isBusy(`queue-remove:${item.id}`);
+        return `
+          <li class="backup-row queue-row is-${esc(status)}" data-queue-id="${esc(item.id)}" data-queue-status="${esc(status)}">
+            <span class="queue-order" aria-hidden="true">${index + 1}</span>
+            <div class="backup-main queue-main">
+              <strong>${esc(item.app_name || "App")}<span class="queue-status is-${esc(status)}">${esc(queueStatusLabel(status))}</span></strong>
+              <span class="queue-reason">${esc(item.reason || "")}</span>
+            </div>
+            <div class="backup-actions">
+              ${removable ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove-queue-item" data-item-id="${esc(item.id)}" aria-label="Remove ${esc(item.app_name || "app")} from the queue" title="Remove from queue" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>` : icon("x")}</button>` : ""}
+            </div>
+          </li>`;
+      }).join("")}</ol>`;
+  return `
+    <section class="form-card backup-card" id="install-queue-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>Mac install queue</h2>
+          <p>Apps install on the Mac one at a time. Each item shows waiting, running, done, or failed with its reason. The queue stays after MacRunner restarts.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-queue" aria-label="Refresh the Mac install queue" title="Refresh queue">${icon("refresh")}</button>
+        </div>
+      </div>
+      ${queue.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(queue.error)}</span></div>` : ""}
+      ${body}
+      <p class="hint">MacRunner runs the Mac connection preflight before each app starts.</p>
+    </section>`;
+}
+
+function refreshInstallQueueDom(force = false) {
+  const hosts = document.querySelectorAll("[data-queue-host]");
+  if (!hosts.length) return;
+  const queue = state.installQueue;
+  const sig = JSON.stringify([queue.items, queue.error, queue.loading && !queue.loaded]);
+  hosts.forEach((host) => {
+    if (!force && host.dataset.sig === sig) return;
+    host.dataset.sig = sig;
+    host.innerHTML = installQueueHtml();
+  });
+}
+
+async function loadInstallQueue({ silent = false } = {}) {
+  if (state.installQueue.loading) return;
+  state.installQueue.loading = true;
+  refreshInstallQueueDom();
+  try {
+    const data = await api("/api/install/queue");
+    state.installQueue.items = Array.isArray(data.items) ? data.items : [];
+    state.installQueue.active = Boolean(data.active);
+    state.installQueue.loaded = true;
+    state.installQueue.error = "";
+  } catch (error) {
+    state.installQueue.error = error.message || "Could not load the Mac install queue.";
+    if (!silent) showError(error, "Could not load the Mac install queue.");
+  } finally {
+    state.installQueue.loading = false;
+    refreshInstallQueueDom();
+    syncAppCards(document);
+  }
+}
+
+async function queueInstallApp(appId) {
+  if (!appId || isBusy(`queue:${appId}`)) return;
+  const app = findApp(appId);
+  setBusy(`queue:${appId}`, true);
+  syncAppCards(document);
+  try {
+    const data = await api("/api/install/queue", { method: "POST", json: { app_id: appId } });
+    if (Array.isArray(data.items)) {
+      state.installQueue.items = data.items;
+      state.installQueue.active = Boolean(data.active);
+      state.installQueue.loaded = true;
+      state.installQueue.error = "";
+      refreshInstallQueueDom(true);
+    } else {
+      await loadInstallQueue({ silent: true });
+    }
+    toast(`${app?.name || "The app"} is in the Mac install queue.`, "success", 4000);
+  } catch (error) {
+    showError(error, "MacRunner could not add the app to the Mac install queue.");
+    if (error.code === "already_queued") await loadInstallQueue({ silent: true });
+  } finally {
+    setBusy(`queue:${appId}`, false);
+    refreshInstallQueueDom();
+    syncAppCards(document);
+  }
+}
+
+async function removeQueueItem(itemId) {
+  if (!itemId || isBusy(`queue-remove:${itemId}`)) return;
+  setBusy(`queue-remove:${itemId}`, true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}`, { method: "DELETE" });
+    if (Array.isArray(data.items)) {
+      state.installQueue.items = data.items;
+      state.installQueue.active = Boolean(data.active);
+      refreshInstallQueueDom(true);
+      syncAppCards(document);
+    } else {
+      await loadInstallQueue({ silent: true });
+    }
+    toast("Removed the app from the Mac install queue.", "info", 3000);
+  } catch (error) {
+    showError(error, "MacRunner could not remove the queue item.");
+  } finally {
+    setBusy(`queue-remove:${itemId}`, false);
+    refreshInstallQueueDom(true);
   }
 }
 
@@ -1355,22 +1317,35 @@ function renderAppActions(app) {
   const launching = isBusy(`launch:${app.id}`);
   const quitting = isBusy(`quit:${app.id}`);
   const removing = isBusy(`remove:${app.id}`);
+  const queueBusy = isBusy(`queue:${app.id}`);
+  const queueItems = state.installQueue?.items || [];
+  const queued = queueItems.find((item) => item.app_id === app.id && (item.status === "waiting" || item.status === "running"));
+  const queueDisabled = queueBusy || Boolean(queued) || compat.blocked;
+  const queueLabel = queueBusy
+    ? `<span class="spinner"></span>Adding…`
+    : queued
+      ? `${icon(queued.status === "running" ? "refresh" : "check")}${queued.status === "running" ? "Installing…" : "Queued"}`
+      : `${icon("install")}Install on Mac`;
+  const queueTitle = compat.blocked ? compat.message : queued ? "This app is already in the Mac install queue" : "Add this app to the Mac install queue";
+  const queueButton = `<button class="btn btn-ghost btn-sm" type="button" data-action="queue-install" data-app-id="${esc(app.id)}" ${queueDisabled ? "disabled" : ""} title="${esc(queueTitle)}">${queueLabel}</button>`;
   const details = `<button class="btn btn-ghost btn-sm" type="button" data-action="detail" data-app-id="${esc(app.id)}">Details</button>`;
   const trash = `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove" data-app-id="${esc(app.id)}" aria-label="Remove ${esc(app.name)}" title="Remove from library" ${removing ? "disabled" : ""}>${removing ? `<span class="spinner"></span>` : icon("trash")}</button>`;
   if (app.running) {
     return `<button class="btn btn-soft btn-sm" type="button" data-action="quit" data-app-id="${esc(app.id)}" ${quitting ? "disabled" : ""}>${quitting ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Stop`}</button>${details}${trash}`;
   }
   const disabled = launching || compat.blocked;
-  const label = launching ? `<span class="spinner"></span>Opening…` : compat.blocked ? "Needs Apple Silicon" : `${icon("play")}Launch`;
+  const label = launching ? `<span class="spinner"></span>Opening…` : compat.blocked ? esc(compat.short || "Not compatible") : `${icon("play")}Launch`;
   const title = compat.blocked ? compat.message : app.running ? "Quit the app on the Mac" : "Copy to the Mac if needed, then open";
-  return `<button class="btn btn-primary btn-sm" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${label}</button>${details}${trash}`;
+  return `<button class="btn btn-primary btn-sm" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${disabled ? "disabled" : ""} title="${esc(title)}">${label}</button>${queueButton}${details}${trash}`;
 }
 
 function appCardSignature(app) {
   const runtime = state.overview?.runtime;
+  const queued = (state.installQueue?.items || []).find((item) => item.app_id === app.id && (item.status === "waiting" || item.status === "running"));
   return JSON.stringify([
     app.running, app.version, app.category, app.architectures, app.size_bytes, app.min_macos, app.updated_at, app.icon_file,
-    runtime?.online, runtime?.macos?.arch, isBusy(`launch:${app.id}`), isBusy(`quit:${app.id}`), isBusy(`remove:${app.id}`),
+    runtime?.online, runtime?.macos?.arch, runtime?.macos?.version, isBusy(`launch:${app.id}`), isBusy(`quit:${app.id}`), isBusy(`remove:${app.id}`),
+    isBusy(`queue:${app.id}`), queued?.id, queued?.status,
   ]);
 }
 
@@ -1515,14 +1490,7 @@ function overviewHtml() {
     </section>
 
     <section class="overview-grid" aria-label="Mac display and runtime">
-      <article class="stage-card" id="stage-card">
-        <div class="stage-top">
-          <div class="stage-title"><span class="stage-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>Mac display</span></div>
-          <span class="stage-chip" id="stage-chip"></span>
-        </div>
-        <div class="stage-body" id="stage-body"></div>
-        <div class="stage-foot" id="stage-foot"></div>
-      </article>
+      ${stageCardHtml()}
 
       <div class="overview-side">
         <article class="card runtime-card" id="runtime-summary-card"></article>
@@ -1553,6 +1521,7 @@ function overviewHtml() {
         <div><h2>Readiness</h2><p class="section-sub">What works now, and what still needs attention.</p></div>
         <div class="head-actions"><span class="doctor-summary" id="overview-doctor-summary">${doctorSummaryHtml(state.doctor)}</span><button class="btn btn-ghost btn-sm" type="button" data-action="refresh-doctor" data-doctor-button ${state.doctorLoading ? "disabled" : ""}>${state.doctorLoading ? `<span class="spinner"></span>Checking…` : `${icon("refresh")}Check again`}</button></div>
       </div>
+      <div id="overview-preflight-summary">${readiness.overviewSummaryHtml()}</div>
       <div id="overview-checks">${overviewChecksHtml()}</div>
     </section>`;
 }
@@ -1614,403 +1583,8 @@ function libraryPageHtml() {
       </select>
       <span class="toolbar-count" id="library-count">${total ? `${apps.length} of ${total} app${total === 1 ? "" : "s"}` : "No apps yet"}</span>
     </div>
+    <div class="library-queue" data-queue-host="library"></div>
     <div id="library-grid-wrap">${libraryGridHtml()}</div>`;
-}
-
-/* ---------- Runtime page ---------- */
-
-function runtimeField({ id, label, value = "", type = "text", hint = "", optional = false, placeholder = "", mono = false, span2 = false, min, max, step, autocomplete = "off" }) {
-  const attrs = [
-    `id="${esc(id)}"`, `type="${esc(type)}"`, `value="${esc(value ?? "")}"`,
-    `placeholder="${esc(placeholder)}"`, `autocomplete="${esc(autocomplete)}"`,
-    min !== undefined ? `min="${esc(min)}"` : "",
-    max !== undefined ? `max="${esc(max)}"` : "",
-    step !== undefined ? `step="${esc(step)}"` : "",
-  ].filter(Boolean).join(" ");
-  return `
-    <div class="field ${span2 ? "span-2" : ""}">
-      <label for="${esc(id)}">${esc(label)}${optional ? `<span class="optional">optional</span>` : ""}</label>
-      <input class="input ${mono ? "mono" : ""}" ${attrs}>
-      ${hint ? `<span class="hint">${esc(hint)}</span>` : ""}
-    </div>`;
-}
-
-function runtimeSelect({ id, label, value, options, hint = "", span2 = false }) {
-  return `
-    <div class="field ${span2 ? "span-2" : ""}">
-      <label for="${esc(id)}">${esc(label)}</label>
-      <select class="input" id="${esc(id)}">
-        ${options.map(([optionValue, text]) => `<option value="${esc(optionValue)}" ${String(value) === String(optionValue) ? "selected" : ""}>${esc(text)}</option>`).join("")}
-      </select>
-      ${hint ? `<span class="hint">${esc(hint)}</span>` : ""}
-    </div>`;
-}
-
-function sshKeyPanelHtml() {
-  const info = state.sshKey;
-  if (!info) {
-    return `<div class="ssh-key-panel"><div class="doctor-loading"><span class="spinner"></span>Checking the MacRunner SSH key…</div></div>`;
-  }
-  const exists = Boolean(info.exists);
-  const saved = Boolean(info.saved);
-  const busy = isBusy("create-ssh-key");
-  const keyPath = info.key_path || state.settings?.runtime?.ssh?.key_path || "";
-  return `
-    <div class="ssh-key-panel">
-      <div class="ssh-key-head">
-        <div class="ssh-key-title">
-          <span class="ssh-key-icon">${icon("key")}</span>
-          <div>
-            <strong>${exists ? "MacRunner SSH key" : "Create a MacRunner SSH key"}</strong>
-            <span>${exists ? (saved ? "This key is saved in Runtime settings. Add the public key line to ~/.ssh/authorized_keys in macOS." : "A key is on this PC. Press Use this key to save it in Runtime settings.") : "Make a new ed25519 key in the MacRunner data folder. MacRunner never overwrites an existing key."}</span>
-          </div>
-        </div>
-        <button class="btn btn-soft btn-sm" type="button" data-action="create-ssh-key" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Working…` : `${icon("key")}${exists ? "Use this key" : "Create SSH key"}`}</button>
-      </div>
-      ${exists && info.public_key ? `
-        <div class="ssh-key-public">
-          <label for="ssh-public-key">Public key line · add it to ~/.ssh/authorized_keys in macOS</label>
-          <div class="ssh-key-copy-row">
-            <textarea class="input mono" id="ssh-public-key" rows="2" readonly>${esc(info.public_key)}</textarea>
-            <button class="btn btn-ghost" type="button" data-action="copy-ssh-key">${icon("copy")}Copy</button>
-          </div>
-          <span class="hint">Private key file: <code>${esc(keyPath)}</code>. Keep it on this PC.</span>
-        </div>` : ""}
-    </div>`;
-}
-
-function sshKeySignature() {
-  const info = state.sshKey;
-  return JSON.stringify([info?.exists, info?.public_key, info?.key_path, info?.saved, info?.configured_key_path, state.settings?.runtime?.ssh?.key_path, isBusy("create-ssh-key")]);
-}
-
-function syncSshKeyPanel(force = false) {
-  const host = document.getElementById("ssh-key-host");
-  if (!host) return;
-  const sig = sshKeySignature();
-  if (!force && host.dataset.sig === sig) return;
-  host.dataset.sig = sig;
-  host.innerHTML = sshKeyPanelHtml();
-}
-
-function firstBootSteps() {
-  const setup = state.vmSetup;
-  const runtime = state.overview?.runtime || {};
-  const vm = runtime.vm || {};
-  const ready = Boolean(setup?.ready || vm.setup_ready);
-  const running = Boolean(vm.running);
-  const keyExists = Boolean(state.sshKey?.exists);
-  const online = Boolean(runtime.online);
-  const backupBusy = backupOpBusy();
-  const setupBusy = setupIsActive(setup) || isBusy("start-setup") || backupBusy;
-  const keyBusy = isBusy("create-ssh-key");
-  return [
-    {
-      title: "VM files ready",
-      detail: ready ? "QEMU, OpenCore, the recovery image, and the macOS disk are in place." : "Run Prepare macOS VM to get the boot files and the macOS disk.",
-      done: ready,
-      action: ready ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="open-vm-setup" ${backupBusy ? "disabled" : ""}>${icon("bolt")}Prepare VM</button>`,
-    },
-    {
-      title: "VM running",
-      detail: running ? "The macOS VM is running. Connect the display to install macOS." : "Start the VM, then pick the macOS installer in the OpenCore boot menu.",
-      done: running,
-      action: !running && ready && !setupBusy ? `<button class="btn btn-soft btn-sm" type="button" data-action="start-vm" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>` : "",
-    },
-    {
-      title: "SSH key ready",
-      detail: keyExists ? "Add the public key line to ~/.ssh/authorized_keys inside macOS." : "Create a key, then add the public key line inside macOS.",
-      done: keyExists,
-      action: keyExists ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="create-ssh-key" ${keyBusy ? "disabled" : ""}>${keyBusy ? `<span class="spinner"></span>Working…` : `${icon("key")}Create SSH key`}</button>`,
-    },
-    {
-      title: "SSH online",
-      detail: online ? "MacRunner can log in to macOS." : "Enter the macOS user name and private key, save, then press Test connection.",
-      done: online,
-      action: online ? "" : `<a class="btn btn-ghost btn-sm" href="#/guide">SSH steps</a>`,
-    },
-  ];
-}
-
-function firstBootPanelHtml() {
-  const steps = firstBootSteps();
-  const done = steps.filter((step) => step.done).length;
-  return `
-    <div class="first-boot-panel">
-      <div class="first-boot-head">
-        <div class="first-boot-title"><span class="first-boot-icon">${icon("check")}</span><div><strong>First-boot checklist</strong><span>Get from a new VM to a MacRunner SSH login.</span></div></div>
-        <span class="first-boot-count">${done} of ${steps.length} done</span>
-      </div>
-      <ol class="first-boot-steps">
-        ${steps.map((step, index) => `
-          <li class="first-boot-step ${step.done ? "is-done" : ""}">
-            <span class="first-boot-mark" role="img" aria-label="${step.done ? "Done" : `Step ${index + 1} not done`}">${step.done ? icon("check") : index + 1}</span>
-            <div class="first-boot-main"><strong>${esc(step.title)}</strong><span>${esc(step.detail)}</span></div>
-            ${step.action ? `<div class="first-boot-action">${step.action}</div>` : ""}
-          </li>`).join("")}
-      </ol>
-    </div>`;
-}
-
-function firstBootSignature() {
-  const runtime = state.overview?.runtime || {};
-  const setup = state.vmSetup;
-  return JSON.stringify([
-    setup?.ready, setup?.status, setupIsActive(setup), runtime.vm?.setup_ready, runtime.vm?.running, runtime.online,
-    state.sshKey?.exists, isBusy("create-ssh-key"), isBusy("start-vm"), isBusy("start-setup"), backupOpBusy(),
-  ]);
-}
-
-function syncFirstBootPanel(force = false) {
-  const host = document.getElementById("first-boot-host");
-  if (!host) return;
-  const sig = firstBootSignature();
-  if (!force && host.dataset.sig === sig) return;
-  host.dataset.sig = sig;
-  host.innerHTML = firstBootPanelHtml();
-}
-
-function syncRuntimeHelperUi(force = false) {
-  syncSshKeyPanel(force);
-  syncFirstBootPanel(force);
-}
-
-async function loadSshKey() {
-  try {
-    state.sshKey = await api("/api/runtime/ssh-key");
-  } catch {
-    if (!state.sshKey) state.sshKey = { exists: false, key_path: "", public_key: "", saved: false };
-  }
-  syncSshKeyPanel(true);
-  syncFirstBootPanel(true);
-}
-
-async function createSshKey() {
-  if (isBusy("create-ssh-key")) return;
-  setBusy("create-ssh-key", true);
-  syncSshKeyPanel(true);
-  syncFirstBootPanel(true);
-  try {
-    const data = await api("/api/runtime/ssh-key", { method: "POST", json: {} });
-    state.sshKey = { ...(state.sshKey || {}), ...data, exists: true, saved: true };
-    if (state.settings?.runtime?.ssh) state.settings.runtime.ssh.key_path = data.key_path || "";
-    const field = document.getElementById("f-ssh-key");
-    if (field) field.value = data.key_path || "";
-    syncSshKeyPanel(true);
-    syncFirstBootPanel(true);
-    refreshRuntimeLivePanel(true);
-    toast(data.created ? "SSH key created and saved in Runtime settings." : "Existing MacRunner SSH key saved in Runtime settings.", "success", 5000);
-    loadDoctor({ refresh: true, quiet: true });
-  } catch (error) {
-    showError(error, "MacRunner could not create the SSH key.");
-  } finally {
-    setBusy("create-ssh-key", false);
-    syncSshKeyPanel(true);
-    syncFirstBootPanel(true);
-  }
-}
-
-async function copySshKey() {
-  const text = state.sshKey?.public_key || "";
-  if (!text) {
-    toast("Create an SSH key first.", "warn");
-    return;
-  }
-  const ok = await copyText(text);
-  toast(ok ? "Public key copied. Add it to ~/.ssh/authorized_keys on the Mac." : "Copy failed. Select the public key and copy it manually.", ok ? "success" : "warn", 5000);
-}
-
-function runtimeFormHtml() {
-  const rt = state.settings?.runtime;
-  if (!rt) return `<div class="card form-card"><div class="doctor-loading"><span class="spinner"></span>Loading runtime settings…</div></div>`;
-  const mode = state.formMode || rt.mode;
-  const ssh = rt.ssh;
-  const remote = rt.remote_vnc;
-  const q = rt.qemu;
-  const remoteHidden = mode !== "remote";
-  const qemuHidden = mode !== "qemu";
-  return `
-    <form id="runtime-form" novalidate autocomplete="off">
-      <fieldset class="mode-picker">
-        <legend>Where macOS runs</legend>
-        <label class="mode-option">
-          <input type="radio" name="runtime-mode" value="qemu" ${mode === "qemu" ? "checked" : ""}>
-          <span class="mode-card">
-            <span class="mode-icon">${icon("desktop")}</span>
-            <span class="mode-copy"><strong>On this PC · macOS VM <em class="mode-tag">Recommended</em></strong><span>QEMU runs macOS locally. Prepare macOS VM sets up the boot files, recovery image, disk, and OSK.</span></span>
-            <span class="mode-radio" aria-hidden="true"></span>
-          </span>
-        </label>
-        <label class="mode-option">
-          <input type="radio" name="runtime-mode" value="remote" ${mode === "remote" ? "checked" : ""}>
-          <span class="mode-card">
-            <span class="mode-icon">${icon("globe")}</span>
-            <span class="mode-copy"><strong>Remote Mac <em class="mode-tag">Optional</em></strong><span>Use a real Mac or an existing macOS VM over SSH and VNC as a second option.</span></span>
-            <span class="mode-radio" aria-hidden="true"></span>
-          </span>
-        </label>
-      </fieldset>
-
-      <div class="form-stack">
-        <section class="form-card" data-mode-panel="remote" ${remoteHidden ? "hidden" : ""}>
-          <div class="form-card-head">
-            <h2>Remote Mac connection</h2>
-            <p>MacRunner uses SSH to copy and launch apps. The screen uses VNC (Screen Sharing on macOS).</p>
-          </div>
-          <div class="field-grid">
-            ${runtimeField({ id: "f-remote-host", label: "Mac host name or IP", value: ssh.host, placeholder: "192.168.1.40 or mac-studio.local", hint: "Use a hostname or IPv4 address reachable from this PC on your LAN or VPN." })}
-            ${runtimeField({ id: "f-remote-port", label: "SSH port", value: ssh.port, type: "number", min: 1, max: 65535, placeholder: "22" })}
-            ${runtimeField({ id: "f-vnc-host", label: "VNC host", value: remote.host, optional: true, placeholder: "Same as Mac host", hint: "Leave empty to use the Mac host above." })}
-            ${runtimeField({ id: "f-vnc-port", label: "VNC port", value: remote.port, type: "number", min: 1, max: 65535, placeholder: "5900", hint: "macOS Screen Sharing listens on port 5900 by default." })}
-          </div>
-        </section>
-
-        <section class="form-card" data-mode-panel="qemu" ${qemuHidden ? "hidden" : ""}>
-          <div class="form-card-head">
-            <h2>Managed macOS VM</h2>
-            <p><strong>Prepare macOS VM</strong> fills in every boot file automatically. Change memory, CPU cores, ports, and the Apple OSK here. Manual boot file paths are available under Boot files and paths.</p>
-          </div>
-          <div class="field-grid">
-            ${runtimeSelect({ id: "f-accelerator", label: "Accelerator", value: q.accelerator, options: [["whpx", "WHPX · Windows Hypervisor Platform"], ["kvm", "KVM · Linux"], ["hvf", "HVF · macOS host"], ["tcg", "TCG · software emulation (slow)"]], hint: "Use WHPX on Windows. Turn on Windows Hypervisor Platform in Windows Features first." })}
-            ${runtimeField({ id: "f-memory", label: "Memory (MB)", value: q.memory_mb, type: "number", min: 2048, max: 262144, step: 512, hint: "8192 MB is a good start for macOS." })}
-            ${runtimeField({ id: "f-cores", label: "CPU cores", value: q.cpu_cores, type: "number", min: 1, max: 64, step: 1, hint: "Leave at least two cores for Windows." })}
-            ${runtimeField({ id: "f-qemu-ssh-port", label: "VM SSH port", value: q.ssh_port, type: "number", min: 1, max: 65535, hint: "Forwarded from 127.0.0.1 on this PC to port 22 in macOS." })}
-            ${runtimeField({ id: "f-qemu-vnc-port", label: "VM VNC port", value: q.vnc_port, type: "number", min: 5900, max: 5999, hint: "Must be between 5900 and 5999. The built-in display connects here." })}
-            ${runtimeField({ id: "f-qmp-port", label: "QMP control port", value: q.qmp_port, type: "number", min: 1, max: 65535, hint: "Local control socket so MacRunner can stop QEMU cleanly." })}
-            <div class="field span-2">
-              <label for="f-osk">Apple OSK <span class="optional">${q.osk_configured ? "saved" : "set by Prepare macOS VM"}</span></label>
-              <input class="input mono" id="f-osk" type="password" value="" placeholder="${q.osk_configured ? "Saved — leave blank to keep it" : "Prepare macOS VM sets a default Apple OSK"}" autocomplete="off">
-              <span class="hint">Prepare macOS VM configures a default Apple OSK automatically. You can replace it with the OSK from an Apple Mac that you own. It is stored only in your local MacRunner config and always hidden in command previews and logs.</span>
-              ${q.osk_configured ? `<label class="checkbox-field"><input type="checkbox" id="f-clear-osk"> Remove the saved OSK</label>` : ""}
-            </div>
-          </div>
-          <details class="advanced">
-            <summary>Boot files and paths</summary>
-            <div class="advanced-body field-grid">
-              ${runtimeField({ id: "f-qemu-dir", label: "QEMU folder", value: q.qemu_dir, optional: true, mono: true, placeholder: "C:\\Program Files\\qemu", hint: "Leave empty to search PATH and the default QEMU folder. You can also enter the full path to qemu-system-x86_64.exe.", span2: true })}
-              ${runtimeSelect({ id: "f-disk-format", label: "Disk format", value: q.disk_format, options: [["qcow2", "qcow2 · QEMU disk image"], ["raw", "raw · raw disk image"]], hint: "Use qcow2 for a disk created with qemu-img, or raw for a raw image." })}
-              ${runtimeField({ id: "f-disk", label: "macOS disk image", value: q.disk_image, mono: true, placeholder: "D:\\VMs\\macOS\\macos.qcow2", span2: true, hint: "The disk that holds your macOS installation." })}
-              ${runtimeField({ id: "f-opencore", label: "OpenCore image", value: q.opencore_image, optional: true, mono: true, placeholder: "D:\\VMs\\macOS\\OpenCore.img", span2: true, hint: "The OpenCore boot disk built by Prepare macOS VM." })}
-              ${runtimeField({ id: "f-ovmf-code", label: "OVMF code file", value: q.ovmf_code, optional: true, mono: true, placeholder: "D:\\VMs\\macOS\\OVMF_CODE.fd" })}
-              ${runtimeField({ id: "f-ovmf-vars", label: "OVMF vars file", value: q.ovmf_vars, optional: true, mono: true, placeholder: "D:\\VMs\\macOS\\OVMF_VARS.fd" })}
-              ${runtimeField({ id: "f-installer", label: "macOS recovery image", value: q.installer_image || "", optional: true, mono: true, placeholder: "C:\\Users\\you\\AppData\\Local\\MacRunner\\vm\\BaseSystem.img", span2: true, hint: "The BaseSystem.img installer attached to the VM. Prepare macOS VM downloads and converts it from Apple's recovery server." })}
-            </div>
-          </details>
-          <details class="advanced">
-            <summary>CPU model and extra QEMU arguments</summary>
-            <div class="advanced-body field-grid">
-              ${runtimeField({ id: "f-cpu-model", label: "CPU model", value: q.cpu_model, mono: true, span2: true, hint: "QEMU -cpu value. The default Skylake-Client profile supports AVX2 for macOS Sonoma and newer on WHPX." })}
-              <div class="field span-2">
-                <label for="f-extra-args">Extra QEMU arguments</label>
-                <textarea class="input mono" id="f-extra-args" rows="3" placeholder="-device virtio-serial-pci">${esc(q.extra_args || "")}</textarea>
-                <span class="hint">Appended to the end of the QEMU command. On Windows, wrap paths with spaces in double quotes.</span>
-              </div>
-            </div>
-          </details>
-        </section>
-
-        <section class="form-card">
-          <div class="form-card-head">
-            <h2>Mac login (SSH)</h2>
-            <p>Use the macOS account MacRunner should control. In Managed VM mode this is the account inside the VM; in Remote Mac mode it is your account on that Mac.</p>
-          </div>
-          <div class="field-grid">
-            ${runtimeField({ id: "f-ssh-user", label: "SSH user name", value: ssh.user, placeholder: "macrunner", hint: "The short user name shown in macOS Settings → Users & Groups." })}
-            ${runtimeField({ id: "f-ssh-key", label: "Private key file", value: ssh.key_path, mono: true, placeholder: "C:\\Users\\you\\.ssh\\macrunner_ed25519", hint: "Leave empty to use your SSH agent or default key. The key stays on this PC." })}
-          </div>
-          <div id="ssh-key-host" class="ssh-key-host">${sshKeyPanelHtml()}</div>
-          <details class="advanced">
-            <summary>SSH key command line (manual)</summary>
-            <div class="advanced-body">
-              <pre class="code-block">ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\macrunner_ed25519"
-type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre>
-              <p class="field hint" style="margin-top:8px">Add the public key line to <code>~/.ssh/authorized_keys</code> on the Mac. Full steps are in the <a class="text-link" href="#/guide">setup guide</a>.</p>
-            </div>
-          </details>
-        </section>
-
-        <div id="first-boot-host" class="first-boot-host"${mode !== "qemu" ? " hidden" : ""}>${firstBootPanelHtml()}</div>
-
-        <div class="form-error" id="runtime-form-error" role="alert" hidden></div>
-        <div class="form-footer">
-          <button class="btn btn-primary" type="submit" id="save-settings-btn" ${isBusy("save-settings") ? "disabled" : ""}>${isBusy("save-settings") ? `<span class="spinner"></span>Saving…` : `${icon("check")}Save changes`}</button>
-          <button class="btn btn-ghost" type="button" id="test-runtime-btn" data-action="test-runtime" ${isBusy("test-runtime") ? "disabled" : ""}>${isBusy("test-runtime") ? `<span class="spinner"></span>Testing…` : `${icon("plug")}Test connection`}</button>
-          <span class="dirty-note ${state.settingsDirty ? "is-visible" : ""}" id="runtime-dirty-note"><span class="dot"></span>Unsaved changes</span>
-        </div>
-      </div>
-    </form>`;
-}
-
-function refreshRuntimeLivePanel(force = false) {
-  const host = document.getElementById("runtime-live-panel");
-  if (host) {
-    const sig = runtimeCardSignature();
-    if (force || host.dataset.sig !== sig) {
-      host.dataset.sig = sig;
-      host.innerHTML = runtimeCardInner();
-    }
-  }
-  syncRuntimeHelperUi();
-  syncDiagnosticsButtons();
-  refreshBackupsDom();
-}
-
-function doctorFullHtml() {
-  if (state.doctorLoading && !state.doctor) {
-    return `<div class="doctor-loading"><span class="spinner"></span>Running readiness checks…</div>`;
-  }
-  if (!state.doctor) {
-    return `<div class="doctor-loading"><span>No checks have run yet.</span><button class="btn btn-ghost btn-sm" type="button" data-action="refresh-doctor">Run checks</button></div>`;
-  }
-  return `<div class="check-list doctor-list-full">${state.doctor.checks.map((check) => renderCheckRow(check)).join("")}</div>`;
-}
-
-function refreshDoctorDom() {
-  const full = document.getElementById("doctor-full");
-  if (full) full.innerHTML = doctorFullHtml();
-  const summary = document.getElementById("runtime-doctor-summary");
-  if (summary) summary.innerHTML = doctorSummaryHtml(state.doctor);
-  refreshOverviewChecks();
-  syncDoctorButtons();
-}
-
-function runtimePageHtml() {
-  return `
-    <section class="page-head compact">
-      <div>
-        <h1>Runtime</h1>
-        <p class="lede">Choose where macOS runs. MacRunner copies apps there, opens them, and brings that Mac's screen back to this PC.</p>
-      </div>
-      <div class="head-actions">
-        <button class="btn btn-ghost btn-lg" type="button" data-action="copy-diagnostics">${icon("file")}Copy diagnostics</button>
-        <a class="btn btn-ghost btn-lg" href="#/guide">${icon("guide")}Setup guide</a>
-      </div>
-    </section>
-    <div class="runtime-layout">
-      <div class="runtime-main-col">
-        <div id="runtime-setup-host"></div>
-        <div id="runtime-backups-host"></div>
-        <div id="runtime-form-host">${runtimeFormHtml()}</div>
-      </div>
-      <aside class="runtime-side" aria-label="Runtime status">
-        <div class="live-card" id="runtime-live-panel"></div>
-        <div class="code-card">
-          <div class="code-head"><h3>QEMU command preview</h3><span class="code-sub">OSK hidden</span><button class="btn btn-icon btn-sm" type="button" data-action="copy-command" aria-label="Copy QEMU command" title="Copy command">${icon("copy")}</button></div>
-          <pre class="code-block" id="command-preview"></pre>
-        </div>
-        <div class="code-card">
-          <div class="code-head"><h3>VM log</h3><span class="code-sub">Last 80 lines</span><button class="btn btn-icon btn-sm" type="button" data-action="refresh-log" aria-label="Refresh VM log" title="Refresh log">${icon("refresh")}</button></div>
-          <pre class="code-block is-log" id="qemu-log"></pre>
-        </div>
-      </aside>
-    </div>
-    <section class="section doctor-section">
-      <div class="section-head">
-        <div><h2>Readiness checks</h2><p class="section-sub">Tools, boot files, SSH login, and screen sharing in one place.</p></div>
-        <div class="head-actions"><span class="doctor-summary" id="runtime-doctor-summary">${doctorSummaryHtml(state.doctor)}</span><button class="btn btn-ghost btn-sm" type="button" data-action="refresh-doctor" data-doctor-button ${state.doctorLoading ? "disabled" : ""}>${state.doctorLoading ? `<span class="spinner"></span>Checking…` : `${icon("refresh")}Check again`}</button></div>
-      </div>
-      <div id="doctor-full">${doctorFullHtml()}</div>
-    </section>`;
 }
 
 /* ---------- Setup guide ---------- */
@@ -2052,10 +1626,10 @@ function guidePageHtml() {
         <h2>Local macOS VM (automatic)</h2>
         <p class="guide-lead">Best if you do not own a second Mac. Click Prepare macOS VM once. MacRunner gets every file, builds the boot disk, creates the macOS disk, and sets the Apple OSK. Then pick the macOS installer in the OpenCore boot menu and install macOS from the Recovery screen inside the display panel.</p>
         <ol class="guide-list">
-          <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. 7-Zip is needed to unpack QEMU; the MacRunner installer adds it when Internet access is available, or install it from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
+          <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. If 7-Zip is missing, MacRunner downloads a checked copy automatically during VM setup. You can also install 7-Zip from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
           <li><strong>Click Prepare macOS VM.</strong> In <a class="text-link" href="#/runtime">Runtime</a>, choose macOS Sonoma (recommended), Sequoia, or Tahoe, and the disk size. MacRunner downloads QEMU for Windows, OpenCore 1.0.8 with Lilu, VirtualSMC, and WhateverGreen, and Apple's recovery image (about 1 GB in total), builds the OpenCore boot disk, converts the recovery image, creates a qcow2 disk, and configures a working Apple OSK. You can close the window while it runs. Or run <code>macrunner vm setup</code> in a terminal.</li>
           <li><strong>Start the VM and connect the display.</strong> Click Start VM, then Connect display. The OpenCore boot menu appears in the display; choose the macOS installer entry. When macOS Recovery opens, use <strong>Disk Utility</strong> to erase the empty QEMU HARDDISK (the largest internal disk, about 80 GB) as APFS with GUID Partition Map, close Disk Utility, and choose <strong>Reinstall macOS</strong>. Pick the disk and wait for the installation, then create your macOS user in the assistant.</li>
-          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. In MacRunner, open Runtime → Mac login, click Create SSH key, and copy the public key line to <code>~/.ssh/authorized_keys</code> for your macOS user. The First-boot checklist tracks the four steps.</li>
+          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. The <strong>First-boot guide</strong> on Runtime tracks five live steps and opens the current step: VM files ready, VM running, Display ready, SSH key ready, and SSH online. Click Create SSH key, then copy the command in the SSH online step and run it in Terminal inside macOS to add the public key to <code>~/.ssh/authorized_keys</code>.</li>
           <li><strong>Connect MacRunner to macOS.</strong> In Runtime → Mac login, enter the same macOS user name (default <code>macrunner</code>) and your private key path. Save changes and click Test connection. Then install an app and press Launch.</li>
         </ol>
         <pre>Server:     ${esc(window.location.origin || "http://127.0.0.1:3847")}
@@ -2094,7 +1668,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         <h3>On the Mac</h3>
         <p>A small POSIX shell script mounts the original DMG with <code>hdiutil</code>, copies the app with <code>ditto</code>, removes the quarantine flag, and opens the app. ZIP and .app installs are uploaded as tar archives. The Mac's user account owns the app and its data.</p>
         <h3>Privacy and safety</h3>
-        <p>MacRunner listens on <code>127.0.0.1</code> by default. SSH keys stay on this PC and are used only with <code>ssh</code> and <code>scp</code>. The VNC WebSocket bridge connects only to the Mac target configured in Runtime settings. Nothing is uploaded anywhere else.</p>
+        <p>MacRunner listens on <code>127.0.0.1</code> by default, accepts only local host names, and needs a random access key for each run. Non-local binding requires <code>--allow-remote</code>. SSH keys stay on this PC and are used only with <code>ssh</code> and <code>scp</code>. The VNC WebSocket bridge connects only to the Mac target configured in Runtime settings. Nothing is uploaded anywhere else.</p>
       </article>
 
       <article class="prose-card">
@@ -2108,7 +1682,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
           <li><strong>DMG with an .app bundle</strong> is best. The original DMG is kept and installed on the Mac, preserving signatures, icons, and symbolic links.</li>
           <li><strong>ZIP with an .app bundle</strong> works for simple apps. Symbolic links may not survive extraction on Windows; the original DMG is safer for complex apps.</li>
           <li><strong>.app folders</strong> can be uploaded from this PC. Executable bits are restored from Mach-O headers during upload, but browser folder uploads cannot carry every macOS metadata detail.</li>
-          <li><strong>DMGs that contain only a .pkg installer</strong> are not supported. Use the app's DMG or ZIP build instead.</li>
+          <li><strong>DMGs that contain only a .pkg installer</strong> show a guided path. Use a ZIP or .app build, or copy the DMG to the Mac, run the .pkg inside macOS, then add the installed .app folder here.</li>
         </ul>
       </article>
     </section>
@@ -2126,7 +1700,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         <div class="cmd-row"><code>macrunner doctor</code><span>Check 7-Zip, OpenSSH, QEMU, VM setup, SSH, and VNC.</span></div>
         <div class="cmd-row"><code>macrunner vm setup</code><span>Download QEMU, OpenCore, and the recovery image, create the disk, and set up the OSK. Options: --macos sonoma|sequoia|tahoe, --disk-gb 80, --force.</span></div>
         <div class="cmd-row"><code>macrunner vm setup-status</code><span>Show each VM setup step and whether the VM is ready to start.</span></div>
-        <div class="cmd-row"><code>macrunner vm start</code><span>Start the prepared QEMU VM (also: stop, status, logs, command).</span></div>
+        <div class="cmd-row"><code>macrunner vm start</code><span>Start the prepared QEMU VM (also: stop, status, logs, command). Stop asks macOS to shut down cleanly first.</span></div>
         <div class="cmd-row"><code>macrunner runtime test</code><span>Test the connection to the configured Mac or VM.</span></div>
       </article>
 
@@ -2150,7 +1724,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         </details>
         <details>
           <summary>Prepare macOS VM failed or stopped</summary>
-          <p>Open Runtime and click Prepare macOS VM again. Finished downloads are reused. If 7-Zip is missing, install it from 7-zip.org. If Apple's recovery server does not answer, wait a few minutes and try again. Keep at least 6 GB free on the drive that holds your MacRunner data folder.</p>
+          <p>Open Runtime and click Prepare macOS VM again. Finished downloads are reused. If 7-Zip is missing, setup downloads a checked copy automatically. If that download fails, check your Internet connection and try again. If Apple's recovery server does not answer, wait a few minutes and try again. Keep at least 6 GB free on the drive that holds your MacRunner data folder.</p>
         </details>
         <details>
           <summary>The VM starts and then closes</summary>
@@ -2158,7 +1732,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
         </details>
         <details>
           <summary>7-Zip was not found</summary>
-          <p>Install 7-Zip from 7-zip.org. MacRunner needs it to read DMG files and to unpack QEMU. MacRunner looks in PATH and the default Program Files folder. For a custom location, set the <code>MACRUNNER_7Z</code> environment variable to the full path of <code>7z.exe</code>, then reopen MacRunner.</p>
+          <p>VM setup downloads a checked copy of 7-Zip (SHA-256 checked) into the MacRunner tools folder if 7-Zip is missing. You can also install 7-Zip yourself. MacRunner looks in PATH, the default Program Files folder, and its tools folder. For a custom location, set the <code>MACRUNNER_7Z</code> environment variable to the full path of <code>7z.exe</code>, then reopen MacRunner.</p>
         </details>
       </article>
     </section>`;
@@ -2203,19 +1777,31 @@ function renderRoute({ preserveFocus = false } = {}) {
   page.classList.add("page");
   if (state.route === "overview") {
     page.innerHTML = overviewHtml();
-    state.stageSig = "";
     refreshRuntimeCard();
     syncStage(true);
     refreshOverviewChecks();
   } else if (state.route === "library") {
     page.innerHTML = libraryPageHtml();
+    refreshInstallQueueDom(true);
+    loadInstallQueue({ silent: true });
   } else if (state.route === "runtime") {
     page.innerHTML = runtimePageHtml();
     refreshRuntimeSetupCard(true);
+    readiness.refreshPreflightDom(true);
+    refreshInstallQueueDom(true);
     refreshBackupsDom(true);
+    refreshDiskDom(true);
+    refreshTransferDom(true);
+    refreshStorageDom(true);
+    refreshBundlePreviewDom(true);
     refreshRuntimeLivePanel(true);
+    readiness.loadPreflight({ silent: true });
+    loadInstallQueue({ silent: true });
     loadSshKey();
     loadBackups({ silent: true });
+    loadDisk({ silent: true });
+    loadStorage({ silent: true });
+    loadBundlePreview({ silent: true });
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -2234,9 +1820,11 @@ function syncLive() {
   if (state.route === "overview") {
     refreshRuntimeCard();
     syncStage(false);
+    readiness.refreshOverviewSummary();
     refreshOverviewChecks();
     syncAppCards(document.getElementById("overview-apps") || document);
   } else if (state.route === "library") {
+    refreshInstallQueueDom();
     syncAppCards(document.getElementById("library-grid-wrap") || document);
     const count = document.getElementById("library-count");
     if (count) {
@@ -2246,8 +1834,14 @@ function syncLive() {
     }
   } else if (state.route === "runtime") {
     refreshRuntimeSetupCard(false);
+    readiness.refreshPreflightDom();
+    refreshInstallQueueDom();
     refreshRuntimeLivePanel(false);
     refreshBackupsDom();
+    refreshDiskDom();
+    refreshTransferDom();
+    refreshStorageDom();
+    refreshBundlePreviewDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -2282,6 +1876,7 @@ async function refreshOverview({ refresh = false, silent = false } = {}) {
     state.overview = data;
     state.bootError = null;
     state.pollFailures = 0;
+    readiness.refreshOverviewSummary();
     if (state.route === "runtime") refreshRuntimeLivePanel(false);
     return data;
   } catch (error) {
@@ -2339,337 +1934,6 @@ async function loadVmLogs() {
   }
   const current = document.getElementById("qemu-log");
   if (current) current.textContent = state.qemuLog || "No VM log output yet. Start the VM and its output appears here.";
-}
-
-/* ---------- VNC display ---------- */
-
-function cleanupVNC() {
-  const rfb = state.vnc.rfb;
-  state.vnc.rfb = null;
-  state.vnc.status = "idle";
-  if (rfb) {
-    try { rfb.disconnect(); } catch { /* already gone */ }
-  }
-}
-
-async function disconnectVNC({ silent = false } = {}) {
-  const wasActive = state.vnc.status !== "idle" || Boolean(state.vnc.rfb);
-  cleanupVNC();
-  syncStage(true);
-  refreshRuntimeCard();
-  refreshRuntimeLivePanel(true);
-  if (wasActive && !silent) toast("Display disconnected.", "info", 2500);
-}
-
-async function connectVNC() {
-  if (state.vnc.status !== "idle") return;
-  let display;
-  try {
-    display = await api("/api/display");
-  } catch (error) {
-    showError(error, "Could not check the display.");
-    return;
-  }
-  if (!display.ready) {
-    toast(display.reason || "The Mac display is not ready yet.", "warn");
-    await refreshOverview({ silent: true });
-    syncLive();
-    return;
-  }
-  if (state.route !== "overview" || !document.getElementById("stage-body")) return;
-  state.vnc.status = "connecting";
-  state.vnc.rfb = null;
-  syncStage(true);
-  const target = document.getElementById("vnc-target");
-  if (!target) {
-    cleanupVNC();
-    syncStage(true);
-    return;
-  }
-  const wsScheme = window.location.protocol === "https:" ? "wss" : "ws";
-  const wsUrl = `${wsScheme}://${window.location.host}${display.ws_path || "/ws/vnc"}`;
-  let rfb;
-  try {
-    rfb = new RFB(target, wsUrl, { shared: true, wsProtocols: ["binary"] });
-  } catch (error) {
-    cleanupVNC();
-    syncStage(true);
-    showError(error, "The display could not start.");
-    return;
-  }
-  state.vnc.rfb = rfb;
-  rfb.scaleViewport = true;
-  rfb.resizeSession = false;
-  rfb.clipViewport = false;
-  rfb.focusOnClick = true;
-  rfb.background = "#071321";
-  let connectedOnce = false;
-  rfb.addEventListener("connect", () => {
-    if (state.vnc.rfb !== rfb) return;
-    connectedOnce = true;
-    state.vnc.status = "connected";
-    updateVncOverlay();
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    const canvasTarget = document.getElementById("vnc-target");
-    if (canvasTarget) canvasTarget.focus?.({ preventScroll: true });
-  });
-  rfb.addEventListener("disconnect", (event) => {
-    if (state.vnc.rfb !== rfb) return;
-    const clean = Boolean(event.detail?.clean);
-    cleanupVNC();
-    syncStage(true);
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    if (!clean && connectedOnce) {
-      toast("The Mac display disconnected. Check that the Mac is still on and screen sharing is enabled.", "warn");
-    } else if (!clean && !connectedOnce) {
-      toast("Could not open the Mac display. Check the connection in Runtime and try again.", "error");
-    }
-    refreshOverview({ silent: true });
-  });
-  rfb.addEventListener("credentialsrequired", async () => {
-    if (state.vnc.rfb !== rfb) return;
-    const password = await askPassword();
-    if (state.vnc.rfb !== rfb) return;
-    if (password === null) {
-      try { rfb.disconnect(); } catch { /* ignore */ }
-    } else {
-      rfb.sendCredentials({ password });
-    }
-  });
-  rfb.addEventListener("securityfailure", (event) => {
-    const reason = event.detail?.reason ? `: ${event.detail.reason}` : ".";
-    toast(`VNC security check failed${reason}`, "error");
-  });
-}
-
-async function toggleVncFullscreen() {
-  const card = document.getElementById("stage-card");
-  try {
-    if (!document.fullscreenElement) {
-      await (card || document.documentElement).requestFullscreen?.();
-    } else {
-      await document.exitFullscreen?.();
-    }
-  } catch {
-    toast("Fullscreen is not available in this browser.", "warn");
-  }
-}
-
-/* ---------- Runtime actions ---------- */
-
-function showFormError(message) {
-  const node = document.getElementById("runtime-form-error");
-  if (!node) {
-    toast(message, "error");
-    return;
-  }
-  node.hidden = false;
-  node.innerHTML = `${icon("alert")}<span></span>`;
-  node.querySelector("span").textContent = message;
-}
-
-function clearFormError() {
-  const node = document.getElementById("runtime-form-error");
-  if (node) node.hidden = true;
-}
-
-function syncRuntimeFormButtons() {
-  const saveBtn = document.getElementById("save-settings-btn");
-  if (saveBtn) {
-    const busy = isBusy("save-settings");
-    saveBtn.disabled = busy;
-    saveBtn.innerHTML = busy ? `<span class="spinner"></span>Saving…` : `${icon("check")}Save changes`;
-  }
-  const testBtn = document.getElementById("test-runtime-btn");
-  if (testBtn) {
-    const busy = isBusy("test-runtime");
-    testBtn.disabled = busy;
-    testBtn.innerHTML = busy ? `<span class="spinner"></span>Testing…` : `${icon("plug")}Test connection`;
-  }
-  updateDirtyNote();
-}
-
-function collectRuntimeForm() {
-  const val = (id) => {
-    const node = document.getElementById(id);
-    return node ? String(node.value ?? "") : "";
-  };
-  const mode = document.querySelector('input[name="runtime-mode"]:checked')?.value || state.formMode || "qemu";
-  return {
-    clear_osk: Boolean(document.getElementById("f-clear-osk")?.checked),
-    runtime: {
-      mode,
-      ssh: {
-        host: val("f-remote-host").trim(),
-        port: val("f-remote-port"),
-        user: val("f-ssh-user").trim(),
-        key_path: val("f-ssh-key").trim(),
-      },
-      remote_vnc: {
-        host: val("f-vnc-host").trim(),
-        port: val("f-vnc-port"),
-      },
-      qemu: {
-        qemu_dir: val("f-qemu-dir").trim(),
-        accelerator: val("f-accelerator"),
-        disk_image: val("f-disk").trim(),
-        disk_format: val("f-disk-format"),
-        opencore_image: val("f-opencore").trim(),
-        ovmf_code: val("f-ovmf-code").trim(),
-        ovmf_vars: val("f-ovmf-vars").trim(),
-        installer_image: val("f-installer").trim(),
-        osk: val("f-osk").trim(),
-        memory_mb: val("f-memory"),
-        cpu_cores: val("f-cores"),
-        cpu_model: val("f-cpu-model").trim(),
-        vnc_port: val("f-qemu-vnc-port"),
-        ssh_port: val("f-qemu-ssh-port"),
-        qmp_port: val("f-qmp-port"),
-        extra_args: val("f-extra-args").trim(),
-      },
-    },
-  };
-}
-
-async function saveRuntimeSettings({ silent = false, rerender = false } = {}) {
-  const form = document.getElementById("runtime-form");
-  if (!form) return true;
-  clearFormError();
-  setBusy("save-settings", true);
-  syncRuntimeFormButtons();
-  let saved = false;
-  try {
-    const data = await api("/api/settings", { method: "PUT", json: collectRuntimeForm() });
-    state.settings = data;
-    state.settingsDirty = false;
-    state.formMode = data.runtime.mode;
-    saved = true;
-    await refreshOverview({ refresh: true, silent: true });
-    loadVmSetup({ silent: true });
-    if (rerender && state.route === "runtime") {
-      renderRoute({ preserveFocus: true });
-    }
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    syncStage(false);
-    if (!silent) toast("Runtime settings saved.", "success");
-    loadCommandPreview();
-    if (!silent) loadDoctor({ quiet: true });
-  } catch (error) {
-    showFormError(error.message || "The settings could not be saved.");
-    toast(error.message || "The settings could not be saved.", "error");
-  } finally {
-    setBusy("save-settings", false);
-    syncRuntimeFormButtons();
-    if (saved && silent && state.route === "runtime") refreshRuntimeLivePanel(true);
-  }
-  return saved;
-}
-
-async function handleRuntimeSubmit(event) {
-  event.preventDefault();
-  await saveRuntimeSettings({ silent: false, rerender: true });
-}
-
-function handleRuntimeModeChange(event) {
-  if (!event.target?.matches?.('input[name="runtime-mode"]')) return;
-  state.formMode = event.target.value;
-  document.querySelectorAll("[data-mode-panel]").forEach((panel) => {
-    panel.hidden = panel.dataset.modePanel !== state.formMode;
-  });
-  const firstBoot = document.getElementById("first-boot-host");
-  if (firstBoot) firstBoot.hidden = state.formMode !== "qemu";
-  state.settingsDirty = true;
-  updateDirtyNote();
-  clearFormError();
-}
-
-async function testRuntime() {
-  if (isBusy("test-runtime")) return;
-  setBusy("test-runtime", true);
-  refreshRuntimeCard();
-  refreshRuntimeLivePanel(true);
-  syncStage(false);
-  syncRuntimeFormButtons();
-  try {
-    if (state.route === "runtime" && document.getElementById("runtime-form")) {
-      const saved = await saveRuntimeSettings({ silent: true, rerender: true });
-      if (!saved) return;
-    }
-    const data = await api("/api/runtime/test", { method: "POST" });
-    if (state.overview) state.overview.runtime = data.runtime;
-    if (data.ok) {
-      const mac = data.runtime.macos || {};
-      toast(`Connected to macOS ${mac.version || ""} (${mac.arch || "Mac"}) on ${mac.hostname || "the Mac"}.`, "success");
-    } else {
-      toast(data.runtime.reason || "The Mac did not answer.", "warn", 7000);
-    }
-    await refreshOverview({ silent: true });
-    loadDoctor({ refresh: true, quiet: true });
-  } catch (error) {
-    showError(error, "The connection test failed.");
-  } finally {
-    setBusy("test-runtime", false);
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    syncStage(false);
-    syncRuntimeFormButtons();
-    if (state.route === "runtime") loadVmLogs();
-  }
-}
-
-async function startVm() {
-  if (isBusy("start-vm")) return;
-  setBusy("start-vm", true);
-  refreshRuntimeCard();
-  refreshRuntimeLivePanel(true);
-  syncStage(false);
-  try {
-    const data = await api("/api/runtime/qemu/start", { method: "POST" });
-    if (data.already_running) toast("The macOS VM is already running.", "info");
-    else toast("Starting the macOS VM. Wait for macOS to boot, then connect the display.", "success", 6500);
-    await refreshOverview({ silent: true });
-    if (state.route === "runtime") {
-      loadVmLogs();
-      loadDoctor({ refresh: true, quiet: true });
-    }
-  } catch (error) {
-    showError(error, "QEMU could not start.");
-  } finally {
-    setBusy("start-vm", false);
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    syncStage(false);
-    syncRuntimeFormButtons();
-  }
-}
-
-async function stopVm() {
-  if (isBusy("stop-vm")) return;
-  setBusy("stop-vm", true);
-  refreshRuntimeCard();
-  refreshRuntimeLivePanel(true);
-  syncStage(false);
-  try {
-    await api("/api/runtime/qemu/stop", { method: "POST" });
-    toast("The macOS VM stopped.", "success");
-    if (state.vnc.status !== "idle") await disconnectVNC({ silent: true });
-    await refreshOverview({ silent: true });
-    if (state.route === "runtime") {
-      loadVmLogs();
-      loadDoctor({ refresh: true, quiet: true });
-    }
-  } catch (error) {
-    showError(error, "QEMU could not stop.");
-  } finally {
-    setBusy("stop-vm", false);
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-    syncStage(false);
-    syncRuntimeFormButtons();
-  }
 }
 
 /* ---------- Modal framework ---------- */
@@ -2731,6 +1995,7 @@ function closeModal({ force = false } = {}) {
   const root = document.getElementById("modal-root");
   if (root) root.innerHTML = "";
   document.body.classList.remove("modal-open");
+  if (current.type === "install") clearInstallJobs();
   if (current.onClose) {
     try { current.onClose(); } catch { /* ignore */ }
   }
@@ -2762,512 +2027,9 @@ function trapModalFocus(event) {
   }
 }
 
-/* ---------- Password dialog for VNC ---------- */
+/* ---------- Shared app view refresh ---------- */
 
-function askPassword() {
-  return new Promise((resolve) => {
-    state.passwordResolve = resolve;
-    openModal(
-      modalShell({
-        title: "This Mac needs a password",
-        subtitle: "Screen Sharing on the Mac asked for a password. It is sent only to that Mac through VNC.",
-        size: "modal-xs",
-        body: `
-          <form id="password-form" class="password-field">
-            <label for="vnc-password">Screen sharing password</label>
-            <input class="input" id="vnc-password" name="password" type="password" autocomplete="off" autofocus>
-          </form>`,
-        footer: `
-          <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
-          <button class="btn btn-primary" type="submit" form="password-form">${icon("plug")}Connect</button>`,
-      }),
-      {
-        type: "password",
-        dismissible: true,
-        onClose: () => {
-          const pending = state.passwordResolve;
-          state.passwordResolve = null;
-          if (pending) pending(null);
-        },
-      }
-    );
-  });
-}
-
-function submitPasswordForm(event) {
-  event.preventDefault();
-  const input = document.getElementById("vnc-password");
-  if (!input) return;
-  const value = input.value;
-  const pending = state.passwordResolve;
-  state.passwordResolve = null;
-  closeModal({ force: true });
-  if (pending) pending(value);
-}
-
-/* ---------- App actions and dialogs ---------- */
-
-function openAppDetail(appId) {
-  const app = findApp(appId);
-  if (!app) return;
-  const compat = compatibility(app, state.overview?.runtime);
-  const busy = isBusy(`launch:${app.id}`) || isBusy(`quit:${app.id}`) || isBusy(`remove:${app.id}`);
-  const category = categoryLabel(app);
-  const version = app.version ? `v${app.version}` : "Version not declared";
-  const rows = [
-    ["Bundle ID", app.bundle_id || "Not declared"],
-    ["Version", app.version ? `${app.version}${app.build && app.build !== app.version ? ` · build ${app.build}` : ""}` : "Not declared"],
-    ["Minimum macOS", app.min_macos || "Not declared"],
-    ["CPU types", (app.architectures || []).join(", ") || "Unknown"],
-    ["Size", `${fmtBytes(app.size_bytes)} · ${app.file_count || 0} files`],
-    ["Linked libraries", app.dylib_count ? `${app.dylib_count} dylib reference${app.dylib_count === 1 ? "" : "s"}` : "None detected"],
-    ["Code signature", app.signed ? "Signature data present" : "No signature detected"],
-    ["Source", app.source_type === "dmg" ? `DMG · ${app.source_name || ""}` : app.source_type === "zip" ? `ZIP · ${app.source_name || ""}` : `App folder · ${app.source_name || ""}`],
-    ["Added", fmtDate(app.added_at)],
-    ["Last launched", app.last_launched_at ? `${fmtDate(app.last_launched_at)} · ${app.run_count || 0} launch${app.run_count === 1 ? "" : "es"}` : "Not launched yet"],
-  ];
-  const warnings = (app.warnings || []).map((warning) => `<div class="detail-warning">${esc(warning)}</div>`).join("");
-  const actionButtons = app.running
-    ? `<button class="btn btn-soft" type="button" data-action="quit" data-app-id="${esc(app.id)}" ${busy ? "disabled" : ""}>${icon("stop")}Stop app</button>`
-    : `<button class="btn btn-primary" type="button" data-action="launch" data-app-id="${esc(app.id)}" ${busy || compat.blocked ? "disabled" : ""}>${icon("play")}Launch</button>`;
-  openModal(
-    modalShell({
-      title: esc(app.name),
-      subtitle: `${esc(version)}${category ? ` · ${esc(category)}` : ""}`,
-      body: `
-        <div class="detail-hero">
-          ${appIcon(app, "app-icon-lg")}
-          <div class="detail-hero-copy">
-            <h3>${esc(app.name)}</h3>
-            <p>${esc(app.bundle_id || app.bundle_name)}</p>
-            <div class="app-tags" style="margin-top:9px">${appMetaTags(app)}</div>
-          </div>
-        </div>
-        ${compat.message ? `<div class="detail-warning ${compat.level === "error" ? "is-error" : ""}">${esc(compat.message)}</div>` : ""}
-        ${warnings}
-        <dl class="meta-list" style="margin-top:0">
-          ${rows.map(([label, value]) => `<div class="meta-row"><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}
-        </dl>`,
-      footer: `
-        <button class="btn btn-ghost btn-icon" type="button" data-action="remove" data-app-id="${esc(app.id)}" aria-label="Remove ${esc(app.name)}" title="Remove from library" ${busy ? "disabled" : ""}>${icon("trash")}</button>
-        <span style="flex:1"></span>
-        <button class="btn btn-ghost" type="button" data-action="close-modal">Close</button>
-        ${actionButtons}`,
-    }),
-    { type: "detail", dismissible: true, appId: app.id }
-  );
-}
-
-function openRemoveDialog(appId) {
-  const app = findApp(appId);
-  if (!app) return;
-  openModal(
-    modalShell({
-      title: "Remove this app?",
-      size: "modal-sm",
-      body: `
-        <p class="confirm-copy">MacRunner will remove this app from your library on this PC and delete its copy from the Mac when the Mac is online. The original DMG or ZIP file you downloaded is not touched.</p>
-        <div class="confirm-app">${appIcon(app, "app-icon-sm")}<div><strong>${esc(app.name)}</strong><span>${esc(app.bundle_id || app.bundle_name)}</span></div></div>`,
-      footer: `
-        <button class="btn btn-ghost" type="button" data-action="close-modal">Keep app</button>
-        <button class="btn btn-danger" type="button" data-action="confirm-remove" data-app-id="${esc(app.id)}" id="confirm-remove-btn">${icon("trash")}Remove app</button>`,
-    }),
-    { type: "confirm", dismissible: true, appId: app.id }
-  );
-}
-
-function refreshAfterLibraryChange() {
-  if (state.route === "overview" || state.route === "library") {
-    renderRoute({ preserveFocus: true });
-  }
-}
-
-async function launchApp(appId) {
-  const app = findApp(appId);
-  if (!app || isBusy(`launch:${appId}`) || isBusy(`quit:${appId}`)) return;
-  if (state.modal?.type === "detail" && state.modal.appId === appId) closeModal({ force: true });
-  setBusy(`launch:${appId}`, true);
-  syncAppCards();
-  refreshRuntimeCard();
-  try {
-    const result = await api(`/api/apps/${encodeURIComponent(appId)}/launch`, { method: "POST" });
-    let message = `Launch request accepted for ${app.name}.`;
-    if (result.installed_now) message += " It was copied to the Mac first.";
-    toast(message, "success", 5000);
-    if (result.compatibility?.level === "warn" && result.compatibility.message) toast(result.compatibility.message, "warn", 6000);
-    await refreshOverview({ silent: true });
-    syncLive();
-    window.setTimeout(async () => {
-      await refreshOverview({ silent: true });
-      syncLive();
-    }, 1800);
-  } catch (error) {
-    showError(error, "The app could not be launched.");
-  } finally {
-    setBusy(`launch:${appId}`, false);
-    syncAppCards();
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-  }
-}
-
-async function quitApp(appId) {
-  const app = findApp(appId);
-  if (!app || isBusy(`quit:${appId}`) || isBusy(`launch:${appId}`)) return;
-  if (state.modal?.type === "detail" && state.modal.appId === appId) closeModal({ force: true });
-  setBusy(`quit:${appId}`, true);
-  syncAppCards();
-  try {
-    await api(`/api/apps/${encodeURIComponent(appId)}/quit`, { method: "POST" });
-    toast(`Quit request sent for ${app.name}.`, "success", 3500);
-    await refreshOverview({ silent: true });
-    syncLive();
-  } catch (error) {
-    showError(error, "The app could not be stopped.");
-  } finally {
-    setBusy(`quit:${appId}`, false);
-    syncAppCards();
-    refreshRuntimeCard();
-    refreshRuntimeLivePanel(true);
-  }
-}
-
-async function confirmRemoveApp(appId) {
-  const app = findApp(appId);
-  if (!app || isBusy(`remove:${appId}`)) return;
-  setBusy(`remove:${appId}`, true);
-  const button = document.getElementById("confirm-remove-btn");
-  if (button) {
-    button.disabled = true;
-    button.innerHTML = `<span class="spinner"></span>Removing…`;
-  }
-  syncAppCards();
-  try {
-    const data = await api(`/api/apps/${encodeURIComponent(appId)}`, { method: "DELETE" });
-    setBusy(`remove:${appId}`, false);
-    closeModal({ force: true });
-    let message = `Removed ${app.name} from this PC.`;
-    if (data.remote_removed) message += " The Mac copy was removed too.";
-    toast(message, "success");
-    if (data.warning) toast(data.warning, "warn", 7000);
-    await refreshOverview({ refresh: true, silent: true });
-    refreshAfterLibraryChange();
-    syncLive();
-    loadDoctor({ quiet: true });
-  } catch (error) {
-    setBusy(`remove:${appId}`, false);
-    showError(error, "The app could not be removed.");
-    if (button) {
-      button.disabled = false;
-      button.innerHTML = `${icon("trash")}Remove app`;
-    }
-    syncAppCards();
-  }
-}
-
-/* ---------- Install queue and upload ---------- */
-
-let installRenderTimer = null;
-let dragDepth = 0;
-
-function newId() {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
-  return `job-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function makeFileJob(file) {
-  const job = {
-    id: newId(), kind: "file", name: file.name, file, size: file.size, uploaded: 0, progress: 0,
-    status: "pending", statusText: "Waiting…", error: "", app: null, warnings: [],
-  };
-  if (!/\.(dmg|zip)$/i.test(file.name)) {
-    job.status = "error";
-    job.statusText = "Not installed";
-    job.error = "Unsupported file type. Choose a .dmg or .zip file, or an .app folder.";
-  }
-  return job;
-}
-
-function makeFolderJob(entries, explicitRoot = "") {
-  const first = entries[0]?.path || "";
-  const root = explicitRoot || first.split("/")[0] || "App.app";
-  const normalized = [];
-  for (const entry of entries) {
-    let path = String(entry.path || "").replaceAll("\\", "/").replace(/^\/+/, "");
-    if (!path) continue;
-    if (!path.startsWith(`${root}/`)) path = `${root}/${path}`;
-    normalized.push({ file: entry.file, path });
-  }
-  const totalBytes = normalized.reduce((sum, item) => sum + (item.file.size || 0), 0);
-  return {
-    id: newId(), kind: "folder", name: root, rootName: root, entries: normalized, size: totalBytes, totalBytes,
-    uploaded: 0, progress: 0, status: "pending", statusText: "Waiting…", error: "", app: null, warnings: [],
-  };
-}
-
-function jobsFromFileList(files) {
-  return Array.from(files || []).map(makeFileJob);
-}
-
-function jobFromFolderList(files) {
-  const entries = Array.from(files || []).map((file) => ({
-    file,
-    path: String(file.webkitRelativePath || file.relativePath || file.name).replaceAll("\\", "/").replace(/^\/+/, ""),
-  })).filter((entry) => entry.path);
-  if (!entries.length) return null;
-  const root = entries[0].path.split("/")[0];
-  return makeFolderJob(entries, root);
-}
-
-function readEntryFile(entry) {
-  return new Promise((resolve, reject) => entry.file(resolve, reject));
-}
-
-async function readAllDirectoryEntries(reader) {
-  const all = [];
-  while (true) {
-    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-    if (!batch.length) break;
-    all.push(...batch);
-  }
-  return all;
-}
-
-async function collectDirectoryFiles(dirEntry, parentPath = "") {
-  const currentPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
-  let children = [];
-  try {
-    children = await readAllDirectoryEntries(dirEntry.createReader());
-  } catch {
-    return [];
-  }
-  const result = [];
-  for (const child of children) {
-    if (child.isFile) {
-      try {
-        const file = await readEntryFile(child);
-        result.push({ file, path: `${currentPath}/${child.name}` });
-      } catch { /* skip unreadable file */ }
-    } else if (child.isDirectory) {
-      result.push(...await collectDirectoryFiles(child, currentPath));
-    }
-  }
-  return result;
-}
-
-async function collectDropJobs(dataTransfer) {
-  const items = Array.from(dataTransfer.items || []);
-  const jobs = [];
-  const entries = items.map((item) => (typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null)).filter(Boolean);
-  if (entries.length) {
-    for (const entry of entries) {
-      if (entry.isFile) {
-        try {
-          const file = await readEntryFile(entry);
-          jobs.push(makeFileJob(file));
-        } catch { /* skip */ }
-      } else if (entry.isDirectory) {
-        const files = await collectDirectoryFiles(entry);
-        if (files.length) jobs.push(makeFolderJob(files, entry.name));
-      }
-    }
-    return jobs;
-  }
-  return jobsFromFileList(dataTransfer.files);
-}
-
-function installModalBody() {
-  const jobs = state.install.jobs;
-  if (!jobs.length) {
-    return `
-      <div class="install-drop">
-        <span class="install-drop-icon">${icon("upload", "icon-lg")}</span>
-        <strong>Drop a DMG or .app here</strong>
-        <p>Or choose files from this PC. MacRunner reads the bundle, stores it in your library, and copies it to the Mac when you press Launch.</p>
-        <div class="install-methods">
-          <button class="btn btn-primary" type="button" data-action="browse-files">${icon("file")}Choose DMG or ZIP</button>
-          <button class="btn btn-ghost" type="button" data-action="browse-folder">${icon("folder")}Choose .app folder</button>
-        </div>
-      </div>
-      <p class="install-hint">DMG files with an .app bundle install with the best fidelity. ZIP archives and .app folders also work. You can drop several files at once; they install one after another.</p>`;
-  }
-  return `<div class="job-list">${jobs.map(jobRowHtml).join("")}</div>`;
-}
-
-function installModalFooter() {
-  const jobs = state.install.jobs;
-  if (state.install.running) {
-    return `<span class="install-hint" style="margin-right:auto;text-align:left">Keep this window open while MacRunner reads and stores the app.</span><button class="btn btn-primary" type="button" disabled><span class="spinner"></span>Installing…</button>`;
-  }
-  if (!jobs.length) {
-    return `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>`;
-  }
-  const doneCount = jobs.filter((job) => job.status === "done").length;
-  return `
-    <span class="install-hint" style="margin-right:auto;text-align:left">${doneCount} of ${jobs.length} installed</span>
-    <button class="btn btn-ghost" type="button" data-action="browse-files">${icon("install")}Add another</button>
-    <button class="btn btn-primary" type="button" data-action="close-modal">Done</button>`;
-}
-
-function jobRowHtml(job) {
-  const sizeText = job.kind === "folder" ? `${fmtBytes(job.size)} · ${job.entries.length} files` : fmtBytes(job.size);
-  if (job.status === "done" && job.app) {
-    const meta = [job.app.version ? `v${job.app.version}` : "", job.app.min_macos ? `macOS ${job.app.min_macos}+` : "", (job.app.architectures || []).join(", ")].filter(Boolean).join(" · ");
-    const warning = job.warnings?.length ? `<div class="detail-warning">${esc(job.warnings[0])}${job.warnings.length > 1 ? ` (+${job.warnings.length - 1} more in Details)` : ""}</div>` : "";
-    return `
-      <div class="job-row is-done">
-        <div class="job-top"><span class="job-status-icon">${icon("check")}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
-        <div class="job-result">
-          ${appIcon(job.app, "app-icon-sm")}
-          <div class="job-result-copy"><strong>${esc(job.app.name)}</strong><span>${esc(meta || job.app.bundle_name)}</span></div>
-          <button class="btn btn-primary btn-sm" type="button" data-action="launch-from-job" data-app-id="${esc(job.app.id)}" ${state.install.running ? "disabled" : ""}>${icon("play")}Launch</button>
-        </div>
-        ${warning}
-      </div>`;
-  }
-  if (job.status === "error") {
-    return `
-      <div class="job-row is-error">
-        <div class="job-top"><span class="job-status-icon">${icon("x")}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
-        <div class="job-error">${esc(job.error || "The app could not be installed.")}</div>
-      </div>`;
-  }
-  const analyzing = job.status === "analyzing";
-  const percent = Math.round(Math.max(0, Math.min(1, job.progress || 0)) * 100);
-  const bar = analyzing
-    ? `<div class="progress is-indeterminate"><span></span></div>`
-    : `<div class="progress"><span style="width:${Math.max(job.status === "pending" ? 0 : 3, percent)}%"></span></div>`;
-  const statusIcon = job.status === "pending" ? icon("file") : `<span class="spinner"></span>`;
-  return `
-    <div class="job-row is-${esc(job.status)}">
-      <div class="job-top"><span class="job-status-icon">${statusIcon}</span><span class="job-name">${esc(job.name)}</span><span class="job-size">${esc(sizeText)}</span></div>
-      ${bar}
-      <div class="job-status">${esc(job.status === "pending" ? "Waiting…" : job.statusText || "Working…")}</div>
-    </div>`;
-}
-
-function installModalHtml() {
-  return modalShell({
-    title: "Install an app",
-    subtitle: "Add a DMG or ZIP file, or an .app folder. MacRunner reads the bundle and stores it in your library.",
-    body: installModalBody(),
-    footer: installModalFooter(),
-  });
-}
-
-function renderInstallModal() {
-  if (state.modal?.type !== "install") return;
-  const body = document.getElementById("modal-body");
-  const foot = document.getElementById("modal-foot");
-  if (!body || !foot) return;
-  const scroll = body.scrollTop;
-  body.innerHTML = installModalBody();
-  foot.innerHTML = installModalFooter();
-  body.scrollTop = scroll;
-  const closeBtn = document.querySelector("#modal-root .modal-close");
-  if (closeBtn) closeBtn.disabled = state.install.running;
-  bindAppIcons(document.getElementById("modal-root"));
-}
-
-function scheduleInstallModalUpdate() {
-  if (installRenderTimer) return;
-  installRenderTimer = window.setTimeout(() => {
-    installRenderTimer = null;
-    renderInstallModal();
-  }, 90);
-}
-
-function openInstallModal() {
-  if (state.install.running) return;
-  state.install = { jobs: [], running: false };
-  openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
-}
-
-function uploadFileChunk(sessionId, relativePath, file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : "";
-    xhr.open("PUT", `/api/install/upload/${sessionId}${query}`, true);
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(event.loaded);
-    };
-    xhr.onload = () => {
-      let data = null;
-      try { data = JSON.parse(xhr.responseText); } catch { data = null; }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(file.size);
-        resolve(data);
-      } else {
-        const error = new Error(data?.error?.message || `Upload failed (HTTP ${xhr.status}).`);
-        error.code = data?.error?.code || "upload_failed";
-        error.status = xhr.status;
-        reject(error);
-      }
-    };
-    xhr.onerror = () => reject(new Error("The upload was interrupted. Check that MacRunner is still running, then try again."));
-    xhr.onabort = () => reject(new Error("The upload was canceled."));
-    xhr.send(file);
-  });
-}
-
-async function runInstallJob(job) {
-  if (job.error) return;
-  job.status = "uploading";
-  job.statusText = "Preparing upload…";
-  job.progress = 0;
-  renderInstallModal();
-  try {
-    if (job.kind === "file") {
-      const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: job.name } });
-      job.sessionId = begin.session_id;
-      await uploadFileChunk(begin.session_id, null, job.file, (loaded) => {
-        job.uploaded = loaded;
-        job.progress = job.size ? (loaded / job.size) * 0.96 : 0.5;
-        const pct = job.size ? Math.round((loaded / job.size) * 100) : 100;
-        job.statusText = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(job.size)} · ${pct}%`;
-        scheduleInstallModalUpdate();
-      });
-    } else {
-      const begin = await api("/api/install/begin", { method: "POST", json: { kind: "folder", filename: job.rootName } });
-      job.sessionId = begin.session_id;
-      job.uploaded = 0;
-      for (let index = 0; index < job.entries.length; index += 1) {
-        const entry = job.entries[index];
-        job.statusText = `Uploading file ${index + 1} of ${job.entries.length}…`;
-        scheduleInstallModalUpdate();
-        const base = job.uploaded;
-        await uploadFileChunk(begin.session_id, entry.path, entry.file, (loaded) => {
-          const overall = base + loaded;
-          job.uploaded = overall;
-          job.progress = job.totalBytes ? Math.min(0.96, (overall / job.totalBytes) * 0.96) : 0.5;
-          job.statusText = `Uploading file ${index + 1} of ${job.entries.length} · ${fmtBytes(overall)} of ${fmtBytes(job.totalBytes)}`;
-          scheduleInstallModalUpdate();
-        });
-        job.uploaded = base + entry.file.size;
-      }
-    }
-    job.status = "analyzing";
-    job.progress = 0.98;
-    job.statusText = job.name.toLowerCase().endsWith(".dmg") ? "Reading the DMG, app metadata, and icon…" : "Reading Info.plist, CPU types, and icon…";
-    renderInstallModal();
-    const result = await api("/api/install/commit", { method: "POST", json: { session_id: job.sessionId } });
-    job.status = "done";
-    job.progress = 1;
-    job.statusText = "Installed";
-    job.app = result.app;
-    job.warnings = result.warnings || [];
-    await refreshOverview({ silent: true });
-    loadDoctor({ quiet: true });
-  } catch (error) {
-    job.status = "error";
-    job.statusText = "Not installed";
-    job.error = error.message || "The app could not be installed.";
-    job.progress = 0;
-  }
-}
-
-function refreshAppsAfterInstall() {
+function refreshAppsAfterLibraryChange() {
   updateSidebar();
   if (state.route === "library") {
     renderLibraryGrid();
@@ -3286,68 +2048,6 @@ function refreshAppsAfterInstall() {
       refreshRuntimeCard();
     }
   }
-}
-
-async function startInstallJobs(jobs) {
-  const list = (jobs || []).filter(Boolean);
-  if (!list.length) return;
-  if (state.install.running) {
-    toast("Another install is still running. Wait for it to finish, then try again.", "warn");
-    return;
-  }
-  if (state.modal?.type !== "install") {
-    state.install = { jobs: [], running: false };
-    openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
-  }
-  state.install.jobs = list;
-  state.install.running = true;
-  renderInstallModal();
-  for (const job of state.install.jobs) {
-    await runInstallJob(job);
-    renderInstallModal();
-  }
-  state.install.running = false;
-  renderInstallModal();
-  await refreshOverview({ silent: true });
-  refreshAppsAfterInstall();
-}
-
-function handleFileInputChange(event) {
-  const input = event.target;
-  const jobs = jobsFromFileList(input.files);
-  input.value = "";
-  if (!jobs.length) return;
-  startInstallJobs(jobs);
-}
-
-function handleFolderInputChange(event) {
-  const input = event.target;
-  const job = jobFromFolderList(input.files);
-  input.value = "";
-  if (!job) {
-    toast("That folder is empty. Choose an .app folder or a folder that contains one.", "warn");
-    return;
-  }
-  startInstallJobs([job]);
-}
-
-async function handleDrop(event) {
-  event.preventDefault();
-  dragDepth = 0;
-  const overlay = document.getElementById("drop-overlay");
-  if (overlay) overlay.hidden = true;
-  if (!event.dataTransfer) return;
-  let jobs = [];
-  try {
-    jobs = await collectDropJobs(event.dataTransfer);
-  } catch {
-    jobs = jobsFromFileList(event.dataTransfer.files);
-  }
-  if (!jobs.length) {
-    toast("No installable files were found in that drop. Use a DMG, ZIP, or .app folder.", "warn");
-    return;
-  }
-  startInstallJobs(jobs);
 }
 
 /* ---------- Global events ---------- */
@@ -3397,6 +2097,7 @@ async function handleDocumentClick(event) {
   const action = actionEl.dataset.action;
   const appId = actionEl.dataset.appId;
   const backupId = actionEl.dataset.backupId;
+  if (clipboard.handleAction(action, actionEl)) return;
   switch (action) {
     case "install":
       openInstallModal();
@@ -3431,6 +2132,9 @@ async function handleDocumentClick(event) {
     case "start-vm-setup":
       startVmSetupFromForm();
       break;
+    case "import-vm-files":
+      importVmFiles();
+      break;
     case "cancel-vm-setup":
       cancelVmSetup();
       break;
@@ -3439,6 +2143,12 @@ async function handleDocumentClick(event) {
       break;
     case "connect-from-setup":
       connectDisplayFromSetup();
+      break;
+    case "connect-display":
+      connectDisplayFromGuide();
+      break;
+    case "copy-first-boot":
+      copyFirstBootCommand(actionEl.dataset.commandId);
       break;
     case "test-runtime":
       testRuntime();
@@ -3451,6 +2161,43 @@ async function handleDocumentClick(event) {
       break;
     case "copy-diagnostics":
       copyDiagnostics();
+      break;
+    case "run-preflight":
+      readiness.runPreflight();
+      break;
+    case "recheck-preflight-failed":
+      readiness.recheckFailedApps();
+      break;
+    case "recheck-overview-failed":
+      readiness.recheckFailedFromOverview();
+      break;
+    case "open-overview-preflight-report":
+      event.preventDefault();
+      readiness.openOverviewPreflightReport();
+      break;
+    case "copy-preflight-report":
+      readiness.copyPreflightReport();
+      break;
+    case "copy-preflight-history":
+      readiness.copyPreflightHistory(Number(actionEl.dataset.index));
+      break;
+    case "open-preflight-allapps":
+      readiness.openPreflightAllAppsHistory(Number(actionEl.dataset.index));
+      break;
+    case "refresh-bundle-preview":
+      loadBundlePreview();
+      break;
+    case "open-support-folder":
+      openSupportFolder();
+      break;
+    case "queue-install":
+      queueInstallApp(appId);
+      break;
+    case "refresh-queue":
+      loadInstallQueue();
+      break;
+    case "remove-queue-item":
+      removeQueueItem(actionEl.dataset.itemId);
       break;
     case "create-ssh-key":
       createSshKey();
@@ -3475,6 +2222,82 @@ async function handleDocumentClick(event) {
       break;
     case "confirm-delete-backup":
       deleteBackup(backupId);
+      break;
+    case "cancel-backup":
+      cancelBackupOperation();
+      break;
+    case "cancel-install":
+      cancelInstallUpload();
+      break;
+    case "pkg-send-to-mac":
+      sendPkgToMac(actionEl.dataset.jobId);
+      break;
+    case "pkg-open-display":
+      closeModal({ force: true });
+      connectVNC();
+      toast("Run the .pkg in the display, then use Get app from Mac to add the app to your library.", "info", 7000);
+      break;
+    case "open-mac-app-picker": {
+      const returnToInstall = actionEl.dataset.returnInstall === "true";
+      const outcome = await openMacAppPicker();
+      if (returnToInstall && !outcome.blocked && !outcome.busy && !outcome.succeeded) {
+        window.setTimeout(() => {
+          if (state.modal || state.install.running) return;
+          restoreInstallModal();
+        }, 0);
+      }
+      break;
+    }
+    case "refresh-mac-apps":
+      loadMacApps({ force: true });
+      break;
+    case "return-mac-app":
+      returnMacApp();
+      break;
+    case "refresh-disk":
+      loadDisk();
+      break;
+    case "check-disk":
+      diskCheck();
+      break;
+    case "compact-disk":
+      openCompactDiskDialog();
+      break;
+    case "confirm-compact-disk":
+      compactDisk();
+      break;
+    case "resize-disk":
+      resizeDisk();
+      break;
+    case "pick-transfer-file":
+      document.getElementById("transfer-file-input")?.click();
+      break;
+    case "receive-file":
+      receiveFile();
+      break;
+    case "refresh-storage":
+      loadStorage();
+      break;
+    case "clean-storage":
+      openCleanStorageDialog();
+      break;
+    case "confirm-clean-storage":
+      cleanStorage();
+      break;
+    case "remove-active-upload":
+      removeActiveUpload(actionEl.dataset.sessionId);
+      break;
+    case "cancel-active-upload":
+      openCancelUploadDialog(actionEl.dataset.sessionId);
+      break;
+    case "confirm-cancel-upload":
+      cancelActiveUpload(actionEl.dataset.sessionId);
+      break;
+    case "cancel-all-install-jobs":
+      openCancelAllDialog();
+      break;
+    case "confirm-cancel-all-uploads":
+      cancelAllInstallJobs();
       break;
     case "refresh-log":
       loadVmLogs();
@@ -3521,6 +2344,9 @@ async function handleDocumentClick(event) {
 function handleDocumentInput(event) {
   const target = event.target;
   if (!target || !target.id) return;
+  if (clipboard.handleInput(target)) return;
+  if (handleVmSetupInput(target)) return;
+  if (handleMacAppInput(target)) return;
   if (target.id === "library-search") {
     state.library.query = target.value;
     renderLibraryGrid();
@@ -3534,6 +2360,13 @@ function handleDocumentInput(event) {
 function handleDocumentChange(event) {
   const target = event.target;
   if (!target) return;
+  if (clipboard.handleChange(target)) return;
+  if (handleMacAppChange(target)) return;
+  if (target.id === "preflight-app") {
+    readiness.selectApp(target.value || "");
+    document.getElementById("preflight-app")?.focus();
+    return;
+  }
   if (target.id === "library-sort") {
     state.library.sort = target.value;
     renderLibraryGrid();
@@ -3543,31 +2376,18 @@ function handleDocumentChange(event) {
     handleRuntimeModeChange(event);
     return;
   }
-  if (target.name === "setup-macos") {
-    ensureVmSetupForm().macos_version = target.value;
-    state.vmSetupError = "";
-    document.querySelectorAll(".setup-version").forEach((label) => {
-      const radio = label.querySelector('input[name="setup-macos"]');
-      label.classList.toggle("is-selected", Boolean(radio?.checked));
-    });
-    const included = document.querySelector(".setup-included li:nth-child(3)");
-    if (included) included.innerHTML = `${icon("check")}Apple recovery image for ${esc(labelForMacosVersion(target.value) || "macOS")}`;
-    return;
-  }
-  if (target.id === "setup-disk-gb") {
-    ensureVmSetupForm().disk_gb = Number(target.value) || 80;
-    return;
-  }
-  if (target.id === "setup-force") {
-    ensureVmSetupForm().force = Boolean(target.checked);
-    return;
-  }
+  if (handleVmSetupChange(target)) return;
+  if (handleStorageChange(target)) return;
   if (target.id === "file-input") {
     handleFileInputChange(event);
     return;
   }
   if (target.id === "folder-input") {
     handleFolderInputChange(event);
+    return;
+  }
+  if (target.id === "transfer-file-input") {
+    handleTransferFileInput(event);
     return;
   }
   if (target.closest?.("#runtime-form")) {
@@ -3586,6 +2406,7 @@ function handleDocumentSubmit(event) {
 }
 
 function handleDocumentKeydown(event) {
+  if (clipboard.handleKeydown(event)) return;
   if (event.key === "Escape") {
     if (state.modal) {
       event.preventDefault();
@@ -3594,33 +2415,6 @@ function handleDocumentKeydown(event) {
     return;
   }
   if (event.key === "Tab") trapModalFocus(event);
-}
-
-function isFileDrag(event) {
-  return Array.from(event.dataTransfer?.types || []).includes("Files");
-}
-
-function handleDragEnter(event) {
-  if (!isFileDrag(event)) return;
-  event.preventDefault();
-  dragDepth += 1;
-  const overlay = document.getElementById("drop-overlay");
-  if (overlay) overlay.hidden = false;
-}
-
-function handleDragOver(event) {
-  if (!isFileDrag(event)) return;
-  event.preventDefault();
-  if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-}
-
-function handleDragLeave(event) {
-  if (!isFileDrag(event)) return;
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) {
-    const overlay = document.getElementById("drop-overlay");
-    if (overlay) overlay.hidden = true;
-  }
 }
 
 function bindGlobalEvents() {
@@ -3661,11 +2455,24 @@ function handleHashChange() {
   state.route = next;
   renderRoute();
   window.scrollTo({ top: 0, behavior: "auto" });
-  if (state.route === "overview") syncStage(true);
+  if (state.route === "overview") {
+    syncStage(true);
+    void refreshOverview({ silent: true });
+  }
   if (state.route === "runtime") loadVmLogs();
 }
 
 /* ---------- Polling and boot ---------- */
+
+async function pollQueue() {
+  if (document.hidden) return;
+  if (state.route === "runtime" || state.route === "library" || state.installQueue.active) {
+    await loadInstallQueue({ silent: true });
+  }
+  if (state.route === "runtime" && state.installQueue.active) {
+    await readiness.loadPreflight({ silent: true });
+  }
+}
 
 let pollInFlight = false;
 
@@ -3675,7 +2482,14 @@ async function poll() {
   try {
     if (setupIsActive(state.vmSetup)) loadVmSetup({ silent: true });
     const data = await refreshOverview({ silent: true });
-    if (data) syncLive();
+    if (data) {
+      if (state.route === "runtime") {
+        await loadSshKey({ force: false });
+        await loadStorage({ silent: true, inPlace: true });
+      }
+      syncLive();
+      await maybeAutoConnectDisplay();
+    }
   } finally {
     pollInFlight = false;
   }
@@ -3693,7 +2507,10 @@ async function boot() {
   await loadVmSetup({ silent: true });
   state.loading = false;
   renderRoute();
+  await loadInstallQueue({ silent: true });
+  await maybeAutoConnectDisplay();
   window.setInterval(poll, 6000);
+  window.setInterval(pollQueue, 1200);
   window.setTimeout(() => loadDoctor({ quiet: true }), 200);
 }
 

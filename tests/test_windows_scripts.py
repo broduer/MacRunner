@@ -52,8 +52,18 @@ class WindowsScriptFileTests(unittest.TestCase):
         for name in ("README.md", "install.ps1", "install.cmd", "uninstall.ps1", "uninstall.cmd", "smoke-test.ps1", "smoke-test.cmd"):
             self.assertIn(f'"{name}"', text)
         self.assertIn("macrunner_cli.py", text)
+        self.assertIn("tools\\7zip\\7z.exe", text)
+        self.assertIn("download a checked copy", text)
+        self.assertIn("[switch]$NoRegister", text)
         self.assertIn("Get-NetTCPConnection", text)
-        self.assertIn("Get-NetTCPConnection", (ROOT / "uninstall.ps1").read_text(encoding="ascii"))
+        uninstall = (ROOT / "uninstall.ps1").read_text(encoding="ascii")
+        self.assertIn("Get-NetTCPConnection", uninstall)
+        self.assertIn("$scriptDir -ieq $installDir", uninstall)
+        self.assertIn('args = sys.argv[1:] or ["serve"]', text)
+        self.assertIn('code = main(args)', text)
+        self.assertIn('if code and "--tray" not in args:', text)
+        self.assertIn("CurrentVersion\\Run", uninstall)
+        self.assertIn('Remove-ItemProperty -Path $runKey -Name "MacRunner"', uninstall)
 
     def test_smoke_test_covers_required_checks(self):
         text = (ROOT / "smoke-test.ps1").read_text(encoding="ascii")
@@ -64,6 +74,9 @@ class WindowsScriptFileTests(unittest.TestCase):
             '"--json"',
             "Find-Python",
             "Find-SevenZip",
+            "tools\\7zip\\7z.exe",
+            "7-Zip is not installed yet",
+            '"WARN"',
             "SMOKE TEST PASSED",
             "SMOKE TEST FAILED",
             "Write-Result",

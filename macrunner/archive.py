@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -16,7 +17,15 @@ from .util import AppError, safe_relative_path
 
 MAX_ZIP_TOTAL_BYTES = 32 * 1024**3
 MAX_ZIP_FILES = 250_000
+MAX_TAR_TOTAL_BYTES = 64 * 1024**3
+MAX_TAR_FILES = 300_000
+MAX_TAR_LINK_TARGET = 4096
 ZIP_MAGIC = b"PK\x03\x04"
+
+
+def _check_cancel(cancel: Callable[[], None] | None) -> None:
+    if callable(cancel):
+        cancel()
 
 
 def has_zip_magic(path: Path) -> bool:
@@ -135,8 +144,14 @@ def _safe_zip_mode(info: zipfile.ZipInfo) -> int:
     return (info.external_attr >> 16) & 0xFFFF
 
 
-def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None = None) -> list[str]:
+def extract_zip_to(
+    zip_path: Path,
+    dest: Path,
+    log: Callable[[str], None] | None = None,
+    cancel: Callable[[], None] | None = None,
+) -> list[str]:
     """Extract a zip file into dest with path, size, mode and symlink checks."""
+    _check_cancel(cancel)
     warnings: list[str] = []
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -152,6 +167,7 @@ def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None
         if len(infos) > MAX_ZIP_FILES:
             raise AppError("This ZIP file contains too many entries (limit 250,000).", code="zip_too_large")
         for info in infos:
+            _check_cancel(cancel)
             name = info.filename
             if not name or name.endswith("/"):
                 continue
@@ -205,9 +221,17 @@ def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None
                 continue
             try:
                 with archive.open(info) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    while True:
+                        _check_cancel(cancel)
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+            except AppError:
+                raise
             except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
                 raise AppError(f"The ZIP file could not be extracted: {exc}", code="invalid_zip") from None
+            _check_cancel(cancel)
             permissions = mode & 0o777
             if permissions:
                 try:
@@ -231,18 +255,281 @@ def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None
     return unique
 
 
-def directory_fingerprint(app_dir: Path) -> str:
+def _safe_symlink_target(base_dir: Path, linkname: str) -> str | None:
+    value = str(linkname or "").replace("\\", "/")
+    if not value or len(value) > MAX_TAR_LINK_TARGET or "\x00" in value:
+        return None
+    if value.startswith("/") or re.match(r"^[A-Za-z]:", value):
+        return None
+    base = base_dir.as_posix()
+    normalized = posixpath.normpath(posixpath.join("" if base == "." else base, value))
+    if normalized in ("", ".", "..") or normalized.startswith("../") or normalized.startswith("/"):
+        return None
+    if normalized == base:
+        return None
+    return normalized
+
+
+def _safe_hardlink_source(linkname: str) -> Path | None:
+    value = str(linkname or "").replace("\\", "/")
+    if not value or len(value) > MAX_TAR_LINK_TARGET or "\x00" in value:
+        return None
+    if value.startswith("/") or re.match(r"^[A-Za-z]:", value):
+        return None
+    normalized = posixpath.normpath(value)
+    if normalized in ("", ".", "..") or normalized.startswith("../"):
+        return None
+    try:
+        return safe_relative_path(normalized)
+    except AppError:
+        return None
+
+
+def _resolve_symlink_fallback(normalized: str, link_map: dict[str, str]) -> str:
+    """Resolve deferred links in every path component; return '' for a loop."""
+    current = normalized
+    for _ in range(48):
+        parts = current.split("/")
+        replaced = False
+        for index in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:index])
+            mapped = link_map.get(prefix)
+            if mapped is None:
+                continue
+            suffix = parts[index:]
+            candidate = mapped + (("/" + "/".join(suffix)) if suffix else "")
+            candidate = posixpath.normpath(candidate)
+            if candidate in ("", ".", "..") or candidate.startswith("../") or candidate.startswith("/"):
+                return ""
+            if candidate == current:
+                return ""
+            current = candidate
+            replaced = True
+            break
+        if not replaced:
+            return current
+    return ""
+
+
+def _remove_target(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _materialize_path(dest: Path, source_rel: Path, target: Path, link_map: dict[str, str], active: set[str]) -> bool:
+    """Copy a file or folder, resolving deferred symlinks inside it without following cycles."""
+    original_key = source_rel.as_posix()
+    key = original_key
+    if key in link_map:
+        resolved = _resolve_symlink_fallback(link_map[key], link_map)
+        if not resolved:
+            return False
+        source_rel = Path(*resolved.split("/"))
+        key = source_rel.as_posix()
+        if key == original_key or key in active:
+            return False
+    if key in active:
+        return False
+    source = dest / source_rel
+    next_active = active | {original_key, key}
+    if source.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            entries = sorted(source.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return False
+        for entry in entries:
+            name = entry.name
+            if name in ("__MACOSX", ".DS_Store") or name.startswith("._"):
+                continue
+            child_rel = source_rel / name
+            if child_rel.as_posix() in link_map or entry.is_dir():
+                _materialize_path(dest, child_rel, target / name, link_map, next_active)
+            elif entry.is_file():
+                try:
+                    shutil.copyfile(entry, target / name)
+                    shutil.copymode(entry, target / name)
+                except OSError:
+                    pass
+        prefix = key + "/"
+        for link_key in sorted(link_map):
+            if not link_key.startswith(prefix):
+                continue
+            rest = link_key[len(prefix) :]
+            if not rest or "/" in rest:
+                continue
+            if (source / rest).exists() or (source / rest).is_symlink():
+                continue
+            _materialize_path(dest, Path(link_key), target / rest, link_map, next_active)
+        return True
+    if source.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copyfile(source, target)
+            shutil.copymode(source, target)
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def extract_tar_gz_to(tar_path: Path, dest: Path, log: Callable[[str], None] | None = None) -> list[str]:
+    """Extract an app tar.gz into dest with path, size, mode and link checks."""
+    warnings: list[str] = []
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+    total_bytes = 0
+    file_count = 0
+    symlinks: list[tuple[Path, str, str]] = []
+    hardlinks: list[tuple[Path, Path]] = []
+
+    def unsafe() -> AppError:
+        return AppError("This app archive from the Mac contains an unsafe path or link.", code="unsafe_archive")
+
+    try:
+        archive = tarfile.open(tar_path, "r:gz")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise AppError(f"This app archive from the Mac cannot be opened: {exc}", code="invalid_archive") from None
+    try:
+        with archive:
+            for info in archive:
+                file_count += 1
+                if file_count > MAX_TAR_FILES:
+                    raise AppError("This app archive contains too many entries (limit 300,000).", code="archive_too_large")
+                raw_name = str(info.name or "").replace("\\", "/")
+                while raw_name.startswith("./"):
+                    raw_name = raw_name[2:]
+                while raw_name.endswith("/"):
+                    raw_name = raw_name[:-1]
+                if not raw_name or raw_name == ".":
+                    continue
+                try:
+                    relative = safe_relative_path(raw_name)
+                except AppError:
+                    raise unsafe() from None
+                parts = relative.parts
+                if any(part == "__MACOSX" or part.startswith("._") for part in parts) or parts[-1] == ".DS_Store":
+                    continue
+                target = dest / relative
+                resolved = target.resolve()
+                if resolved != dest_resolved and dest_resolved not in resolved.parents:
+                    raise unsafe()
+                if info.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if info.issym():
+                    linkname = str(info.linkname or "")
+                    normalized = _safe_symlink_target(relative.parent, linkname)
+                    if normalized is None:
+                        raise unsafe()
+                    symlinks.append((relative, linkname, normalized))
+                    continue
+                if info.islnk():
+                    source_rel = _safe_hardlink_source(info.linkname)
+                    if source_rel is None:
+                        raise unsafe()
+                    hardlinks.append((relative, source_rel))
+                    continue
+                if not info.isfile():
+                    raise AppError("This app archive contains an unsupported special file.", code="unsafe_archive")
+                total_bytes += max(0, int(info.size or 0))
+                if total_bytes > MAX_TAR_TOTAL_BYTES:
+                    raise AppError("This app archive expands beyond the 64 GB safety limit.", code="archive_too_large")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(info)
+                if source is None:
+                    raise AppError("This app archive from the Mac is damaged.", code="invalid_archive")
+                with source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                permissions = 0o755 if (info.mode & 0o111) else 0o644
+                try:
+                    os.chmod(target, permissions)
+                except OSError:
+                    pass
+                if log and file_count % 250 == 0:
+                    log(f"Extracted {file_count} files…")
+    except AppError:
+        raise
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise AppError(f"The app archive from the Mac could not be extracted: {exc}", code="invalid_archive") from None
+
+    link_map = {relative.as_posix(): normalized for relative, _linkname, normalized in symlinks}
+    failed_symlinks: list[tuple[Path, str]] = []
+    for relative, linkname, _normalized in symlinks:
+        target = dest / relative
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _remove_target(target)
+            os.symlink(linkname, target)
+        except OSError:
+            failed_symlinks.append((relative, linkname))
+    if failed_symlinks:
+        for relative, linkname in sorted(
+            failed_symlinks, key=lambda item: (len(item[0].parts), item[0].as_posix())
+        ):
+            target = dest / relative
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _remove_target(target)
+                if not _materialize_path(dest, relative, target, link_map, set()):
+                    target.write_text(linkname, encoding="utf-8")
+            except OSError:
+                pass
+        warnings.append(
+            "Symbolic links in this app could not be preserved as links on Windows. "
+            "MacRunner copied the linked files and folders instead. Some app features may not work."
+        )
+    for relative, source_rel in hardlinks:
+        target = dest / relative
+        source = dest / source_rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() and target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            if not source.is_file():
+                warnings.append(f"Skipped a hard link with a missing target: {relative.as_posix()}")
+                continue
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copyfile(source, target)
+            permissions = 0o755 if (source.stat().st_mode & 0o111) else 0o644
+            try:
+                os.chmod(target, permissions)
+            except OSError:
+                pass
+        except OSError:
+            warnings.append(f"Skipped a hard link that could not be created: {relative.as_posix()}")
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for warning in warnings:
+        if warning not in seen:
+            seen.add(warning)
+            unique.append(warning)
+    return unique
+
+
+def directory_fingerprint(app_dir: Path, cancel: Callable[[], None] | None = None) -> str:
     """A fast, stable fingerprint for an app bundle directory."""
+    _check_cancel(cancel)
     app_dir = Path(app_dir)
     digest = hashlib.sha256()
     digest.update(b"macrunner-bundle-v1\0")
     try:
         entries: list[tuple[str, os.stat_result | None, str]] = []
         for root, dirs, files in os.walk(app_dir, followlinks=False):
+            _check_cancel(cancel)
             dirs.sort()
             files.sort()
             root_path = Path(root)
             for name in dirs + files:
+                _check_cancel(cancel)
                 full = root_path / name
                 rel = full.relative_to(app_dir).as_posix()
                 try:
@@ -255,6 +542,7 @@ def directory_fingerprint(app_dir: Path) -> str:
                     continue
         entries.sort(key=lambda item: item[0])
         for rel, stat_result, link_target in entries:
+            _check_cancel(cancel)
             if stat_result is None:
                 digest.update(f"L\0{rel}\0{link_target}\0".encode("utf-8", "surrogateescape"))
             elif stat.S_ISDIR(stat_result.st_mode):
@@ -267,18 +555,28 @@ def directory_fingerprint(app_dir: Path) -> str:
                 if item.is_file() and not item.is_symlink():
                     digest.update(b"E\0" + item.name.encode("utf-8", "surrogateescape") + b"\0")
                     with item.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        while True:
+                            _check_cancel(cancel)
+                            chunk = handle.read(1024 * 1024)
+                            if not chunk:
+                                break
                             digest.update(chunk)
+        _check_cancel(cancel)
+    except AppError:
+        raise
     except OSError as exc:
         raise AppError(f"MacRunner could not read the app bundle: {exc}", code="bundle_unreadable") from None
     return digest.hexdigest()
 
 
-def bundle_size(app_dir: Path) -> tuple[int, int]:
+def bundle_size(app_dir: Path, cancel: Callable[[], None] | None = None) -> tuple[int, int]:
+    _check_cancel(cancel)
     total = 0
     count = 0
     for root, dirs, files in os.walk(app_dir, followlinks=False):
+        _check_cancel(cancel)
         for name in files:
+            _check_cancel(cancel)
             try:
                 full = Path(root) / name
                 if full.is_symlink():
@@ -291,8 +589,16 @@ def bundle_size(app_dir: Path) -> tuple[int, int]:
     return total, count
 
 
-def copy_app_bundle(src: Path, dest_parent: Path, bundle_name: str, *, move: bool = False) -> Path:
+def copy_app_bundle(
+    src: Path,
+    dest_parent: Path,
+    bundle_name: str,
+    *,
+    move: bool = False,
+    cancel: Callable[[], None] | None = None,
+) -> Path:
     """Copy or move an app bundle to dest_parent/bundle_name."""
+    _check_cancel(cancel)
     src = Path(src)
     dest_parent = Path(dest_parent)
     dest_parent.mkdir(parents=True, exist_ok=True)
@@ -302,14 +608,32 @@ def copy_app_bundle(src: Path, dest_parent: Path, bundle_name: str, *, move: boo
     ignore = shutil.ignore_patterns(".DS_Store", "._*")
     if move:
         try:
+            _check_cancel(cancel)
             shutil.move(str(src), str(dest))
+            _check_cancel(cancel)
             return dest
+        except AppError:
+            raise
         except OSError:
             pass
+
+    def checked_copy(source: Any, target: Any, *args: Any, **kwargs: Any) -> Any:
+        _check_cancel(cancel)
+        result = shutil.copy2(source, target, *args, **kwargs)
+        _check_cancel(cancel)
+        return result
+
     try:
-        shutil.copytree(src, dest, symlinks=True, ignore=ignore)
+        shutil.copytree(src, dest, symlinks=True, ignore=ignore, copy_function=checked_copy)
+    except AppError:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
     except (OSError, shutil.Error) as exc:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
         raise AppError(f"MacRunner could not copy the app bundle: {exc}", code="copy_failed") from None
+    _check_cancel(cancel)
     return dest
 
 

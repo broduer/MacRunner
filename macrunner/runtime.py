@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import socket
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import app_arch_compatibility
 from .config import ConfigStore
@@ -18,7 +19,8 @@ from .dmg import dmg_tool_label, find_7zip
 from .library import Library
 from .qemu import QemuManager
 from .remote import MacHost, RemoteError, find_ssh_tool
-from .util import AppError, is_windows, port_open, truncate
+from .tunnel import VncTunnel
+from .util import AppError, format_bytes, is_windows, now_iso, port_open, truncate
 
 
 class RuntimeOffline(AppError):
@@ -26,10 +28,67 @@ class RuntimeOffline(AppError):
     status = 409
 
 
+MACOS_VERSION_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def parse_macos_version(value: Any) -> tuple[int, int, int] | None:
+    """Parse a macOS version such as 14.4.1 or 10.15 into a comparable tuple."""
+    if not isinstance(value, str):
+        return None
+    match = MACOS_VERSION_RE.match(value)
+    if match is None:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    patch = int(match.group(3) or 0)
+    return major, minor, patch
+
+
+def app_macos_compatibility(min_macos: Any, macos_version: Any) -> dict[str, Any]:
+    """Check whether the connected macOS version meets the app's minimum."""
+    minimum = str(min_macos or "").strip()
+    current = str(macos_version or "").strip()
+    required = parse_macos_version(minimum)
+    have = parse_macos_version(current)
+    if required is None or have is None:
+        return {"compatible": True, "level": "unknown", "message": "", "min_macos": minimum, "macos": current}
+    if have >= required:
+        return {"compatible": True, "level": "ok", "message": "", "min_macos": minimum, "macos": current}
+    return {
+        "compatible": False,
+        "level": "error",
+        "message": f"This app needs macOS {minimum} or newer. The connected Mac has macOS {current}.",
+        "min_macos": minimum,
+        "macos": current,
+    }
+
+
 class RuntimeManager:
     CACHE_TTL = 4.0
+    LAUNCH_SSH_TIMEOUT = 180.0
+    LAUNCH_SSH_POLL_INTERVAL = 1.0
+    MAX_LAUNCH_LOG_BYTES = 512 * 1024
+    _PERMANENT_SSH_ERRORS = (
+        "login was rejected",
+        "host key",
+        "not a mac",
+        "openssh",
+        "key file not found",
+        "set a valid",
+        "set the ssh user",
+        "set the mac host",
+    )
 
-    def __init__(self, config_store: ConfigStore, library: Library, qemu: QemuManager, data_dir: Path, provisioner: Any = None, gate: Any = None):
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        library: Library,
+        qemu: QemuManager,
+        data_dir: Path,
+        provisioner: Any = None,
+        gate: Any = None,
+        vnc_tunnel: Any = None,
+    ):
         self.config_store = config_store
         self.library = library
         self.qemu = qemu
@@ -38,6 +97,9 @@ class RuntimeManager:
         self.data_dir = Path(data_dir)
         self.tmp_dir = self.data_dir / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.launch_log_path = self.data_dir / "logs" / "launch.log"
+        self._launch_log_lock = threading.Lock()
+        self._vnc_tunnel = vnc_tunnel if vnc_tunnel is not None else VncTunnel(self.data_dir)
         self._lock = threading.RLock()
         self._cache_key: str | None = None
         self._cache_at = 0.0
@@ -106,6 +168,21 @@ class RuntimeManager:
             self._cache_probe = None
             self._cache_at = 0.0
 
+    def close(self) -> None:
+        """Stop background helpers such as the remote display tunnel."""
+        try:
+            self._vnc_tunnel.stop()
+        except Exception:
+            pass
+
+    def config_changed(self) -> None:
+        """Drop cached probes and stop a tunnel that used old settings."""
+        self.invalidate()
+        try:
+            self._vnc_tunnel.stop()
+        except Exception:
+            pass
+
     # ---- display target ------------------------------------------------
 
     def _display_state(
@@ -115,10 +192,26 @@ class RuntimeManager:
         setup: dict[str, Any] | None = None,
         *,
         port_wait_reason: str = "The VM's display is still starting. Wait a moment and try again.",
+        start_tunnel: bool = True,
+        online: bool | None = None,
     ) -> dict[str, Any]:
         rt = cfg["runtime"]
-        display: dict[str, Any] = {"ready": False, "host": "", "port": None, "reason": "", "ws_path": "/ws/vnc"}
+        display: dict[str, Any] = {
+            "ready": False,
+            "host": "",
+            "port": None,
+            "reason": "",
+            "ws_path": "/ws/vnc",
+            "tunneled": False,
+            "remote_host": "",
+            "remote_port": None,
+        }
         if rt["mode"] == "qemu":
+            try:
+                if self._vnc_tunnel.status().get("running"):
+                    self._vnc_tunnel.stop()
+            except Exception:
+                pass
             state = qstate or self.qemu.status(cfg)
             if not state.get("running"):
                 if setup is not None and not setup.get("ready"):
@@ -135,16 +228,55 @@ class RuntimeManager:
             else:
                 display["reason"] = port_wait_reason
             return display
-        host = (rt["remote_vnc"].get("host") or rt["ssh"].get("host") or "").strip()
-        port = int(rt["remote_vnc"].get("port") or 5900)
-        display["host"] = host
-        display["port"] = port
-        if not host:
-            display["reason"] = "Set the Mac host in Runtime settings first."
-        elif port_open(host, port, timeout=0.8):
+        ssh = rt["ssh"]
+        remote_vnc = rt["remote_vnc"]
+        configured_vnc_host = (remote_vnc.get("host") or "").strip()
+        vnc_port = int(remote_vnc.get("port") or 5900)
+        ssh_host = (ssh.get("host") or "").strip()
+        display["remote_host"] = configured_vnc_host or ssh_host
+        display["remote_port"] = vnc_port
+        display["tunneled"] = True
+        target = self._target(cfg)
+        if not target["configured"]:
+            display["reason"] = "Set the Mac host, SSH port, and SSH user in Runtime settings first."
+            return display
+        if not start_tunnel:
+            tunnel_state = self._vnc_tunnel.status()
+            local_port = tunnel_state.get("local_port") if tunnel_state.get("running") else None
+            if local_port is not None and port_open("127.0.0.1", int(local_port), timeout=0.2):
+                display["host"] = "127.0.0.1"
+                display["port"] = int(local_port)
+                display["ready"] = True
+            else:
+                display["host"] = "127.0.0.1"
+                display["port"] = None
+                display["reason"] = (
+                    "Open the display to start the SSH tunnel."
+                    if online is not False
+                    else "The Mac is offline. Check Runtime settings before opening the display."
+                )
+            return display
+        if online is False:
+            display["host"] = "127.0.0.1"
+            display["port"] = None
+            display["reason"] = "The Mac is offline. Check Runtime settings before opening the display."
+            return display
+        local_port, reason = self._vnc_tunnel.ensure(
+            ssh_host=target["host"],
+            ssh_port=target["port"],
+            user=target["user"],
+            key_path=target["key_path"],
+            vnc_host=configured_vnc_host or "127.0.0.1",
+            vnc_port=vnc_port,
+        )
+        if local_port is not None:
+            display["host"] = "127.0.0.1"
+            display["port"] = int(local_port)
             display["ready"] = True
         else:
-            display["reason"] = f"No VNC display answered at {host}:{port}. Turn on Screen Sharing on the Mac and check the VNC port."
+            display["host"] = "127.0.0.1"
+            display["port"] = None
+            display["reason"] = reason or f"Could not open the SSH tunnel to the Mac display at {display['remote_host']}:{vnc_port}."
         return display
 
     def _display_target(self, cfg: dict[str, Any], qstate: dict[str, Any] | None = None) -> tuple[tuple[str, int] | None, str]:
@@ -170,7 +302,14 @@ class RuntimeManager:
             "error": reason,
         }
 
-    def status(self, refresh: bool = False, cfg: dict[str, Any] | None = None, setup: dict[str, Any] | None = None) -> dict[str, Any]:
+    def status(
+        self,
+        refresh: bool = False,
+        cfg: dict[str, Any] | None = None,
+        setup: dict[str, Any] | None = None,
+        *,
+        ensure_display: bool = False,
+    ) -> dict[str, Any]:
         cfg = cfg or self.config_store.load()
         rt = cfg["runtime"]
         mode = rt["mode"]
@@ -218,7 +357,13 @@ class RuntimeManager:
         else:
             reason = str(probe.get("error") or "The Mac is offline.")
 
-        display = self._display_state(cfg, qstate, setup)
+        display = self._display_state(
+            cfg,
+            qstate,
+            setup,
+            start_tunnel=ensure_display,
+            online=online,
+        )
 
         if mode == "qemu":
             if setup is not None and setup.get("running"):
@@ -291,7 +436,7 @@ class RuntimeManager:
         }
 
     def test_connection(self) -> dict[str, Any]:
-        return self.status(refresh=True)
+        return self.status(refresh=True, ensure_display=True)
 
     # ---- app lifecycle --------------------------------------------------
 
@@ -307,24 +452,233 @@ class RuntimeManager:
             raise RuntimeOffline(status["reason"] or "The Mac is offline. Check Runtime settings.")
         return status
 
-    def launch(self, app_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _emit_launch_progress(
+        progress: Callable[[dict[str, Any]], None] | None,
+        phase: str,
+        message: str,
+        **fields: Any,
+    ) -> None:
+        if progress is None:
+            return
+        event: dict[str, Any] = {"phase": phase, "message": message}
+        event.update(fields)
+        try:
+            progress(event)
+        except Exception:
+            pass
+
+    def _wait_for_local_ssh(
+        self,
+        cfg: dict[str, Any],
+        progress: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        timeout_value = float(self.LAUNCH_SSH_TIMEOUT)
+        interval = max(0.01, float(self.LAUNCH_SSH_POLL_INTERVAL))
+        deadline = time.monotonic() + max(0.0, timeout_value)
+        self._emit_launch_progress(progress, "waiting_ssh", "Waiting for macOS SSH to answer…")
+        while True:
+            status = self.status(refresh=True, cfg=cfg)
+            if status.get("online"):
+                return status
+            reason = str(status.get("reason") or "")
+            lowered = reason.lower()
+            if any(marker in lowered for marker in self._PERMANENT_SSH_ERRORS):
+                raise RuntimeOffline(reason or "The Mac SSH connection is not ready.")
+            if not self.qemu.status(cfg).get("running"):
+                raise RuntimeOffline(
+                    "The macOS VM stopped before SSH became ready. Start the VM, then try Launch again."
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                seconds = max(1, int(round(timeout_value)))
+                suffix = f" Last error: {truncate(reason, 140)}" if reason else ""
+                raise AppError(
+                    f"The macOS VM is running, but SSH did not answer within {seconds} seconds. "
+                    "Check that Remote Login is on in macOS and that the SSH user and key in Runtime settings are correct."
+                    f"{suffix}",
+                    code="ssh_timeout",
+                    status=504,
+                )
+            time.sleep(min(interval, remaining))
+
+    def _write_launch_log(self, message: str) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        line = f"[{now_iso()}] {text[:1500]}\n".encode("utf-8", errors="replace")
+        with self._launch_log_lock:
+            try:
+                self.launch_log_path.parent.mkdir(parents=True, exist_ok=True)
+                if self.launch_log_path.is_file():
+                    size = self.launch_log_path.stat().st_size
+                    if size + len(line) > self.MAX_LAUNCH_LOG_BYTES:
+                        raw = self.launch_log_path.read_bytes()
+                        keep = raw[-(self.MAX_LAUNCH_LOG_BYTES // 2) :]
+                        newline = keep.find(b"\n")
+                        if 0 <= newline < len(keep) - 1:
+                            keep = keep[newline + 1 :]
+                        self.launch_log_path.write_bytes(
+                            b"[Earlier launch log lines were removed.]\n" + keep
+                        )
+                with self.launch_log_path.open("ab") as handle:
+                    handle.write(line)
+            except OSError:
+                pass
+
+    def launch_log_text(self, max_bytes: int = 2 * 1024 * 1024) -> str:
+        """Return the newest part of the launch log."""
+        limit = max(1, int(max_bytes or 0))
+        with self._launch_log_lock:
+            try:
+                size = self.launch_log_path.stat().st_size
+                with self.launch_log_path.open("rb") as handle:
+                    truncated = size > limit
+                    if truncated:
+                        handle.seek(size - limit)
+                    data = handle.read(limit if truncated else size)
+            except OSError:
+                return ""
+        if truncated:
+            newline = data.find(b"\n")
+            if 0 <= newline < len(data) - 1:
+                data = data[newline + 1 :]
+        text = data.decode("utf-8", errors="replace")
+        if truncated:
+            text = "[Earlier launch log output was omitted.]\n" + text
+        return text
+
+    def _log_launch_progress(
+        self,
+        app_name: str,
+        app_id: str,
+        event: Any,
+        last: dict[str, Any],
+    ) -> None:
+        if not isinstance(event, dict):
+            return
+        phase = str(event.get("phase") or "")
+        message = str(event.get("message") or "")
+        if not phase and not message:
+            return
+        prefix = f"Launch {app_name} ({app_id})"
+        if phase == "copying":
+            try:
+                done = max(0, int(event.get("bytes_done") or 0))
+                total = max(0, int(event.get("bytes_total") or 0))
+            except (TypeError, ValueError):
+                done = total = 0
+            percent = max(0, min(100, int(done * 100 / total))) if total else 0
+            bucket = percent // 10 if total else -1
+            if last.get("phase") != "copying":
+                last["phase"] = "copying"
+                last["bucket"] = bucket
+                last["message"] = message
+                self._write_launch_log(f"{prefix} copying: {message}")
+            elif bucket >= 0 and bucket != last.get("bucket"):
+                last["bucket"] = bucket
+                self._write_launch_log(
+                    f"{prefix} copying: {percent}% ({format_bytes(done)} of {format_bytes(total)})"
+                )
+            return
+        if phase != last.get("phase") or message != last.get("message"):
+            last["phase"] = phase
+            last["message"] = message
+            last["bucket"] = None
+            detail = f"{phase}: {message}".strip(": ")
+            self._write_launch_log(f"{prefix} {detail}")
+
+    def launch(
+        self,
+        app_id: str,
+        *,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         record = self._require_app(app_id)
         cfg = self.config_store.load()
-        status = self.require_online(cfg)
+        app_name = str(record.get("name") or app_id)
+        app_id_text = str(record.get("id") or app_id)
+        self._write_launch_log(f"Launch started for {app_name} ({app_id_text}).")
+        last: dict[str, Any] = {"phase": "", "message": "", "bucket": None}
+
+        def report(event: dict[str, Any]) -> None:
+            self._log_launch_progress(app_name, app_id_text, event, last)
+            if progress is not None:
+                try:
+                    progress(event)
+                except Exception:
+                    pass
+
+        try:
+            result = self._launch_on_target(record, cfg, report)
+        except AppError as exc:
+            self._write_launch_log(
+                f"Launch failed for {app_name} ({app_id_text}): {exc.code}: {exc.message}"
+            )
+            raise
+        except Exception as exc:
+            self._write_launch_log(
+                f"Launch failed for {app_name} ({app_id_text}): unexpected error: {truncate(str(exc), 300)}"
+            )
+            raise
+        extras = []
+        if result.get("started_vm"):
+            extras.append("started the VM")
+        if result.get("installed_now"):
+            extras.append("copied the app")
+        suffix = ": " + ", ".join(extras) if extras else ""
+        self._write_launch_log(f"Launch finished for {app_name} ({app_id_text}){suffix}.")
+        return result
+
+    def _launch_on_target(
+        self,
+        record: dict[str, Any],
+        cfg: dict[str, Any],
+        progress: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        app_id = str(record.get("id") or "")
+        started_vm = False
+        if cfg["runtime"]["mode"] == "qemu":
+            self._emit_launch_progress(progress, "checking", "Checking the macOS VM…")
+            qstate = self.qemu.status(cfg)
+            if not qstate.get("running"):
+                self._emit_launch_progress(progress, "starting_vm", "Starting the macOS VM…")
+                started = self.start_vm()
+                started_vm = not bool(started.get("already_running"))
+            status = self._wait_for_local_ssh(cfg, progress)
+        else:
+            self._emit_launch_progress(progress, "checking", "Checking the Mac connection…")
+            status = self.require_online(cfg)
         mac_arch = (status.get("macos") or {}).get("arch")
         compatibility = app_arch_compatibility(record.get("architectures") or [], mac_arch)
         if not compatibility["compatible"]:
             raise AppError(compatibility["message"], code="arch_incompatible", status=409)
+        macos_compatibility = app_macos_compatibility(
+            record.get("min_macos") or "",
+            (status.get("macos") or {}).get("version") or "",
+        )
+        if not macos_compatibility["compatible"]:
+            raise AppError(macos_compatibility["message"], code="macos_incompatible", status=409)
         host = self.get_host(cfg)
         try:
-            installed_now = host.ensure_installed(record, self.library)
+            if progress is None:
+                installed_now = host.ensure_installed(record, self.library)
+            else:
+                installed_now = host.ensure_installed(record, self.library, progress=progress)
+            self._emit_launch_progress(progress, "launching", f"Opening {record.get('name') or 'the app'} on the Mac…")
             host.launch(record)
         except RemoteError:
             self.invalidate()
             raise
         updated = self.library.mark_launched(app_id)
         self.invalidate()
-        return {"app": updated or record, "installed_now": installed_now, "compatibility": compatibility}
+        return {
+            "app": updated or record,
+            "installed_now": installed_now,
+            "started_vm": started_vm,
+            "compatibility": compatibility,
+            "macos_compatibility": macos_compatibility,
+        }
 
     def quit(self, app_id: str) -> dict[str, Any]:
         record = self._require_app(app_id)
@@ -366,7 +720,11 @@ class RuntimeManager:
             owner = self.gate.owner()
             if owner in ("backup", "restore"):
                 raise AppError("A VM disk backup or restore is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
-            raise AppError("The VM is busy with another action. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
+            if owner == "setup":
+                raise AppError("VM setup is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
+            if owner == "vm-stop":
+                raise AppError("The macOS VM is stopping. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
+            raise AppError("The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
         try:
             result = self.qemu.start(self.config_store.load())
             self.invalidate()
@@ -375,10 +733,22 @@ class RuntimeManager:
             if self.gate is not None:
                 self.gate.release("vm-start")
 
-    def stop_vm(self) -> dict[str, Any]:
-        result = self.qemu.stop(self.config_store.load())
-        self.invalidate()
-        return result
+    def stop_vm(self, timeout: float | None = None) -> dict[str, Any]:
+        if self.gate is not None and not self.gate.acquire("vm-stop"):
+            owner = self.gate.owner()
+            if owner in ("backup", "restore"):
+                raise AppError("A VM disk backup or restore is running. Wait for it to finish before you stop the VM.", code="vm_busy", status=409)
+            if owner == "setup":
+                raise AppError("VM setup is running. Wait for it to finish before you stop the VM.", code="vm_busy", status=409)
+            if owner == "vm-stop":
+                raise AppError("The macOS VM is already stopping in MacRunner or a terminal. Wait for it to finish.", code="vm_busy", status=409)
+            raise AppError("The VM is busy with another action in MacRunner or a terminal. Wait for it to finish, then stop the VM.", code="vm_busy", status=409)
+        try:
+            return self.qemu.stop(self.config_store.load(), timeout=timeout)
+        finally:
+            if self.gate is not None:
+                self.gate.release("vm-stop")
+            self.invalidate()
 
     # ---- doctor ---------------------------------------------------------
 
@@ -417,7 +787,7 @@ class RuntimeManager:
                 )
             )
 
-        dmg_label = dmg_tool_label()
+        dmg_label = dmg_tool_label(data_dir=self.data_dir)
         if dmg_label:
             checks.append(self._check("dmg_reader", "DMG reader", "ok", dmg_label))
         elif platform.system() == "Windows":
@@ -425,9 +795,9 @@ class RuntimeManager:
                 self._check(
                     "dmg_reader",
                     "DMG reader",
-                    "fail",
-                    "7-Zip was not found. MacRunner needs it to read DMG files on Windows.",
-                    "Install 7-Zip from 7-zip.org, then reopen MacRunner. If it is in a custom folder, set MACRUNNER_7Z to the full path of 7z.exe.",
+                    "warn",
+                    "7-Zip is not installed yet. MacRunner downloads a checked copy during VM setup.",
+                    "Open Runtime and click Prepare macOS VM, or install 7-Zip from 7-zip.org. If it is in a custom folder, set MACRUNNER_7Z to the full path of 7z.exe.",
                 )
             )
         else:
@@ -458,7 +828,7 @@ class RuntimeManager:
             )
 
         setup_state = self.provisioner.status(cfg=cfg) if self.provisioner is not None else None
-        status = self.status(refresh=refresh, cfg=cfg, setup=setup_state)
+        status = self.status(refresh=refresh, cfg=cfg, setup=setup_state, ensure_display=True)
         vm_state = status["vm"]
         setup = vm_state["setup"]
 
@@ -645,14 +1015,19 @@ class RuntimeManager:
 
         display = status["display"]
         if display["ready"]:
-            checks.append(
-                self._check("display", "Screen sharing (VNC)", "ok", f"VNC display is ready at {display['host']}:{display['port']}.")
-            )
+            if display.get("tunneled"):
+                detail = (
+                    f"Remote display is ready through an SSH tunnel (Mac screen at "
+                    f"{display.get('remote_host') or 'the Mac'}:{display.get('remote_port')})."
+                )
+            else:
+                detail = f"VNC display is ready at {display['host']}:{display['port']}."
+            checks.append(self._check("display", "Screen sharing (VNC)", "ok", detail))
         else:
             fix = (
                 "Start the VM in Runtime settings."
                 if mode == "qemu"
-                else "Turn on Screen Sharing on the Mac (System Settings → General → Sharing) and check the VNC host and port."
+                else "Turn on Screen Sharing on the Mac (System Settings → General → Sharing), check the SSH login, and check the VNC host and port."
             )
             checks.append(self._check("display", "Screen sharing (VNC)", "warn", display["reason"] or "VNC is not ready.", fix))
 

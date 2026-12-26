@@ -12,10 +12,10 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
    - finds Python 3.10 or newer, or installs Python 3.12 for you with winget;
    - adds a `macrunner` command to your user PATH and an uninstall entry to Windows Settings → Apps;
    - creates Start Menu and desktop shortcuts;
-   - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries to install it with winget;
+   - checks for 7-Zip (needed to unpack QEMU and read DMG files) and tries winget when it is available; if 7-Zip is still missing, VM setup downloads a checked copy automatically;
    - installs `smoke-test.cmd`, which checks Python, 7-Zip, WHPX, and VM setup readiness;
-   - starts MacRunner and opens `http://127.0.0.1:3000/` in your browser.
-3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run.
+   - starts MacRunner and opens its private access link in your browser. The link has a random access key for this run.
+3. Open **Runtime** and click **Prepare macOS VM**. Choose a macOS version and disk size, then click **Prepare macOS VM**. Setup runs in the background and takes about 1 GB of downloads on the first run. On a restricted network, set an HTTP proxy in **Runtime → Downloads and proxy** first. With no network, use **Import VM files** in the same dialog to select existing MacRunner VM files.
 4. When setup finishes, click **Start VM**, then **Connect to display**. The first boot shows the OpenCore boot menu: choose the macOS installer entry to open **macOS Recovery**. In Disk Utility, erase the largest disk (the QEMU HARDDISK) as APFS with GUID Partition Map, then install macOS.
 5. After macOS starts, create your macOS user (for example `macrunner`). Turn on **Remote Login** in System Settings → General → Sharing and add your SSH public key to `~/.ssh/authorized_keys` inside the VM. Set the same user name and your private key path in Runtime → Mac login.
 6. Drop a `.dmg`, `.zip`, or `.app` onto **Install an app**. Start it from **Library**.
@@ -30,7 +30,7 @@ MacRunner lets you install and run macOS apps from Windows. It keeps a library o
   Then restart your PC. You can also use **Turn Windows features on or off**. Run `macrunner doctor` to check your PC.
 - 8 GB of RAM or more (the VM uses 8 GB and 4 CPU cores by default).
 - About 20 GB of free disk space. The 80 GB QEMU disk grows only as macOS uses it.
-- Internet access for the first setup: QEMU is about 190 MB, and the Apple recovery image is about 750 MB.
+- Internet access for the first setup: QEMU is about 190 MB, 7-Zip is about 2 MB if 7-Zip is missing, and the Apple recovery image is about 750 MB. On a restricted network, use an HTTP proxy; with no network, import existing VM files instead.
 
 ### Check your PC with the smoke test
 
@@ -38,41 +38,192 @@ Run **`smoke-test.cmd`** from the MacRunner folder, or `%LOCALAPPDATA%\Programs\
 
 - Windows 10 or 11, 64-bit;
 - Python 3.10 or newer and the MacRunner program files;
-- 7-Zip;
+- 7-Zip (or a warning that VM setup can download it automatically);
 - Windows Hypervisor Platform (WHPX);
 - VM setup readiness: QEMU, OpenCore, macOS recovery image, disk, OVMF firmware, and the Apple OSK.
 
-Every check prints **PASS** or **FAIL**, with a **Fix:** line for each failure. The exit code is 0 only when every check passes. Set `MACRUNNER_NO_PAUSE=1` to stop `smoke-test.cmd` from waiting for a key press.
+Every check prints **PASS**, **WARN**, or **FAIL**, with a **Fix:** line for each failure. Warnings do not fail the test. The exit code is 0 only when no check fails. Set `MACRUNNER_NO_PAUSE=1` to stop `smoke-test.cmd` from waiting for a key press.
 
 ## What automatic VM setup does
 
 The **Prepare macOS VM** button (or `macrunner vm setup`) runs these steps:
 
-1. **QEMU:** uses a QEMU that is already installed on your PC (your saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared earlier. If it finds none, it downloads the newest Windows build from `qemu.weilnetz.de` (with a pinned fallback), checks its SHA-512, and unpacks `qemu-system-x86_64.exe`, `qemu-img.exe`, the DLLs, and `share/` with 7-Zip.
+1. **QEMU:** on Windows, if 7-Zip is missing, setup first downloads the official 7-Zip 26.06 x64 MSI (about 2 MB) from the official 7-Zip GitHub release (with a 7-zip.org fallback), checks its SHA-256, and unpacks `7z.exe` and `7z.dll` into `<data folder>/tools/7zip/` with Windows Installer. It needs no administrator rights and no winget. A working copy in `tools/7zip/` is checked when setup runs; a broken copy is downloaded again. Setup then uses a QEMU that is already installed on your PC (your saved QEMU folder, `C:\Program Files\qemu`, or `PATH`) or the copy MacRunner prepared earlier. If it finds none, it downloads the newest QEMU Windows build from `qemu.weilnetz.de` (with a pinned fallback), checks its SHA-512, and unpacks `qemu-system-x86_64.exe`, `qemu-img.exe`, the DLLs, and `share/` with 7-Zip.
 2. **OpenCore boot disk:** downloads OpenCore 1.0.8, Lilu 1.7.2, VirtualSMC 1.3.8, and WhateverGreen 1.7.1 (all checked with SHA-256), builds a `config.plist` from OpenCore's official sample, adds a small `AppleMCEReporterDisabler.kext`, and writes a 32.75 MiB FAT32 `OpenCore.img`. It also creates the matching `OVMF_VARS.fd` for QEMU's OVMF firmware.
-3. **macOS recovery image:** asks Apple's public recovery service for macOS Sonoma (14), Sequoia (15), or Tahoe (26), verifies Apple's chunk-list signature and every chunk's SHA-256, then converts `BaseSystem.dmg` to the raw `BaseSystem.img` that QEMU needs.
+3. **macOS recovery image:** asks Apple's public recovery service for macOS Sonoma (14), Sequoia (15), or Tahoe (26), verifies Apple's chunk-list signature and every chunk's SHA-256, then converts `BaseSystem.dmg` to the raw `BaseSystem.img` that QEMU needs. Each complete chunk is saved as it passes its SHA-256 check, so an interrupted download keeps its verified pieces and resumes instead of starting the whole image again.
 4. **Disk:** creates a sparse qcow2 disk when one does not exist. Setup never deletes or erases an existing macOS disk, even with **Download everything again** (`--force`).
 5. **Settings:** switches the runtime to **On this PC**, saves every path, and sets the default Apple SMC OSK if you have not set your own. A custom OSK is always kept, the OSK is never shown in command previews or logs, and running setup again keeps it. Changing the macOS version downloads only the new recovery image.
 
-Progress, logs, and errors are shown in the app and in `macrunner vm setup-status`. You can close the window while setup runs, cancel it, or run it again later; finished downloads are reused. To change options after setup, open the setup dialog, expand **Setup details, options, and log**, pick the options, and click **Prepare again**. Stop the VM first: setup refuses to run while the VM is on.
+Progress, logs, and errors are shown in the app and in `macrunner vm setup-status`. You can close the window while setup runs, cancel it, or run it again later; finished downloads are reused, and verified pieces of an interrupted macOS recovery download are kept for the next run. On Windows, MacRunner asks Windows to stay awake while setup, a backup or restore, or the VM is active, then releases the request when all are idle. This blocks automatic sleep only; the screen can still turn off. To change options after setup, open the setup dialog, expand **Setup details, options, and log**, pick the options, and click **Prepare again**. Stop the VM first: setup refuses to run while the VM is on.
 
-Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. Setup also stops before QEMU downloads if 7-Zip is missing.
+Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. On Windows, missing 7-Zip is not a warning because setup downloads a checked copy during the QEMU step. If that download or check fails, setup stops and shows the error. A verified MSI is reused if unpacking or startup fails, and an interrupted transfer resumes from its partial file when the server supports it. The macOS recovery download also resumes from its verified chunks when the server supports byte ranges; if the server does not, the saved verified chunks are still kept and checked again.
+
+## Restricted networks and offline import
+
+### HTTP proxy for setup downloads
+
+Open **Runtime → Downloads and proxy** and set:
+
+- **HTTP proxy URL:** `http://host:port`. Only HTTP proxy URLs are supported. HTTPS downloads use CONNECT through the same proxy. Do not put a user name or password in the URL.
+- **Proxy user name** and **proxy password:** optional. Set both, or leave both empty. The password is stored only in your local `config.json`, is hidden from settings, diagnostics, and logs, and is kept when you leave the password field empty while saving other settings. Tick **Remove the saved proxy password and user name** to clear the saved credentials.
+- **Proxy bypass list:** optional host names, IP addresses, or suffixes that connect directly, separated by commas or spaces, such as `localhost, 127.0.0.1, .corp.example`. `*` bypasses the proxy for all hosts.
+
+This proxy is used for QEMU, 7-Zip, OpenCore, and Apple recovery image downloads. With no proxy URL, MacRunner uses the normal system network settings.
+
+### Import existing VM files (offline setup)
+
+When this PC has no Internet access, use VM files that already exist on this PC or a local drive:
+
+1. Open **Runtime → Prepare macOS VM**.
+2. In **Already have VM files?**, enter the folder path and click **Import VM files**.
+3. Or run:
+   ```
+   python -m macrunner vm import "C:\VMs\MacRunner" --macos sonoma --json
+   ```
+
+The folder can be:
+
+- a MacRunner data folder with `vm\` and `tools\qemu\`, or
+- a VM folder with `macOS.qcow2`, `OpenCore.img`, `BaseSystem.img`, optional `OVMF_CODE.fd` and `OVMF_VARS.fd`, and QEMU in a sibling `tools\qemu\` or `qemu\` folder (or installed on the PC).
+
+MacRunner checks the files, uses them in place, and does not copy, move, delete, or download them. It verifies that `macOS.qcow2` is a qcow2 disk, saves absolute paths in `config.json`, sets the default Apple OSK if none is set, and creates `OVMF_VARS.fd` in `<data folder>\vm` if the folder has none. Setup becomes ready at once. The VM must be stopped, and no setup, backup, restore, or other VM operation can be active. The macOS version comes from `--macos` (or the selected version in the dialog), then `vm\recovery.json`, then the saved version, then macOS Sonoma.
 
 ## Optional: Remote Mac
 
 Open **Runtime → Remote Mac** to use a real Mac or another macOS VM instead of the local VM. MacRunner uses the OpenSSH client (`ssh`, `scp`) with key login (it never asks for a password) and connects to Screen Sharing/VNC on port 5900 by default. Set the host, SSH port, user, private key path, and VNC port in Runtime.
 
-## SSH key and first-boot checklist
+In remote mode, the Mac screen always goes through an SSH local-port tunnel on `127.0.0.1`, so VNC traffic stays inside SSH. The tunnel starts when the display is needed and stops when MacRunner exits or the server closes. If Remote Login is off or the tunnel cannot open, the display panel shows the reason.
 
-In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line. Copy that line into `~/.ssh/authorized_keys` inside macOS. The **First-boot checklist** on the Runtime page tracks four steps: VM files ready, VM running, SSH key ready, and SSH online.
+Before launch, MacRunner also compares the app's minimum macOS version with the connected Mac's version. If the app needs a newer macOS, launch stops with a clear message instead of opening a broken app.
+
+## SSH key and first-boot guide
+
+In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line.
+
+The **First-boot guide** on the Runtime page is a live five-step flow: VM files ready, VM running, Display ready, SSH key ready, and SSH online. MacRunner checks the VM, display, SSH key, and SSH connection after each status refresh, marks finished steps, and expands the current step. The current step shows its buttons and copyable commands: `macrunner vm setup`, `macrunner vm start`, `macrunner runtime ssh-key`, a command that adds the public key to `~/.ssh/authorized_keys` inside macOS, and `macrunner runtime test`. Click **Copy** to put a command on the clipboard, then paste it into a terminal on this PC or inside macOS. If a configured key already logs in over SSH, the guide counts SSH as online.
+
+## Stopping the macOS VM
+
+**Stop VM** (or `macrunner vm stop`) first asks macOS to shut down cleanly with an ACPI power-button event. MacRunner waits up to 30 seconds for macOS and QEMU to exit. If the VM does not exit in time, MacRunner sends QEMU a quit command, waits up to 3 seconds, and then force-kills QEMU if needed. The forced fallback can add a few more seconds for QEMU control connection timeouts and process exit, so a full stop can take about 40 seconds. macOS can show a confirmation dialog or ignore the request while an installer or app is busy; the timeout then ends the wait. Use `macrunner vm stop --timeout SECONDS` (0 to 300) to change the clean-shutdown wait. `--timeout 0` sends the shutdown request and forces the VM to stop at once if it does not exit immediately. A forced stop can lose unsaved work inside macOS, so save your work first.
+
+## Daily-use settings
+
+In **Runtime**, the **Daily use** card has three options for the local macOS VM. The **Windows sign-in and tray** card has one option. All four are off by default:
+
+| Setting | Config key | What it does |
+| --- | --- | --- |
+| Start the VM when MacRunner opens | `runtime.auto_start_vm` | When the MacRunner server starts, it starts the local macOS VM if the VM files are ready. If starting fails, MacRunner stays open and prints a warning. |
+| Connect the display automatically | `runtime.auto_connect_display` | When the local VM is running, the MacRunner page opens the display and switches to Overview once. If you disconnect by hand, it stays disconnected. Starting the VM again connects the display again. |
+| Stop the VM when MacRunner exits | `runtime.stop_vm_on_exit` | When the MacRunner server stops with Ctrl+C, the tray **Exit MacRunner** item, or a normal stop signal, it asks macOS to shut down cleanly and waits up to the usual timeout before forcing the VM to stop. |
+| Start MacRunner at Windows sign-in and keep it in the tray | `runtime.start_at_sign_in` | Adds a `MacRunner` value to the current user's Windows `Run` key. At sign-in, MacRunner starts without a browser window and shows a tray icon. The tray menu opens MacRunner or exits cleanly. Open MacRunner from the tray when you want the page; the display connects automatically when that option is on. Closing the browser does not stop MacRunner or the VM. Turn the setting off to remove the sign-in value. |
+
+The Daily use options apply only to the local macOS VM mode. Auto-start runs only when `macrunner serve` (or the installed app) starts; other CLI commands do not start the VM. Stop-on-exit needs a clean server exit. A forced kill, closing a crashed process, or a PC power loss cannot run the cleanup. The uninstaller stops the VM separately or asks you to stop it first. A clean VM stop can take up to about 40 seconds if macOS does not answer the shutdown request.
+
+The Windows sign-in option is available on Windows only, in local VM mode and Remote Mac mode. With **Start the VM when MacRunner opens** also on, the VM starts at sign-in. MacRunner does not open the browser at sign-in; the tray keeps the server and VM ready. Click the tray icon, or right-click it and choose **Open MacRunner**, to open the page. Right-click and choose **Exit MacRunner** for a clean stop. Turn on **Stop the VM when MacRunner exits** to stop the VM with that exit. The tray icon and sign-in item update when you save. If the tray icon does not appear, restart MacRunner. If the install folder moves, save the setting again to repair the sign-in command. The uninstaller removes the sign-in value. `macrunner serve --tray` shows the tray icon from a console and skips the browser. On other systems the setting is disabled and `--tray` reports an error.
+
+When the latest All apps run has failed apps, the tray icon shows a small red count badge. Its tooltip says the count in plain words, for example `MacRunner - click to open - 2 failed apps in the latest All apps run`, and the tray menu shows the same count. The **Runtime** item in the sidebar also shows the count. The badge clears when a later All apps run has no failures. For the real Windows tray badge check, including icon reload, retry after a failed refresh, tooltip text, menu count, and cleanup, follow the tray badge checklist in `docs/VERIFICATION.md`.
+
+Run `macrunner verify-windows` on the Windows PC to check the sign-in setup. It reads the Run key, the install folder, and the tray start flag. It prints three plain lines, one for each check, and changes nothing. It exits with code 0 when all three checks pass and with code 1 when one fails. Add `--install-dir PATH` if MacRunner is installed in another folder. Add `--fix` to repair a stale Run key or tray start flag. `--fix` prints one `FIXED` line for each change it makes, and it makes no changes when another check still fails, such as a missing install folder. Add `--json` to print the checks and changes as JSON for support. The real-PC steps are in `docs/VERIFICATION.md`.
 
 ## VM disk backups
 
-The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle. Restoring replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. The disk format must match the backup. A full backup can be large because it copies the whole disk.
+The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle.
 
-## Diagnostics
+The app and terminal commands share one VM operation lock at `<data folder>/vm/operation.lock`. VM start, stop, setup, backup, restore, and backup removal cannot run at the same time from two MacRunner processes. If another process is doing one of these actions, MacRunner refuses the new action with a clear message. The operating system releases the lock when the action ends or if the process stops.
 
-Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, private SSH keys, and uploaded files. It helps when you ask for support.
+- **Checksums:** MacRunner records a SHA-256 checksum for each new backup in `meta.json`. Before a restore changes anything, MacRunner reads the backup again and checks the checksum. If the file is damaged or was changed, the restore stops with a clear error, and the current disk and backups stay as they were. A failed check makes no safety backup. Backups made by an older version that have no saved checksum cannot be verified; the card marks them **No checksum**, and MacRunner refuses to restore them. Create a new backup instead.
+- **Progress and cancel:** The Runtime card shows a progress bar, byte progress, and a **Cancel** button while a backup or restore runs. Cancel stops the copy or checksum check and removes temporary files. `macrunner vm backup create` and `macrunner vm backup restore` show progress on the command line; press Ctrl+C to cancel safely.
+- **Free-space checks:** Before a copy starts, MacRunner checks free space on the drive that holds the target. A restore checks for both the automatic safety backup and the temporary restore copy. If space is low, MacRunner stops before it changes the disk and shows how much space is needed and free.
+- **Retention and storage controls:** In **Runtime settings**, set **Backups to keep** (default 5, 0 keeps all) and **Backup storage limit (GB)** (0 means no limit). After a successful backup or restore, MacRunner removes the oldest other backups until it meets both limits. The new or restored backup and the restore safety backup are always kept. If a new backup cannot fit under the storage limit, or a restore cannot fit with its safety backup, MacRunner refuses before it copies or changes the disk. The backup card and `macrunner vm backup list` show total backup use, free space on the drive, the retention count, the storage limit, and a checksum status for each backup.
+- **Restore** replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. If you cancel a restore, the current disk is not changed and a completed safety backup is kept. The disk format must match the backup. A full backup can be large because it copies the whole disk.
+- **Sleep:** On Windows, MacRunner keeps the PC awake while a backup or restore runs and lets Windows sleep again when the operation finishes. The running VM also keeps Windows awake until the VM stops, even if the MacRunner window is closed. A small background helper watches the VM process and releases the request when the VM stops.
+
+## VM disk maintenance
+
+The **VM disk** card on the Runtime page (or `macrunner vm disk-info | disk-check | disk-compact | disk-resize`) shows the virtual size, real size on disk, and free space. Check and compact need the VM to be stopped. Resize grows a stopped qcow2 or raw disk to a larger size in GB (32 to 1024) and never shrinks it. After a resize, macOS still needs Disk Utility or `diskutil` inside the guest to grow its APFS container into the new space.
+
+## Uploads and install progress
+
+App uploads use resumable chunks. If the connection drops, MacRunner asks the server how many bytes it already has and continues from that offset. **Cancel upload** stops the transfer and deletes the partial upload session. After the upload ends, installing runs as a background job, and the install dialog shows live progress and steps until the app is in the library.
+
+## Launching apps
+
+In local VM mode, **Launch** (or `macrunner launch <app>`) starts the macOS VM when it is stopped, waits for SSH, copies the app to the Mac when it is missing or changed, installs it, and opens it. The web UI opens a progress window with the current step, the copy percent, and the bytes copied. Choose **Hide** to keep the launch running while you use another page; a toast shows when it finishes. The command line prints the same steps and copy progress.
+
+Launch waits up to 180 seconds for SSH after the VM starts. It stops early when SSH login is rejected or when the VM stops before SSH is ready. If SSH does not answer in time, Launch shows a message about Remote Login and the SSH user and key in Runtime settings. A VM that is already running waits for SSH in the same way. Remote Mac mode still needs the Mac to be online; Launch does not start a remote Mac.
+
+## Clipboard in the Mac display
+
+Open the display and click **Clipboard** in the display toolbar, or press Ctrl+Shift+X (Command+Shift+X on a Mac). The panel sends text to the Mac and copies text from the Mac.
+
+To send text to the Mac, paste or type it in the box. Click **Send to Mac**, or press Ctrl+Enter (Command+Enter on a Mac). With SSH, MacRunner copies the text to the Mac clipboard exactly, including long text and special characters. Then press Command+V in macOS.
+
+To copy text from the Mac, click **Copy from Mac**. MacRunner reads the Mac clipboard over SSH with `pbpaste` and puts the text in the box. Click in the box and press Ctrl+C (or Command+C) to copy it to this PC. The box keeps the text until you close the panel. While the display is connected, MacRunner refreshes the cached Mac clipboard text over SSH every 3 seconds. The refresh stops when the display disconnects. **Copy from Mac** also reads the Mac clipboard again when you click it.
+
+A small status line above the box shows when the Mac clipboard last refreshed, such as **Mac clipboard refreshed just now** or **Mac clipboard refreshed 4s ago**. If a refresh is slow or delayed for 9 seconds, it changes to a stale message with the last refresh time. If the last refresh failed, it shows **Refresh failed** and the reason, such as an SSH login error. This shows a stale or broken refresh before you click **Copy from Mac**.
+
+Click **Pause refresh** to stop the 3-second background refresh. The status line shows **Refresh paused** with the last refresh time or the last error. The pause choice stays while the panel is open, including after you close and open the panel on the same display connection. Click **Resume refresh** to start the background refresh again. **Refresh now** reads the Mac clipboard at once, even while paused, and updates the cached text and status line. If **Refresh now** fails, the status line shows **Refresh failed** with the reason. A new display connection clears the pause choice.
+
+Every state the status line can show is saved to `<data folder>/clipboard_status.json` with the time of each change: waiting (`idle`), `fresh`, `stale`, `failed` (refresh failed), `paused`, and `paused_failed` (paused with a failure). The file has `state`, `line`, `changed_at`, `paused`, `last_refresh_at`, and `last_error`; `paused_at` and `error_at` record when the pause or failure started, and `history` keeps up to 20 state and error changes with their times. The panel sends each change to `POST /api/display/clipboard/status`. When a support bundle is made, MacRunner recomputes `state` and `line` for that moment, so `clipboard_status.json` in the bundle matches the line on the panel, including while paused or paused with a failure. If a fresh state becomes `stale` when the bundle is made, MacRunner records `stale` with that change time in `changed_at` and `history`.
+
+Click **Paste from PC** to fill the text box from the clipboard on this PC. If the browser blocks clipboard access, click the text box and press Ctrl+V. The text box accepts multiple lines and up to 64,000 characters. Text to send must not be blank. In both directions, the text must not contain a null character or invalid Unicode. The box clears after **Send to Mac** succeeds with SSH and when you close the panel.
+
+To keep a short list, turn on **Keep recent clipboard history** in the panel. The list keeps the last 10 entries for the current display connection, newest first, and removes duplicates. Click an entry to put it in the box. Each entry has a delete button. Focus a history entry, then press Up or Down to select, Enter to load, and Delete to remove. Tab moves to the selected entry's delete button. A light outline stays around the focused item as you move through the list. Click **Clear history** to empty the list by hand. The list clears when the display disconnects. History is off by default. The entries are kept in memory only and are not saved. The on/off choice is saved in this browser.
+
+If SSH is not ready, **Send to Mac** tries the display clipboard instead. This can work on a remote Mac with Screen Sharing. The display clipboard replaces characters above Latin-1, such as emoji, with `?`. It usually does not reach the local QEMU VM. For **Copy from Mac**, if the 3-second SSH refresh read the clipboard before SSH failed, MacRunner uses that last SSH text and says so. Else it uses the last clipboard text sent by the display and warns that special characters may be missing or wrong. If the display has not sent clipboard text and no SSH refresh succeeded, **Copy from Mac** shows an error. If the text is missing, wrong, or does not paste, wait until SSH is online and try again.
+
+The API serves `GET /api/display/clipboard` to read the Mac clipboard. The response is `{"ok": true, "text": "...", "characters": N}`. It serves `POST /api/display/clipboard` with `{"text": "..."}` to write the Mac clipboard. The response is `{"ok": true, "characters": N}`. Both directions reject null characters, invalid Unicode, and text longer than 64,000 characters.
+
+## Readiness panel and Mac connection preflight
+
+In the **Readiness** panel on the Runtime page, use **Check for** to pick **All apps** or one app. Pick one app to include its macOS version, CPU type, and disk space limits. Click **Check all apps** for All apps, or **Check app** for one app. The panel runs the same checks as `macrunner preflight [app] [--json]`, `macrunner preflight --all [--json]`, and `macrunner preflight --recheck-failed [--json]`. Each check shows a `PASS` or `FAIL` badge with one short line and a clear reason. Click **Copy report** to copy plain Markdown text with the date, target, result, and one checklist line per check. You can paste that report into `docs/VERIFICATION.md`. The command prints the same checks as one plain line each:
+
+- **Host reachable:** the Mac host and SSH port answer.
+- **SSH login:** MacRunner logs in over SSH and confirms that the target is a Mac.
+- **macOS version:** shows the macOS version. With an app argument, it also checks the app's minimum macOS version.
+- **Free disk space:** shows free space in the Mac user's home folder. With an app argument, it checks that the app fits.
+- **CPU type:** shows the CPU architecture and model. With an app argument, it checks the app's supported architectures.
+- **Applications folder:** checks that MacRunner can write to `~/Applications/MacRunner`, where it saves installed apps.
+- **Clipboard copy (pbcopy):** checks that `pbcopy` is available over SSH. It does not change the Mac clipboard.
+- **Clipboard paste (pbpaste):** checks that `pbpaste` is available and can read the Mac clipboard over SSH.
+
+**All apps** runs one probe against the Mac target and checks every library app against its minimum macOS version, CPU architectures, and app size. The result has a total at the top (`- Apps: 3 checked, 2 passed, 1 failed`), one PASS or FAIL line per app, and a short **Failed apps** list with the reason for each failure. The panel shows the same total and failed list. One All apps run is saved as one entry in the report history. On the **Overview** page, the **All apps readiness** card shows the latest All apps summary: the time, checked, passed, and failed counts. When apps failed, it has a **Recheck failed apps** button that runs the failed-app recheck and opens the new report in **Readiness** on Runtime. It also has one **Open full report** link that opens the latest All apps report in the Readiness panel. The same card compares the latest All apps run with the previous All apps run: it shows one line for each new failure and one line for each app that got fixed. A first run says `First All apps run. Run it again to compare changes.` and a run with no changes says `No changes since the previous All apps run.` The sidebar **Runtime** item and the tray icon show the failed app count until a run passes. The Readiness and Overview readiness code lives in `readiness.js`; both paths use one shared submit and recheck helper.
+
+The **Failed apps** list has a **Recheck failed apps** button. It runs only the apps in that list with one Mac probe and saves one new All apps report. If an app now passes, its line shows PASS and it leaves the failed list. The single app check, All apps, the failed list, and the report messages use one shared limit-evaluation helper, so the macOS version, free disk space, CPU, and missing-value wording is the same everywhere. For example, a disk failure says `This app needs 50.0 MB free. The Mac has 10.0 MB free.` in every place.
+
+From the command line, run `macrunner preflight --recheck-failed` to do the same failed-app recheck. It runs only the apps that failed the last All apps run, even when a later single app check ran, with one Mac probe and prints the same lines as the button. It exits with code 0 when all now pass and code 1 when any still fail. When there is no All apps run to read, it prints a message and exits with code 1.
+
+Above **Recent reports**, a compact **All apps history** section shows the last three All apps runs, newest first, as one clickable line each with the time, checked, passed, and failed counts. A line for a failed-app recheck is marked **Recheck**. Click a line to reopen that run in the panel; the result lines, failed list, and **Copy report** then use the reopened report. MacRunner keeps these runs in `<data folder>/all_apps_history.json`, reconciled with `preflight_history.json` so newer reports still appear.
+
+The panel keeps the last five reports, newest first. Each row shows the date, the app name or **All apps**, the Mac target, and the pass count. Click **Copy** on any row to copy that report with one click.
+
+The command exits with code 0 when every check passes. It exits with code 1 when a check fails. For `macrunner preflight --recheck-failed`, exit code 0 means all rechecked apps pass, and exit code 1 means any still fail or no All apps run exists. The latest result is saved to `<data folder>/preflight.json` and includes a `report` field with the same Markdown report text. It is included in the support bundle as `preflight.json`. The last five results are saved to `<data folder>/preflight_history.json`, newest first, and the last three All apps runs are saved to `<data folder>/all_apps_history.json`. `GET /api/runtime/preflight` returns the last `result`, the `history` list, the `all_apps_history` list, the `comparison`, and the `apps` list for the selector. `POST /api/runtime/preflight` runs a new check and returns the same fields with the new result. The JSON body can be `{"app_id": "..."}` to check one app, `{"all_apps": true}` to check every library app with one Mac target, `{"all_apps": true, "recheck_failed": true}` to recheck the failed apps from the last All apps run, `{"all_apps": true, "app_ids": ["..."]}` to check only those apps as an All apps run, or empty for the Mac connection checks alone. Recheck reads the last All apps run even when a later single app check ran. It returns `409` with `no_all_apps_report` when there is no All apps run to recheck, or `no_failed_apps` when the last All apps run had no failed apps. `GET /api/overview` includes `preflight.latest_all_apps` and `preflight.comparison`. The comparison has `has_previous`, `latest_generated_at`, `previous_generated_at`, `new_failures` (each with `id`, `name`, and `reason`), `fixed` (each with `id` and `name`), and `lines`. The same comparison is saved in the support bundle as `all_apps_comparison.json`; its manifest row has `has_previous`, `new_failure_count`, and `fixed_count`. Each preflight run updates the tray and sidebar readiness badge with the latest failed app count, and a passing run clears it.
+
+## Install queue
+
+Open **Library** and click **Install on Mac** on an app card. This adds the app to the **Mac install queue** for the same Mac. The queue card is on the Library and Runtime pages. It shows each item in order with **Waiting**, **Running**, **Done**, or **Failed** and its reason.
+
+Only one install runs at a time. MacRunner runs the Mac connection preflight before each app starts. If preflight fails, the item shows **Failed** with the failed check reason.
+
+The queue is saved to `<data folder>/install_queue.json`. It survives a MacRunner restart. Finished items stay. Waiting items resume. An item that was running goes back to **Waiting** and runs again. You can remove waiting, done, or failed items. You cannot remove the item that is running now. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, and `DELETE /api/install/queue/<item-id>`.
+
+## File transfer with the Mac
+
+In remote mode, use the **File transfer** card on the Runtime page to send a file from this PC to a folder inside the Mac user's home (default `MacRunner`) or to download a file from the Mac through SSH. Downloads are prepared to a temporary file and removed after the browser fetches them. The same actions are `macrunner send <file> [--folder NAME]` and `macrunner receive <remote-path> [-o LOCAL]`.
+
+The same card has **Get app from Mac…**. It lists the `.app` bundles in `/Applications` and `~/Applications` on the Mac, newest first. Pick one and MacRunner downloads the app folder as a compressed stream, checks the archive, and adds the app to your library. The original app stays on the Mac. The picker is also in the **Install an app** dialog and in the `.pkg` guide. On the command line, use `macrunner mac-apps [--json]` to list apps and `macrunner return-app <app-name-or-path> [--json]` to bring one back. The API serves `GET /api/transfer/mac-apps` and `POST /api/transfer/mac-app` with `{"path": "/Applications/Name.app"}`.
+
+## Data-folder cleanup
+
+The **Data folder** card on the Runtime page scans safe, disposable locations: setup download cache, old setup staging folders, abandoned upload sessions, old install staging, old removal trash, and old temporary files. It shows each item's size and lets you select what to remove. The same card lists active upload sessions with their size, age, and expiry time, plus **Remove now** to delete a session and its files. The size, age, and expiry text refresh in place, so keyboard focus and the scroll position stay, and a status region announces the changed age and expiry text to screen readers. After **Remove now** removes a row, focus moves to the next **Remove now** button, or to **Refresh** when no rows remain. Cleanup never removes a session in use; it reports the skipped count and names in one line. During an upload, the client holds a server-side upload lease that renews while the tab is open and expires 20 seconds after the tab stops. Another tab or a direct delete request cannot remove the session while the lease holds. A session used by a running install or transfer job shows **In use** with the job name, progress, and **Cancel**; **Remove now** stays disabled until the job finishes. A second tab sees **In use** while another tab holds the lease, then **Remove now** returns when the lease expires, is released, or the job ends. **Cancel** asks for confirmation and answers at once. It stops the upload, install, or transfer job at the next safe point, including during a copy, app inspection, library save, or the final remote move, then cleans up and frees the session. When two or more install jobs use sessions, the card shows one progress line for all of them and **Cancel all**. **Cancel all** asks for confirmation, then stops each job and frees its session. `storage.js` holds the Data folder cleanup card and active uploads UI. `macrunner cleanup` lists items; `macrunner cleanup --clean` removes all safe items, or add `--ids tools-cache stale-tmp` to limit it. Installed apps, VM disks, backups, keys, and settings are never included.
+
+## Diagnostics and support bundle
+
+Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, proxy password, private SSH keys, and uploaded files. It helps when you ask for support.
+
+The **Support bundle preview** card on the Runtime page shows the bundle contents before download. It lists each file path and size. It notes that secrets are hidden. Click **Download support bundle** in that card or in the Runtime header to save the ZIP in one click. Click **Open support folder** to save the bundle in `<data folder>/support/` and open that folder on this PC. The preview API is `GET /api/support/bundle/preview`. The open-folder API is `POST /api/support/bundle/open-folder`.
+
+Click **Download support bundle** on the Runtime page or run `macrunner support-bundle [-o FILE]` to save one ZIP file for support. It contains `README.txt`, `manifest.json`, `diagnostics.json`, `preflight.json`, `preflight_history.json`, `all_apps_history.json`, `all_apps_comparison.json`, `clipboard_status.json`, the setup log, the VM log, the launch log, and up to 10 recent install logs under `logs/installs/`. `preflight_history.json` keeps the last five Readiness reports, newest first, and is `[]` when no report exists yet. `all_apps_history.json` keeps the last three All apps runs, newest first, each with a `label` field (`All apps` or `Recheck`), and is `[]` when no All apps run exists yet. `all_apps_comparison.json` has the same comparison as the Overview card: `has_previous`, the two run times, `new_failures`, `fixed`, and `lines`. On a first run it has `has_previous: false` and empty lists. `clipboard_status.json` keeps every clipboard panel state with the time of each change (`idle`, `fresh`, `stale`, `failed`, `paused`, `paused_failed`), the latest read or send result, and the panel line computed when the bundle is made so it matches the panel. With no saved status yet it has a note that says so. `manifest.json` lists every file in the bundle, including itself, with its size in bytes; its row for `all_apps_history.json` also has `entry_count` with the number of runs in that file, and its row for `all_apps_comparison.json` has `has_previous`, `new_failure_count`, and `fixed_count`. The bundle hides the Apple OSK, proxy password, private keys, the access key, and URL key values. It does not include uploaded app files or VM disks. The preview and download use `GET /api/support/bundle/preview` and `GET /api/support/bundle`.
 
 ## Install sources
 
@@ -80,24 +231,60 @@ Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to
 - **ZIP:** extracted and installed from the app bundle inside it.
 - **APP:** a macOS `.app` folder, uploaded from the browser (folders are supported).
 
+Uploads are resumable and can be canceled. After upload, MacRunner reads the app as a background job with live progress in the install dialog.
+
+### `.pkg`-only DMGs
+
+Some DMGs contain only a `.pkg` installer and no `.app` bundle. MacRunner cannot unpack a `.pkg` on Windows, so it stops with a guide instead of a general error:
+
+1. In the install dialog, click **Copy DMG to Mac and open**. MacRunner uploads the DMG you already sent to `~/MacRunner/` and opens it inside macOS. In the VM, open **Open display** first.
+2. Run the `.pkg` installer in the macOS display.
+3. Click **Get app from Mac** in the guide (or in **Install an app** or the Runtime **File transfer** card), choose the installed app, and click **Bring app to library**. You can also run `macrunner return-app <App>` or drop the `.app` folder into **Install an app**.
+
+If the vendor offers a ZIP or `.app` build, use that instead; it installs in one step. The uploaded DMG is kept so you can retry the guide without uploading it again.
+
+### Install logs
+
+Every install attempt is saved as a plain-text log under `<data folder>/logs/installs/`. MacRunner keeps the newest 100 logs and limits each log to 512 KB; a cut log ends with a truncation note. A log records the source name, steps, final status, app name, and error code or message. It does not contain uploaded file contents, passwords, or SSH keys.
+
+- In the **Install an app** dialog, **Saved install logs** lists recent attempts. Click **Export install log** to download one, or use the link on a failed job.
+- `macrunner logs [--limit N] [--json]` lists saved logs.
+- `macrunner logs --export <id|latest> [-o FILE|-]` exports one log. Without `-o`, it writes `<filename>` in the current folder; `-o -` prints it.
+- The API also serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`.
+
 ## Command line
 
 ```
-python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--no-browser]
+python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--allow-remote] [--no-browser] [--tray]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
-python -m macrunner vm start | stop | status | logs | command
+python -m macrunner vm import <folder> [--macos sonoma|sequoia|tahoe] [--json]
+python -m macrunner vm start | stop [--timeout SECONDS] | status | logs | command
 python -m macrunner vm backup list [--json]
 python -m macrunner vm backup create [--label NAME] [--json]
 python -m macrunner vm backup restore <id> [--json]
 python -m macrunner vm backup remove <id> [--json]
+python -m macrunner vm disk-info [--json]
+python -m macrunner vm disk-check [--json]
+python -m macrunner vm disk-compact [--json]
+python -m macrunner vm disk-resize <size-gb> [--json]
 python -m macrunner install <path> [--json]
+python -m macrunner logs [--limit N] [--json]
+python -m macrunner logs --export <id|latest> [-o FILE|-]
 python -m macrunner list [--json]
 python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
 python -m macrunner diagnostics
+python -m macrunner preflight [app | --all | --recheck-failed] [--json]
+python -m macrunner verify-windows [--install-dir PATH] [--fix] [--json]
+python -m macrunner support-bundle [-o FILE]
 python -m macrunner runtime status | test | ssh-key [--json]
+python -m macrunner send <file> [--folder NAME] [--json]
+python -m macrunner receive <remote-path> [-o LOCAL] [--json]
+python -m macrunner mac-apps [--json]
+python -m macrunner return-app <app-name-or-path> [--json]
+python -m macrunner cleanup [--clean] [--ids ITEM ...] [--json]
 ```
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:
@@ -107,15 +294,32 @@ python -m macrunner serve
 python -m macrunner vm setup
 ```
 
+## Local web access
+
+MacRunner listens on `127.0.0.1` by default. Each run creates a random access key. The address printed by `macrunner serve` and opened in your browser contains the key (`?key=...`). On the first load, MacRunner sets an HttpOnly session cookie and redirects to `/`, so the key is removed from the address bar. Other programs can call the API with the `X-MacRunner-Key` header. The key changes when MacRunner restarts. If the browser does not open, run `macrunner serve` again to print and open the current link, or read `%LOCALAPPDATA%\MacRunner\logs\server.log` for the installed app.
+
+MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, or `::1` on the chosen port. It ignores `X-Forwarded-Host`, rejects cross-site browser requests, and returns HTTP 401 for requests without the current access key.
+
+**Non-local binding is opt-in.** `--host` accepts a non-local address or wildcard only when you add `--allow-remote`, for example `macrunner serve --host 0.0.0.0 --allow-remote`. This lets other devices on your network reach MacRunner. The access key is still required, but the web UI can control the VM and apps, so use a trusted network or VPN. When remote access is enabled, use this PC's IP address (or a specific host name given to `--host`) with the same link and key. A specific `--host` address only accepts that address; a wildcard bind accepts IP-literal host names. `MACRUNNER_HOST` needs the same flag for a non-local value.
+
 ## Files and folders
 
 | What | Where |
 | --- | --- |
 | Program files (installed) | `%LOCALAPPDATA%\Programs\MacRunner` |
 | Data folder | `%LOCALAPPDATA%\MacRunner` (override with `MACRUNNER_HOME`) |
+| Running web server state | `%LOCALAPPDATA%\MacRunner\server_state.json` (PID, port, and current access key; removed on a normal stop) |
 | Installed apps | `%LOCALAPPDATA%\MacRunner\apps` |
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
 | VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
+| VM operation lock | `%LOCALAPPDATA%\MacRunner\vm\operation.lock` |
+| Latest Mac connection preflight result | `%LOCALAPPDATA%\MacRunner\preflight.json` |
+| Last five readiness reports (newest first) | `%LOCALAPPDATA%\MacRunner\preflight_history.json` |
+| Last three All apps runs (newest first) | `%LOCALAPPDATA%\MacRunner\all_apps_history.json` |
+| Clipboard panel states, change times, and latest status | `%LOCALAPPDATA%\MacRunner\clipboard_status.json` |
+| Saved support bundles (Open support folder) | `%LOCALAPPDATA%\MacRunner\support` |
+| Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
+| Upload sessions | `%LOCALAPPDATA%\MacRunner\tmp\uploads` (expired sessions are removed after 24 hours without activity; set `MACRUNNER_UPLOAD_TTL_HOURS` from 1 to 720 to change the limit; the Data folder cleanup card shows active sessions and uses the same limit, and blocks **Remove now** while a job uses a session) |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |
@@ -130,22 +334,45 @@ MacRunner needs only Python 3.10 or newer; the backend uses the standard library
 python3 -m unittest discover -s tests
 ```
 
+GitHub Actions runs the static checks and both test suites on each push in `.github/workflows/ci.yml`. The system Python job runs without Playwright, so the browser tests skip there. The browser job installs Chromium and runs all tests.
+
 Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated `config.plist`:
 
 ```
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+### Browser and screen tests
+
+The browser tests use Playwright and headless Chromium. They start the real MacRunner server and a small fake VNC server, then check the main web UI flows: page navigation and the install dialog; VM setup dialog start, progress polling, finish, and cancel; and screen connect, fake VNC frame rendering, keyboard and mouse input, disconnect, and reconnect. They do not start a real VM.
+
+The tests skip cleanly when Playwright or Chromium is not installed. Install the optional dependency and the browser, then run the browser tests:
+
+```
+python3 -m pip install ".[browser-tests]"
+python3 -m playwright install chromium
+python3 -m unittest tests.test_browser_ui
+```
+
+The automated tests also cover the Windows sign-in registry command, the sign-in value with a fake registry, the tray menu actions, the click debounce, live tray start and stop, and the settings and CLI flows with a fake tray. They do not run the real Win32 tray icon or change a real Run key; use the Windows sign-in and tray checks in `docs/VERIFICATION.md` on a real PC.
+
+The fake VNC protocol also has a standalone test that needs no browser:
+
+```
+python3 -m unittest tests.test_fake_vnc
+```
+
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, clean and forced VM stop, VM disk backups, the shared VM operation lock, diagnostics redaction, support bundle redaction, preview, and download, Mac connection preflight result lines, clipboard checks, and CLI, the persistent serial install queue and its order, the QEMU command line, the HTTP API, `.pkg`-only DMG guidance, persistent install logs and export, Mac app listing, folder download, safe archive extraction and app return, the browser UI with a fake VNC display, Mac display clipboard in both directions over SSH, background refresh and its fresh, stale, and failed status line, every saved clipboard panel state (`idle`, `fresh`, `stale`, `failed`, `paused`, `paused_failed`) with change times, a bundle made while paused that matches the panel line, pause and resume, manual refresh success and failure, its VNC fallback, clipboard shortcuts, opt-in history with per-entry delete, keyboard navigation, and a visible focus outline, the Readiness panel, app selector, one shared app-limit wording helper for single-app, All apps, and report messages, All apps combined reports for all pass, one fail, and three failing apps, Recheck failed apps that runs only failed apps and reports an app that now passes, CLI `--recheck-failed` exit codes, missing-run errors, and recheck after an intervening single-app check, the Overview readiness summary with its recheck button, report link, and focus across an idle poll, the Overview comparison for a first run, one new failure, one fixed app, and both at once, the sidebar readiness badge on, off, with 1 and 2 failed apps, the tray tooltip count and tray badge icon bytes, last-three All apps short history order and click-to-reopen, last-five report history, and copied reports, the Windows Run key, install folder, and tray start flag checks with a fake registry, `verify-windows --fix` and `--json`, the support bundle manifest, history, labeled `all_apps_history.json` with its manifest `entry_count`, `all_apps_comparison.json` with its manifest counts for first-run, new-failure, fixed, and both-at-once cases, clipboard status, and open-folder button, WebSocket close handling, the local host check, the per-run access key, non-local bind opt-in, and static and PowerShell helper checks for the Windows scripts. The suite does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 
-- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image).
-- `macrunner/static/` web interface (`app.js`, `styles.css`, `index.html`) and vendored assets.
+- `macrunner/` backend package (`provision.py` runs the automatic VM setup; `qemu.py` builds the QEMU command; `opencore.py`, `fatimg.py`, `macrecovery.py` build the boot disk and fetch Apple's image; `clipboard.py` validates clipboard text and serves the clipboard API; `traybadge.py` draws the tray count badge PNG and ICO icons).
+- `macrunner/static/` web interface (`app.js`, `app-actions.js`, `clipboard.js`, `display.js`, `install-flow.js`, `mac-picker.js`, `readiness.js`, `runtime.js`, `storage.js`, `upload.js`, `vm-maintenance.js`, `vm-setup.js`, `styles.css`, `index.html`) and vendored assets. `app-actions.js` holds the app detail and remove dialogs, the launch progress modal, and the launch, quit, and remove actions. `display.js` holds the Overview stage, VNC display connection, fullscreen action, and Screen Sharing password dialog. `runtime.js` holds the Runtime page, settings form, SSH key and first-boot panels, readiness checks, and the connection test, VM start, and VM stop actions. `install-flow.js` holds the install dialog, install jobs, saved log list, drag-and-drop, and the `.pkg` copy guide. `mac-picker.js` holds the Get app from Mac picker and the return-app dialog. `upload.js` holds the shared resumable upload transport for installs and SSH file transfer, including the optional upload lease and heartbeat. `readiness.js` holds the Readiness panel and Overview readiness card, with one shared submit and recheck helper for both paths. `storage.js` holds the Data folder cleanup card, active uploads list, **In use** guard, job progress and **Cancel** action, batch install progress and **Cancel all** confirmation, in-place age and expiry refresh, live-region updates, focus restore, and the skipped in-use cleanup line. `vm-maintenance.js` holds the VM disk backups and disk maintenance cards, dialogs, polling, and actions. `vm-setup.js` holds the local macOS VM setup card, setup dialog, import form, and setup actions.
 - `install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `smoke-test.cmd`, `smoke-test.ps1` Windows installer, uninstaller, and smoke test.
 - `docs/SETUP.md` detailed setup, first macOS install, OSK, and troubleshooting guide.
-- `tests/` automated tests.
+- `docs/VERIFICATION.md` checks and results from the real Windows run and the real Mac and Screen Sharing clipboard checklist.
+- `tests/` automated tests, including browser UI tests and the fake VNC display.
 
 ## Third-party software
 
-MacRunner downloads and uses QEMU, OpenCorePkg, Lilu, VirtualSMC, WhateverGreen, Apple's recovery images, 7-Zip (if installed), and includes noVNC and open fonts in `macrunner/static`. Each component keeps its own license; see the project sites for details.
+MacRunner downloads and uses QEMU, OpenCorePkg, Lilu, VirtualSMC, WhateverGreen, Apple's recovery images, 7-Zip (installed or downloaded on demand), and includes noVNC and open fonts in `macrunner/static`. Each component keeps its own license; see the project sites for details.

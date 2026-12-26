@@ -8,9 +8,11 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ class AppError(Exception):
     code = "error"
     status = 400
 
-    def __init__(self, message: str, *, code: str | None = None, status: int | None = None, detail: str = ""):
+    def __init__(self, message: str, *, code: str | None = None, status: int | None = None, detail: str = "", data: dict[str, Any] | None = None):
         super().__init__(message)
         self.message = message
         if code is not None:
@@ -34,30 +36,243 @@ class AppError(Exception):
         if status is not None:
             self.status = status
         self.detail = detail
+        self.data = dict(data) if isinstance(data, dict) else {}
+
+
+class RemoteError(AppError):
+    code = "remote_error"
+    status = 502
+
+
+_PATH_GUARDS: dict[str, threading.Lock] = {}
+_PATH_GUARDS_LOCK = threading.Lock()
+
+
+def _path_guard_for(path: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PATH_GUARDS_LOCK:
+        guard = _PATH_GUARDS.get(key)
+        if guard is None:
+            guard = threading.Lock()
+            _PATH_GUARDS[key] = guard
+        return guard
 
 
 class OperationGate:
-    """One shared owner for VM lifecycle operations such as start, setup, backup, and restore."""
+    """One shared owner for VM lifecycle operations such as start, setup, backup, and restore.
 
-    def __init__(self):
+    When a data folder is given, the gate also locks a byte in
+    ``<data_folder>/vm/operation.lock``. Separate processes share this file
+    lock. The operating system releases it when a process exits.
+    """
+
+    def __init__(self, data_dir: Path | str | None = None, *, lock_path: Path | str | None = None):
         self._lock = threading.Lock()
         self._owner: str | None = None
+        self._handle: Any = None
+        if lock_path is not None:
+            path = Path(lock_path).expanduser()
+            path = Path(os.path.abspath(str(path)))
+        elif data_dir is not None:
+            base = Path(data_dir).expanduser()
+            base = Path(os.path.abspath(str(base)))
+            path = base / "vm" / "operation.lock"
+        else:
+            path = None
+        self._path = path
+        self._path_guard = _path_guard_for(path) if path is not None else None
+        self._path_guard_held = False
+
+    @property
+    def lock_path(self) -> Path | None:
+        return self._path
+
+    def _open_file(self, *, create: bool) -> Any:
+        path = self._path
+        if path is None:
+            return None
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_RDWR | os.O_CREAT
+        else:
+            if not path.is_file():
+                return None
+            flags = os.O_RDWR
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            return os.fdopen(fd, "r+b", buffering=0)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _try_lock(handle: Any) -> bool:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _unlock(handle: Any) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+    def _acquire_file(self) -> Any:
+        handle = None
+        try:
+            handle = self._open_file(create=True)
+            if handle is None:
+                return None
+            if os.fstat(handle.fileno()).st_size == 0:
+                try:
+                    handle.seek(0)
+                    handle.write(b"\n")
+                except OSError:
+                    pass
+            if not self._try_lock(handle):
+                handle.close()
+                return None
+            return handle
+        except OSError:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            return None
+
+    def _write_metadata(self, handle: Any, owner: str) -> None:
+        payload = json.dumps(
+            {"owner": owner, "pid": os.getpid(), "started_at": now_iso()},
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        try:
+            handle.seek(1)
+            handle.truncate(1)
+            handle.seek(1)
+            handle.write(payload)
+        except OSError:
+            pass
+
+    def _read_owner(self, attempts: int = 4) -> str | None:
+        if self._path is None:
+            return None
+        for attempt in range(attempts):
+            try:
+                with self._path.open("rb") as handle:
+                    handle.seek(1)
+                    raw = handle.read(4096)
+                if raw:
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    owner = data.get("owner") if isinstance(data, dict) else None
+                    if isinstance(owner, str) and owner:
+                        return owner
+            except (OSError, ValueError):
+                pass
+            if attempt + 1 < attempts:
+                time.sleep(0.01)
+        return None
+
+    def _probe_owner(self) -> str | None:
+        guard = self._path_guard
+        if guard is None:
+            return None
+        if not guard.acquire(blocking=False):
+            return self._read_owner()
+        handle = None
+        try:
+            try:
+                handle = self._open_file(create=False)
+            except OSError:
+                return None
+            if handle is None:
+                return None
+            if self._try_lock(handle):
+                self._unlock(handle)
+                return None
+            return self._read_owner()
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            guard.release()
 
     def owner(self) -> str | None:
         with self._lock:
-            return self._owner
+            if self._owner is not None:
+                return self._owner
+            path = self._path
+        if path is None:
+            return None
+        return self._probe_owner()
 
     def acquire(self, owner: str) -> bool:
         with self._lock:
             if self._owner is not None:
                 return False
+            guard = self._path_guard
+            if guard is not None and not guard.acquire(blocking=False):
+                return False
+            handle = None
+            try:
+                if self._path is not None:
+                    handle = self._acquire_file()
+                    if handle is None:
+                        if guard is not None:
+                            guard.release()
+                        return False
+            except BaseException:
+                if guard is not None:
+                    guard.release()
+                raise
             self._owner = owner
+            self._handle = handle
+            self._path_guard_held = guard is not None
+            if handle is not None:
+                self._write_metadata(handle, owner)
             return True
 
     def release(self, owner: str) -> None:
         with self._lock:
-            if self._owner == owner:
-                self._owner = None
+            if self._owner != owner:
+                return
+            handle = self._handle
+            guard = self._path_guard if self._path_guard_held else None
+            self._owner = None
+            self._handle = None
+            self._path_guard_held = False
+            if handle is not None:
+                self._unlock(handle)
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            if guard is not None:
+                guard.release()
 
 
 def is_windows() -> bool:
@@ -279,3 +494,19 @@ def find_executable(names: list[str], extra: list[Path] | None = None) -> str | 
         if found:
             return found
     return None
+
+
+def open_folder_in_file_manager(path: str | Path) -> None:
+    """Open one folder in the file manager on this PC."""
+    folder = Path(path)
+    if os.name == "nt":
+        try:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise AppError(f"MacRunner could not open the folder: {exc}", code="open_folder_failed", status=500) from None
+        return
+    command = ["open", str(folder)] if sys.platform == "darwin" else ["xdg-open", str(folder)]
+    try:
+        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise AppError(f"MacRunner could not open the folder: {exc}", code="open_folder_failed", status=500) from None
