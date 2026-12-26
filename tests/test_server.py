@@ -126,6 +126,7 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
         self.assertIn(b"./clipboard.js", body)
+        self.assertIn(b"./install-flow.js", body)
         self.assertIn(b"./readiness.js", body)
         self.assertIn(b"./vm-setup.js", body)
 
@@ -187,6 +188,27 @@ class StaticAndBasicsTests(ServerTestBase):
             b"resize-disk",
             b"refreshBackupsDom",
             b"refreshDiskDom",
+        ):
+            self.assertIn(marker, body)
+
+        status, headers, body = self.request("GET", "/static/install-flow.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createInstallFlowController",
+            b"/api/install/begin",
+            b"/api/install/commit",
+            b"/api/install/logs",
+            b"/api/install/pkg-guide",
+            b"uploadResumable",
+            b"cancelInstallUpload",
+            b"openInstallModal",
+            b"sendPkgToMac",
+            b"installModalHtml",
+            b"refreshAppsAfterInstall",
+            b"handleDrop",
+            b"handleDragEnter",
+            b"drop-overlay",
         ):
             self.assertIn(marker, body)
 

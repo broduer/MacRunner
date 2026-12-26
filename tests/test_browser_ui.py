@@ -2326,6 +2326,57 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.wait_for_selector("[data-pkg-guide]")
         self.assert_clean_console()
 
+    def test_folder_upload_drag_drop_overlay_and_drop_paths(self):
+        self.open_app()
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+
+        bundle = self.data_dir / "MacAppsSource" / "Demo.app"
+        self.page.set_input_files("#folder-input", str(bundle))
+        self.page.wait_for_selector('[data-action="launch-from-job"]', timeout=15000)
+        body_text = self.page.locator("#modal-body").inner_text()
+        self.assertIn("Demo.app", body_text)
+        self.assertIn("Installed", body_text)
+        self.assertIn("1 of 1 installed", self.page.locator("#modal-foot").inner_text())
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="folder app in library")
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+
+        overlay = self.page.evaluate("""() => {
+          const dt = new DataTransfer();
+          dt.items.add(new File(["hello"], "notes.txt", {type: "text/plain"}));
+          const fire = (type) => window.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: dt}));
+          fire("dragenter");
+          const first = document.getElementById("drop-overlay").hidden;
+          fire("dragenter");
+          fire("dragleave");
+          const nested = document.getElementById("drop-overlay").hidden;
+          fire("dragleave");
+          const done = document.getElementById("drop-overlay").hidden;
+          return {first, nested, done};
+        }""")
+        self.assertEqual(overlay, {"first": False, "nested": False, "done": True})
+
+        self.page.evaluate("""() => {
+          const dt = new DataTransfer();
+          dt.items.add(new File(["hello"], "notes.txt", {type: "text/plain"}));
+          window.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer: dt}));
+        }""")
+        self.page.wait_for_selector("#modal-body .job-row.is-error", timeout=10000)
+        self.assertIn("Unsupported file type", self.page.locator("#modal-body .job-row.is-error").inner_text())
+        self.assertIn("0 of 1 installed", self.page.locator("#modal-foot").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+
+        self.page.evaluate("""() => {
+          const dt = new DataTransfer();
+          dt.items.add(new File([new Uint8Array([1, 2, 3, 4])], "Drop Demo.dmg", {type: "application/octet-stream"}));
+          window.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer: dt}));
+        }""")
+        self.page.wait_for_selector("[data-pkg-guide]", timeout=15000)
+        self.assertIn("Drop Demo.dmg", self.page.locator("#modal-body").inner_text())
+        self.assert_clean_console()
+
     def test_mac_app_picker_returns_installed_app_to_library(self):
         self.open_app()
         self.page.locator('button[data-action="install"]').first.click()

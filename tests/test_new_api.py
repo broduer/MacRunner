@@ -449,7 +449,10 @@ class StaticUiTests(ApiTestBase):
     def test_upload_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
-        text = app_js.decode("utf-8")
+        self.assertIn("./install-flow.js", app_js.decode("utf-8"))
+        status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
+        self.assertEqual(status, 200)
+        text = flow_js.decode("utf-8")
         for marker in ("uploadResumable", "cancelInstallUpload"):
             self.assertIn(marker, text)
         status, _headers, css = self.request("GET", "/static/styles.css")
