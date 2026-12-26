@@ -6,7 +6,7 @@ import plistlib
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import bundle_size, directory_fingerprint
 from .icns import icon_bytes
@@ -148,7 +148,13 @@ def _build_info(
     )
 
 
-def _find_icon(app_dir: Path, fields: dict[str, Any]) -> bytes | None:
+def _check_cancel(cancel: Callable[[], None] | None) -> None:
+    if callable(cancel):
+        cancel()
+
+
+def _find_icon(app_dir: Path, fields: dict[str, Any], cancel: Callable[[], None] | None = None) -> bytes | None:
+    _check_cancel(cancel)
     resources = app_dir / "Contents" / "Resources"
     if not resources.is_dir():
         return None
@@ -169,6 +175,7 @@ def _find_icon(app_dir: Path, fields: dict[str, Any]) -> bytes | None:
             continue
         seen.add(candidate.lower())
         path = resources / candidate
+        _check_cancel(cancel)
         try:
             if path.is_file():
                 png = icon_bytes(path.read_bytes(), path.name)
@@ -182,6 +189,7 @@ def _find_icon(app_dir: Path, fields: dict[str, Any]) -> bytes | None:
     except OSError:
         icns_files = []
     for path in icns_files:
+        _check_cancel(cancel)
         try:
             png = icon_bytes(path.read_bytes(), path.name)
             if png:
@@ -191,7 +199,8 @@ def _find_icon(app_dir: Path, fields: dict[str, Any]) -> bytes | None:
     return None
 
 
-def inspect_bundle(app_dir: Path) -> BundleInfo:
+def inspect_bundle(app_dir: Path, cancel: Callable[[], None] | None = None) -> BundleInfo:
+    _check_cancel(cancel)
     app_dir = Path(app_dir)
     if not app_dir.is_dir():
         raise BundleError("The selected app bundle is not a folder.")
@@ -233,11 +242,16 @@ def inspect_bundle(app_dir: Path) -> BundleInfo:
             warnings.append("Info.plist does not name CFBundleExecutable and Contents/MacOS has several files.")
     if exe_path is not None:
         executable_present = True
+        _check_cancel(cancel)
         exe_meta = analyze_macho_file(exe_path)
+        _check_cancel(cancel)
 
-    icon_png = _find_icon(app_dir, fields)
-    size_bytes, file_count = bundle_size(app_dir)
-    fingerprint = directory_fingerprint(app_dir)
+    icon_png = _find_icon(app_dir, fields, cancel=cancel)
+    _check_cancel(cancel)
+    size_bytes, file_count = bundle_size(app_dir, cancel=cancel)
+    _check_cancel(cancel)
+    fingerprint = directory_fingerprint(app_dir, cancel=cancel)
+    _check_cancel(cancel)
     return _build_info(
         bundle_name=bundle_name,
         fields=fields,

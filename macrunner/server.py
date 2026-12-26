@@ -1361,7 +1361,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         claim = getattr(app.uploads, "claim_owner", None)
         release = getattr(app.uploads, "release_owner", None)
         if callable(claim):
-            claim(session_id, str(meta.get("filename") or "Install job"))
+            claim(session_id, str(meta.get("filename") or "Install job"), kind="install")
         keep_upload = False
         try:
             if meta["kind"] == "file":

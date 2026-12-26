@@ -71,7 +71,7 @@ class InstallJobManager:
         target, move_source = self._target_for(meta, source)
         claim = getattr(self.uploads, "claim_owner", None)
         if callable(claim):
-            claim(session_id, str(meta.get("filename") or "Install job"))
+            claim(session_id, str(meta.get("filename") or "Install job"), kind="install")
         job_id = secrets.token_hex(8)
         job: dict[str, Any] = {
             "id": job_id,
@@ -200,8 +200,8 @@ class InstallJobManager:
                 move_source=move_source,
                 log=log,
                 progress=progress,
+                cancel=check_cancel,
             )
-            check_cancel()
             app = result.get("app") if isinstance(result, dict) else None
             if not isinstance(app, dict):
                 raise AppError("MacRunner could not read the installed app details.", code="install_failed")

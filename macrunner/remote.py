@@ -257,25 +257,81 @@ class MacHost:
             opts.extend(["-i", str(Path(self.key_path).expanduser())])
         return opts
 
-    def _run_ssh(self, script: str, timeout: int = 120) -> tuple[int, bytes, bytes]:
+    @staticmethod
+    def _stop_process(proc: Any) -> None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+    def _run_ssh(
+        self,
+        script: str,
+        timeout: int = 120,
+        cancel_event: Any = None,
+    ) -> tuple[int, bytes, bytes]:
         self.validate()
         args = [self.ssh_path or "ssh", "-T", "-p", str(self.port), *self._common_opts(), self.destination, "sh -s"]
+        if cancel_event is None:
+            try:
+                proc = subprocess.run(
+                    args,
+                    input=script.encode("utf-8"),
+                    capture_output=True,
+                    timeout=timeout,
+                    creationflags=_creation_flags(),
+                )
+            except subprocess.TimeoutExpired:
+                return 124, b"", b"The command on the Mac timed out."
+            except OSError as exc:
+                raise RemoteError(f"Could not start SSH: {exc}") from None
+            return proc.returncode, proc.stdout, proc.stderr
+        if cancel_event.is_set():
+            return 499, b"", b""
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 args,
-                input=script.encode("utf-8"),
-                capture_output=True,
-                timeout=timeout,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 creationflags=_creation_flags(),
             )
-        except subprocess.TimeoutExpired:
-            return 124, b"", b"The command on the Mac timed out."
         except OSError as exc:
             raise RemoteError(f"Could not start SSH: {exc}") from None
-        return proc.returncode, proc.stdout, proc.stderr
+        done = threading.Event()
+        result: dict[str, Any] = {}
 
-    def run(self, script: str, timeout: int = 120) -> CommandResult:
-        code, stdout, stderr = self._run_ssh(script, timeout)
+        def communicate() -> None:
+            try:
+                result["value"] = proc.communicate(input=script.encode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - keep the wait error for the caller
+                result["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=communicate, name="macrunner-ssh-run", daemon=True).start()
+        deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
+        while not done.is_set():
+            if cancel_event.is_set():
+                self._stop_process(proc)
+                done.wait(5)
+                return 499, b"", b""
+            if deadline is not None and time.monotonic() >= deadline:
+                self._stop_process(proc)
+                done.wait(5)
+                return 124, b"", b"The command on the Mac timed out."
+            done.wait(0.05)
+        if result.get("error") is not None:
+            return 1, b"", str(result["error"]).encode("utf-8", "replace")
+        stdout, stderr = result.get("value", (b"", b""))
+        return proc.returncode, stdout, stderr
+
+    def run(self, script: str, timeout: int = 120, cancel_event: Any = None) -> CommandResult:
+        code, stdout, stderr = self._run_ssh(script, timeout, cancel_event=cancel_event)
         return CommandResult(
             code,
             stdout.decode("utf-8", "replace"),
@@ -739,20 +795,47 @@ echo "MACRUNNER_REMOVED"
         temp_name = f"transfer-{uuid.uuid4().hex[:12]}.bin"
         remote_rel = f".macrunner/incoming/{temp_name}"
         self.upload(source, remote_rel, timeout=timeout, cancel_event=cancel_event)
-        check_cancel()
         quoted_dir = shell_quote(remote_folder)
         quoted_name = shell_quote(filename)
         script = f"""set -eu
 TMP="$HOME/.macrunner/incoming/{temp_name}"
 DEST_DIR="$HOME"/{quoted_dir}
+DEST="$DEST_DIR"/{quoted_name}
+DONE="$HOME/.macrunner/incoming/{temp_name}.done"
 trap 'rm -f "$TMP"' EXIT
 mkdir -p "$DEST_DIR"
-mv -f "$TMP" "$DEST_DIR"/{quoted_name}
+mv -f "$TMP" "$DEST"
+touch "$DONE"
 echo "MACRUNNER_TRANSFER_SENT"
 """
-        result = self.run(script, timeout=120)
-        if not result.ok:
-            raise RemoteError(parse_remote_error(result))
+
+        def cleanup_move() -> None:
+            cleanup = f"""set -u
+TMP="$HOME/.macrunner/incoming/{temp_name}"
+DEST_DIR="$HOME"/{quoted_dir}
+DEST="$DEST_DIR"/{quoted_name}
+DONE="$HOME/.macrunner/incoming/{temp_name}.done"
+if [ -f "$DONE" ]; then
+  rm -f "$DEST"
+fi
+rm -f "$TMP" "$DONE"
+"""
+            try:
+                self.run(cleanup, timeout=30)
+            except RemoteError:
+                pass
+
+        try:
+            check_cancel()
+            result = self.run(script, timeout=120, cancel_event=cancel_event)
+            check_cancel()
+            if not result.ok:
+                raise RemoteError(parse_remote_error(result))
+        except RemoteError:
+            if cancel_event is not None and cancel_event.is_set():
+                cleanup_move()
+                raise RemoteError("The file transfer was canceled.", code="transfer_canceled", status=409) from None
+            raise
         return {
             "filename": filename,
             "folder": remote_folder,

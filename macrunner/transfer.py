@@ -107,7 +107,7 @@ class TransferManager:
         claim = getattr(self.uploads, "claim_owner", None)
         release = getattr(self.uploads, "release_owner", None)
         if callable(claim):
-            claim(session_id, str(meta.get("filename") or source.name or "File transfer"))
+            claim(session_id, str(meta.get("filename") or source.name or "File transfer"), kind="transfer")
         cancel_event = threading.Event()
         with self._sends_lock:
             self._sends[session_id] = cancel_event

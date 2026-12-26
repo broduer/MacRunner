@@ -122,8 +122,21 @@ class Library:
                 candidate = make(f"{identity.lower()}:{bundle_name}:{counter}")
             return candidate
 
-    def finalize_install(self, app_id: str, staging_dir: Path, record: dict[str, Any]) -> dict[str, Any]:
+    def finalize_install(
+        self,
+        app_id: str,
+        staging_dir: Path,
+        record: dict[str, Any],
+        *,
+        cancel: Any = None,
+    ) -> dict[str, Any]:
         """Move a prepared staging folder into the library and save its record."""
+
+        def check_cancel() -> None:
+            if callable(cancel):
+                cancel()
+
+        check_cancel()
         if not is_valid_app_id(app_id):
             raise LibraryError("The app id is not valid.")
         staging_dir = Path(staging_dir)
@@ -135,34 +148,44 @@ class Library:
             records = self._load_locked()
             previous = records.get(app_id)
             had_previous_dir = final_dir.exists()
+            installed = False
+            backed_up = False
             try:
-                if final_dir.exists():
-                    shutil.move(str(final_dir), str(backup_dir))
-                shutil.move(str(staging_dir), str(final_dir))
-            except OSError as exc:
-                if had_previous_dir and backup_dir.exists() and not final_dir.exists():
+                check_cancel()
+                if had_previous_dir:
                     try:
-                        shutil.move(str(backup_dir), str(final_dir))
-                    except OSError:
-                        pass
-                raise LibraryError(f"MacRunner could not save the installed app: {exc}", code="save_failed") from None
-            full_record = dict(record)
-            full_record["id"] = app_id
-            try:
-                records[app_id] = full_record
-                self._save_locked()
-            except Exception:
-                records.pop(app_id, None)
-                if previous is not None:
-                    records[app_id] = previous
-                # Roll back the folder too.
+                        shutil.move(str(final_dir), str(backup_dir))
+                        backed_up = True
+                    except OSError as exc:
+                        raise LibraryError(f"MacRunner could not save the installed app: {exc}", code="save_failed") from None
+                    check_cancel()
                 try:
-                    if final_dir.exists():
+                    shutil.move(str(staging_dir), str(final_dir))
+                    installed = True
+                except OSError as exc:
+                    raise LibraryError(f"MacRunner could not save the installed app: {exc}", code="save_failed") from None
+                check_cancel()
+                full_record = dict(record)
+                full_record["id"] = app_id
+                records[app_id] = full_record
+                try:
+                    self._save_locked()
+                except Exception:
+                    records.pop(app_id, None)
+                    if previous is not None:
+                        records[app_id] = previous
+                    raise
+            except Exception as exc:
+                # Roll back the folder too. A cancel after the move must not leave a new app.
+                try:
+                    if installed and final_dir.exists():
                         shutil.rmtree(final_dir, ignore_errors=True)
-                    if backup_dir.exists():
+                    if backed_up and backup_dir.exists() and not final_dir.exists():
                         shutil.move(str(backup_dir), str(final_dir))
                 except OSError:
                     pass
+                if isinstance(exc, OSError):
+                    raise LibraryError(f"MacRunner could not save the installed app: {exc}", code="save_failed") from None
                 raise
             if backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)

@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import bundle_names_from_paths, choose_bundle_name, find_app_bundles, validate_bundle_basename
 from .bundle import BundleError, BundleInfo, inspect_bundle, make_bundle_info_from_parts, parse_plist, plist_fields
@@ -106,15 +108,73 @@ def dmg_tool_label(data_dir: str | Path | None = None) -> str | None:
     return f"7-Zip ({path})"
 
 
-def _run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+def _check_cancel(cancel: Callable[[], None] | None) -> None:
+    if callable(cancel):
+        cancel()
+
+
+def _stop_process(proc: subprocess.Popen[bytes]) -> None:
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _run(
+    cmd: list[str],
+    timeout: int = 600,
+    cancel: Callable[[], None] | None = None,
+) -> subprocess.CompletedProcess:
+    if cancel is None:
+        try:
+            return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise DmgError("The DMG reader could not be started because its program file is missing.") from None
+        except subprocess.TimeoutExpired:
+            raise DmgError("Reading the DMG took too long and was stopped.", status=504) from None
+        except OSError as exc:
+            raise DmgError(f"The DMG reader could not be started: {exc}") from None
+    _check_cancel(cancel)
+    args = list(cmd)
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
         raise DmgError("The DMG reader could not be started because its program file is missing.") from None
-    except subprocess.TimeoutExpired:
-        raise DmgError("Reading the DMG took too long and was stopped.", status=504) from None
     except OSError as exc:
         raise DmgError(f"The DMG reader could not be started: {exc}") from None
+    done = threading.Event()
+    result: dict[str, Any] = {}
+
+    def communicate() -> None:
+        try:
+            result["value"] = proc.communicate()
+        except Exception as exc:  # noqa: BLE001 - keep the wait error for the caller
+            result["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=communicate, name="macrunner-dmg-reader", daemon=True).start()
+    deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
+    while not done.is_set():
+        try:
+            _check_cancel(cancel)
+        except Exception:
+            _stop_process(proc)
+            done.wait(5)
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            _stop_process(proc)
+            done.wait(5)
+            raise DmgError("Reading the DMG took too long and was stopped.", status=504)
+        done.wait(0.05)
+    if result.get("error") is not None:
+        raise DmgError(f"The DMG reader failed: {result['error']}")
+    stdout, stderr = result.get("value", (b"", b""))
+    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
 def parse_7z_slt(output: str) -> list[dict[str, Any]]:
@@ -172,8 +232,12 @@ def parse_7z_slt(output: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _list_dmg_entries(sevenzip: str, dmg_path: Path) -> list[dict[str, Any]]:
-    proc = _run([sevenzip, "l", "-slt", "-sccUTF-8", "--", str(dmg_path)], timeout=300)
+def _list_dmg_entries(
+    sevenzip: str,
+    dmg_path: Path,
+    cancel: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
+    proc = _run([sevenzip, "l", "-slt", "-sccUTF-8", "--", str(dmg_path)], timeout=300, cancel=cancel)
     stdout = proc.stdout.decode("utf-8", "replace")
     stderr = proc.stderr.decode("utf-8", "replace")
     if proc.returncode not in (0, 1):
@@ -189,16 +253,30 @@ def _list_dmg_entries(sevenzip: str, dmg_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def _seven_so(sevenzip: str, dmg_path: Path, entry_path: str, timeout: int = 600) -> bytes | None:
-    proc = _run([sevenzip, "e", "-so", "-y", "-sccUTF-8", str(dmg_path), entry_path], timeout=timeout)
+def _seven_so(
+    sevenzip: str,
+    dmg_path: Path,
+    entry_path: str,
+    timeout: int = 600,
+    cancel: Callable[[], None] | None = None,
+) -> bytes | None:
+    proc = _run([sevenzip, "e", "-so", "-y", "-sccUTF-8", str(dmg_path), entry_path], timeout=timeout, cancel=cancel)
     if proc.returncode not in (0, 1):
         return None
     return proc.stdout if proc.stdout else None
 
 
-def _seven_extract_file(sevenzip: str, dmg_path: Path, entry_path: str, out_dir: Path, timeout: int = 600) -> Path | None:
+def _seven_extract_file(
+    sevenzip: str,
+    dmg_path: Path,
+    entry_path: str,
+    out_dir: Path,
+    timeout: int = 600,
+    cancel: Callable[[], None] | None = None,
+) -> Path | None:
+    _check_cancel(cancel)
     out_dir.mkdir(parents=True, exist_ok=True)
-    proc = _run([sevenzip, "e", "-y", "-sccUTF-8", f"-o{out_dir}", str(dmg_path), entry_path], timeout=timeout)
+    proc = _run([sevenzip, "e", "-y", "-sccUTF-8", f"-o{out_dir}", str(dmg_path), entry_path], timeout=timeout, cancel=cancel)
     if proc.returncode not in (0, 1):
         return None
     wanted = Path(entry_path).name.lower()
@@ -301,8 +379,15 @@ def _pkg_only_error(packages: list[str]) -> DmgError:
     return DmgError(message, code="pkg_only_dmg", data={"packages": packages})
 
 
-def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInfo:
-    entries = _list_dmg_entries(sevenzip, dmg_path)
+def _inspect_dmg_7zip(
+    dmg_path: Path,
+    sevenzip: str,
+    workdir: Path,
+    cancel: Callable[[], None] | None = None,
+) -> BundleInfo:
+    _check_cancel(cancel)
+    entries = _list_dmg_entries(sevenzip, dmg_path, cancel=cancel)
+    _check_cancel(cancel)
     entries_by_lower = {str(entry["path"]).lower(): entry for entry in entries}
     bundle_names = bundle_names_from_paths([str(entry["path"]) for entry in entries])
     chosen = choose_bundle_name(bundle_names, dmg_path.stem)
@@ -325,7 +410,8 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
     plist_entry = entries_by_lower.get(f"{root_lower}/contents/info.plist")
     if not plist_entry or plist_entry["folder"]:
         raise DmgError("The app bundle in this DMG has no readable Contents/Info.plist.", code="invalid_bundle")
-    plist_bytes = _seven_so(sevenzip, dmg_path, str(plist_entry["path"]))
+    plist_bytes = _seven_so(sevenzip, dmg_path, str(plist_entry["path"]), cancel=cancel)
+    _check_cancel(cancel)
     if not plist_bytes:
         raise DmgError("MacRunner could not read Info.plist from this DMG.", code="invalid_bundle")
     try:
@@ -342,9 +428,11 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
         if exe_entry and not exe_entry["folder"] and not exe_entry["symlink"]:
             executable_present = True
             exe_dir = workdir / "executable"
-            extracted = _seven_extract_file(sevenzip, dmg_path, str(exe_entry["path"]), exe_dir)
+            extracted = _seven_extract_file(sevenzip, dmg_path, str(exe_entry["path"]), exe_dir, cancel=cancel)
             if extracted is not None:
+                _check_cancel(cancel)
                 exe_meta = analyze_macho_file(extracted)
+                _check_cancel(cancel)
             else:
                 warnings.append("The main executable could not be extracted for architecture analysis.")
             shutil.rmtree(exe_dir, ignore_errors=True)
@@ -352,7 +440,8 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
     icon_png: bytes | None = None
     icon_entry = _pick_icon_entry(entries_by_lower, chosen, fields)
     if icon_entry:
-        icon_data = _seven_so(sevenzip, dmg_path, icon_entry)
+        icon_data = _seven_so(sevenzip, dmg_path, icon_entry, cancel=cancel)
+        _check_cancel(cancel)
         if icon_data:
             icon_png = icon_bytes(icon_data, icon_entry)
             if icon_png is None:
@@ -360,9 +449,10 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
     if icon_png is None:
         # Last chance: a standalone PNG icon in Resources.
         for entry in entries:
+            _check_cancel(cancel)
             path_lower = str(entry["path"]).lower()
             if path_lower.startswith(root_lower + "/contents/resources/") and path_lower.endswith(".png") and not entry["folder"]:
-                data = _seven_so(sevenzip, dmg_path, str(entry["path"]), timeout=60)
+                data = _seven_so(sevenzip, dmg_path, str(entry["path"]), timeout=60, cancel=cancel)
                 if data and data.startswith(b"\x89PNG\r\n\x1a\n"):
                     icon_png = data
                     break
@@ -371,12 +461,15 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
     size_bytes = 0
     file_count = 0
     for entry in entries:
+        _check_cancel(cancel)
         path_lower = str(entry["path"]).lower()
         if path_lower.startswith(prefix) and not entry["folder"] and not entry["symlink"]:
             size_bytes += int(entry["size"] or 0)
             file_count += 1
 
+    _check_cancel(cancel)
     fingerprint = sha256_file(dmg_path)
+    _check_cancel(cancel)
     info = make_bundle_info_from_parts(
         bundle_name=bundle_name,
         plist=plist,
@@ -397,8 +490,12 @@ def _inspect_dmg_7zip(dmg_path: Path, sevenzip: str, workdir: Path) -> BundleInf
     return info
 
 
-def _run_hdiutil_attach(hdiutil: str, dmg_path: Path) -> tuple[str, str]:
-    proc = _run([hdiutil, "attach", "-plist", "-nobrowse", "-readonly", "-noautoopen", "-acceptlicense", str(dmg_path)], timeout=180)
+def _run_hdiutil_attach(
+    hdiutil: str,
+    dmg_path: Path,
+    cancel: Callable[[], None] | None = None,
+) -> tuple[str, str]:
+    proc = _run([hdiutil, "attach", "-plist", "-nobrowse", "-readonly", "-noautoopen", "-acceptlicense", str(dmg_path)], timeout=180, cancel=cancel)
     if proc.returncode != 0:
         detail = truncate(proc.stderr.decode("utf-8", "replace"), 400)
         raise DmgError("macOS could not mount this DMG." + (f" Details: {detail}" if detail else ""), code="dmg_unreadable")
@@ -420,9 +517,15 @@ def _run_hdiutil_attach(hdiutil: str, dmg_path: Path) -> tuple[str, str]:
     return mount_point, device
 
 
-def _inspect_dmg_hdiutil(dmg_path: Path, hdiutil: str) -> BundleInfo:
-    mount_point, device = _run_hdiutil_attach(hdiutil, dmg_path)
+def _inspect_dmg_hdiutil(
+    dmg_path: Path,
+    hdiutil: str,
+    cancel: Callable[[], None] | None = None,
+) -> BundleInfo:
+    _check_cancel(cancel)
+    mount_point, device = _run_hdiutil_attach(hdiutil, dmg_path, cancel=cancel)
     try:
+        _check_cancel(cancel)
         bundles = find_app_bundles(Path(mount_point), max_depth=5)
         if not bundles:
             packages = _find_pkg_names(Path(mount_point))
@@ -440,8 +543,10 @@ def _inspect_dmg_hdiutil(dmg_path: Path, hdiutil: str) -> BundleInfo:
                 if bundle.name == wanted:
                     chosen_path = bundle
                     break
-        info = inspect_bundle(chosen_path)
+        info = inspect_bundle(chosen_path, cancel=cancel)
+        _check_cancel(cancel)
         info.fingerprint = sha256_file(dmg_path)
+        _check_cancel(cancel)
         if len(bundles) > 1:
             others = [b.name for b in bundles if b != chosen_path]
             info.warnings.append(
@@ -456,8 +561,14 @@ def _inspect_dmg_hdiutil(dmg_path: Path, hdiutil: str) -> BundleInfo:
                 _run([hdiutil, "detach", detach_target, "-force", "-quiet"], timeout=60)
 
 
-def inspect_dmg(dmg_path: Path, workdir: Path | None = None, data_dir: str | Path | None = None) -> tuple[BundleInfo, str]:
+def inspect_dmg(
+    dmg_path: Path,
+    workdir: Path | None = None,
+    data_dir: str | Path | None = None,
+    cancel: Callable[[], None] | None = None,
+) -> tuple[BundleInfo, str]:
     """Inspect a DMG and return its main app bundle info plus the reader that was used."""
+    _check_cancel(cancel)
     dmg_path = Path(dmg_path).resolve()
     if not dmg_path.is_file():
         raise DmgError("The DMG file does not exist.")
@@ -472,7 +583,7 @@ def inspect_dmg(dmg_path: Path, workdir: Path | None = None, data_dir: str | Pat
         )
     kind, tool_path = tool
     if kind == "hdiutil":
-        return _inspect_dmg_hdiutil(dmg_path, tool_path), "hdiutil"
+        return _inspect_dmg_hdiutil(dmg_path, tool_path, cancel=cancel), "hdiutil"
     cleanup = None
     if workdir is None:
         cleanup = tempfile.TemporaryDirectory(prefix="macrunner-dmg-")
@@ -481,7 +592,7 @@ def inspect_dmg(dmg_path: Path, workdir: Path | None = None, data_dir: str | Pat
         workdir = Path(workdir)
         workdir.mkdir(parents=True, exist_ok=True)
     try:
-        return _inspect_dmg_7zip(dmg_path, tool_path, workdir), "7zip"
+        return _inspect_dmg_7zip(dmg_path, tool_path, workdir, cancel=cancel), "7zip"
     finally:
         if cleanup is not None:
             cleanup.cleanup()

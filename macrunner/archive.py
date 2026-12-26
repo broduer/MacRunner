@@ -23,6 +23,11 @@ MAX_TAR_LINK_TARGET = 4096
 ZIP_MAGIC = b"PK\x03\x04"
 
 
+def _check_cancel(cancel: Callable[[], None] | None) -> None:
+    if callable(cancel):
+        cancel()
+
+
 def has_zip_magic(path: Path) -> bool:
     try:
         with path.open("rb") as handle:
@@ -139,8 +144,14 @@ def _safe_zip_mode(info: zipfile.ZipInfo) -> int:
     return (info.external_attr >> 16) & 0xFFFF
 
 
-def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None = None) -> list[str]:
+def extract_zip_to(
+    zip_path: Path,
+    dest: Path,
+    log: Callable[[str], None] | None = None,
+    cancel: Callable[[], None] | None = None,
+) -> list[str]:
     """Extract a zip file into dest with path, size, mode and symlink checks."""
+    _check_cancel(cancel)
     warnings: list[str] = []
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -156,6 +167,7 @@ def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None
         if len(infos) > MAX_ZIP_FILES:
             raise AppError("This ZIP file contains too many entries (limit 250,000).", code="zip_too_large")
         for info in infos:
+            _check_cancel(cancel)
             name = info.filename
             if not name or name.endswith("/"):
                 continue
@@ -209,9 +221,17 @@ def extract_zip_to(zip_path: Path, dest: Path, log: Callable[[str], None] | None
                 continue
             try:
                 with archive.open(info) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                    while True:
+                        _check_cancel(cancel)
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+            except AppError:
+                raise
             except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
                 raise AppError(f"The ZIP file could not be extracted: {exc}", code="invalid_zip") from None
+            _check_cancel(cancel)
             permissions = mode & 0o777
             if permissions:
                 try:
@@ -495,18 +515,21 @@ def extract_tar_gz_to(tar_path: Path, dest: Path, log: Callable[[str], None] | N
     return unique
 
 
-def directory_fingerprint(app_dir: Path) -> str:
+def directory_fingerprint(app_dir: Path, cancel: Callable[[], None] | None = None) -> str:
     """A fast, stable fingerprint for an app bundle directory."""
+    _check_cancel(cancel)
     app_dir = Path(app_dir)
     digest = hashlib.sha256()
     digest.update(b"macrunner-bundle-v1\0")
     try:
         entries: list[tuple[str, os.stat_result | None, str]] = []
         for root, dirs, files in os.walk(app_dir, followlinks=False):
+            _check_cancel(cancel)
             dirs.sort()
             files.sort()
             root_path = Path(root)
             for name in dirs + files:
+                _check_cancel(cancel)
                 full = root_path / name
                 rel = full.relative_to(app_dir).as_posix()
                 try:
@@ -519,6 +542,7 @@ def directory_fingerprint(app_dir: Path) -> str:
                     continue
         entries.sort(key=lambda item: item[0])
         for rel, stat_result, link_target in entries:
+            _check_cancel(cancel)
             if stat_result is None:
                 digest.update(f"L\0{rel}\0{link_target}\0".encode("utf-8", "surrogateescape"))
             elif stat.S_ISDIR(stat_result.st_mode):
@@ -531,18 +555,28 @@ def directory_fingerprint(app_dir: Path) -> str:
                 if item.is_file() and not item.is_symlink():
                     digest.update(b"E\0" + item.name.encode("utf-8", "surrogateescape") + b"\0")
                     with item.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        while True:
+                            _check_cancel(cancel)
+                            chunk = handle.read(1024 * 1024)
+                            if not chunk:
+                                break
                             digest.update(chunk)
+        _check_cancel(cancel)
+    except AppError:
+        raise
     except OSError as exc:
         raise AppError(f"MacRunner could not read the app bundle: {exc}", code="bundle_unreadable") from None
     return digest.hexdigest()
 
 
-def bundle_size(app_dir: Path) -> tuple[int, int]:
+def bundle_size(app_dir: Path, cancel: Callable[[], None] | None = None) -> tuple[int, int]:
+    _check_cancel(cancel)
     total = 0
     count = 0
     for root, dirs, files in os.walk(app_dir, followlinks=False):
+        _check_cancel(cancel)
         for name in files:
+            _check_cancel(cancel)
             try:
                 full = Path(root) / name
                 if full.is_symlink():
@@ -555,8 +589,16 @@ def bundle_size(app_dir: Path) -> tuple[int, int]:
     return total, count
 
 
-def copy_app_bundle(src: Path, dest_parent: Path, bundle_name: str, *, move: bool = False) -> Path:
+def copy_app_bundle(
+    src: Path,
+    dest_parent: Path,
+    bundle_name: str,
+    *,
+    move: bool = False,
+    cancel: Callable[[], None] | None = None,
+) -> Path:
     """Copy or move an app bundle to dest_parent/bundle_name."""
+    _check_cancel(cancel)
     src = Path(src)
     dest_parent = Path(dest_parent)
     dest_parent.mkdir(parents=True, exist_ok=True)
@@ -566,14 +608,32 @@ def copy_app_bundle(src: Path, dest_parent: Path, bundle_name: str, *, move: boo
     ignore = shutil.ignore_patterns(".DS_Store", "._*")
     if move:
         try:
+            _check_cancel(cancel)
             shutil.move(str(src), str(dest))
+            _check_cancel(cancel)
             return dest
+        except AppError:
+            raise
         except OSError:
             pass
+
+    def checked_copy(source: Any, target: Any, *args: Any, **kwargs: Any) -> Any:
+        _check_cancel(cancel)
+        result = shutil.copy2(source, target, *args, **kwargs)
+        _check_cancel(cancel)
+        return result
+
     try:
-        shutil.copytree(src, dest, symlinks=True, ignore=ignore)
+        shutil.copytree(src, dest, symlinks=True, ignore=ignore, copy_function=checked_copy)
+    except AppError:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
     except (OSError, shutil.Error) as exc:
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
         raise AppError(f"MacRunner could not copy the app bundle: {exc}", code="copy_failed") from None
+    _check_cancel(cancel)
     return dest
 
 

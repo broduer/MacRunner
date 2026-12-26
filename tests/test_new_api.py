@@ -186,7 +186,7 @@ class BackgroundInstallApiTests(ApiTestBase):
         session_id = self._upload()
         calls = []
 
-        def fake_install(target, move_source=False, log=None, progress=None):
+        def fake_install(target, move_source=False, log=None, progress=None, cancel=None):
             calls.append((Path(target), move_source))
             if log:
                 log("Checking the uploaded app…")
@@ -245,7 +245,7 @@ class BackgroundInstallApiTests(ApiTestBase):
         entered = threading.Event()
         stop = threading.Event()
 
-        def fake_install(target, move_source=False, log=None, progress=None):
+        def fake_install(target, move_source=False, log=None, progress=None, cancel=None):
             entered.set()
             deadline = time.time() + 5
             while time.time() < deadline and not stop.is_set():
@@ -1039,6 +1039,10 @@ class StaticUiTests(ApiTestBase):
             "inPlace: true",
             "cancelUploadJob",
             "onUploadProgress",
+            "cancelAllInstallJobs",
+            "openCancelAllDialog",
+            "cancel-all-install-jobs",
+            "confirm-cancel-all-uploads",
         ):
             self.assertIn(marker, text)
         for forbidden in (
@@ -1092,6 +1096,12 @@ class StaticUiTests(ApiTestBase):
             "confirm-cancel-upload",
             "data-upload-progress",
             "restoreStorageFocus",
+            "active-upload-batch",
+            "cancel-all-install-jobs",
+            "confirm-cancel-all-uploads",
+            "Cancel all",
+            "__all__",
+            "job_kind",
         ):
             self.assertIn(marker, storage_text)
         self.assertNotIn("/api/install/", storage_text)
@@ -1104,7 +1114,7 @@ class StaticUiTests(ApiTestBase):
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         css_text = css.decode("utf-8")
-        for marker in (".storage-row", ".confirm-list", ".active-upload-in-use", ".active-upload-job", ".storage-clean-skipped"):
+        for marker in (".storage-row", ".confirm-list", ".active-upload-in-use", ".active-upload-job", ".active-upload-batch", ".storage-clean-skipped"):
             self.assertIn(marker, css_text)
 
 

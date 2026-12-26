@@ -19,7 +19,7 @@ class FakeUploads:
         self.claimed = []
         self.released = []
 
-    def claim_owner(self, session_id, job_name):
+    def claim_owner(self, session_id, job_name, kind="job"):
         self.claimed.append((session_id, job_name))
 
     def release_owner(self, session_id):
@@ -139,6 +139,169 @@ class MacHostTransferTests(unittest.TestCase):
             with self.assertRaises(RemoteError) as ctx:
                 self.host.send_file(source, folder="Downloads")
         self.assertIn("No space left on device", ctx.exception.message)
+
+    def test_run_with_cancel_event_stops_ssh_process(self):
+        import threading
+        import time
+
+        started = threading.Event()
+        killed = threading.Event()
+        outcome = {}
+
+        class FakePopen:
+            returncode = None
+
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                started.set()
+
+            def communicate(self, input=None):
+                self.input = input
+                killed.wait(3)
+                self.returncode = -9
+                return b"", b""
+
+            def kill(self):
+                killed.set()
+
+            def wait(self, timeout=None):
+                return 0 if killed.is_set() else None
+
+        cancel = threading.Event()
+
+        def run():
+            outcome["result"] = self.host.run("sleep 30", cancel_event=cancel)
+
+        with mock.patch.object(self.host, "validate"), mock.patch(
+            "macrunner.remote.subprocess.Popen", side_effect=lambda *args, **kwargs: FakePopen(*args, **kwargs)
+        ) as popen, mock.patch("macrunner.remote.subprocess.run") as plain_run:
+            thread = threading.Thread(target=run)
+            thread.start()
+            self.assertTrue(started.wait(2))
+            before = time.monotonic()
+            cancel.set()
+            thread.join(2)
+            elapsed = time.monotonic() - before
+        self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(killed.is_set())
+        self.assertEqual(outcome["result"].returncode, 499)
+        popen.assert_called_once()
+        plain_run.assert_not_called()
+
+    def test_send_file_cancel_during_final_move_cleans_temp_and_reports_canceled(self):
+        import threading
+
+        source = self.root / "My Report.pdf"
+        source.write_bytes(b"pdf-data")
+        cancel = threading.Event()
+        calls = []
+
+        def fake_run(script, timeout=120, cancel_event=None):
+            calls.append({"script": script, "timeout": timeout, "cancel_event": cancel_event})
+            if len(calls) == 1:
+                cancel_event.set()
+                return CommandResult(499, "", "")
+            return CommandResult(0, "", "")
+
+        with mock.patch.object(self.host, "validate"), mock.patch.object(self.host, "upload"), mock.patch.object(
+            self.host, "run", side_effect=fake_run
+        ):
+            with self.assertRaises(RemoteError) as ctx:
+                self.host.send_file(source, folder="Downloads/Work", cancel_event=cancel)
+        self.assertEqual(ctx.exception.code, "transfer_canceled")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("mv -f", calls[0]["script"])
+        self.assertIn("touch \"$DONE\"", calls[0]["script"])
+        self.assertIs(calls[0]["cancel_event"], cancel)
+        self.assertEqual(calls[1]["timeout"], 30)
+        self.assertIsNone(calls[1]["cancel_event"])
+        cleanup = calls[1]["script"]
+        self.assertIn("rm -f", cleanup)
+        self.assertIn("'My Report.pdf'", cleanup)
+        self.assertIn(".macrunner/incoming/transfer-", cleanup)
+        self.assertIn('if [ -f "$DONE" ]; then', cleanup)
+
+    def test_send_file_cancel_before_move_preserves_existing_destination(self):
+        import os
+        import re
+        import subprocess
+        import threading
+
+        source = self.root / "My Report.pdf"
+        source.write_bytes(b"new-data")
+        home = self.root / "remote-home"
+        dest = home / "Downloads" / "Work" / "My Report.pdf"
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"old-data")
+        incoming = home / ".macrunner" / "incoming"
+        incoming.mkdir(parents=True)
+        cancel = threading.Event()
+        calls = []
+        temp_path = {}
+
+        def fake_run(script, timeout=120, cancel_event=None):
+            calls.append(script)
+            if len(calls) == 1:
+                temp_name = re.search(r"transfer-[a-f0-9]{12}\.bin", script).group(0)
+                temp_path["name"] = temp_name
+                (incoming / temp_name).write_bytes(b"new-data")
+                cancel_event.set()
+                return CommandResult(499, "", "")
+            subprocess.run(["sh", "-c", script], check=True, env={**os.environ, "HOME": str(home)})
+            return CommandResult(0, "", "")
+
+        with mock.patch.object(self.host, "validate"), mock.patch.object(self.host, "upload"), mock.patch.object(
+            self.host, "run", side_effect=fake_run
+        ):
+            with self.assertRaises(RemoteError) as ctx:
+                self.host.send_file(source, folder="Downloads/Work", cancel_event=cancel)
+        self.assertEqual(ctx.exception.code, "transfer_canceled")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(dest.read_bytes(), b"old-data")
+        self.assertFalse((incoming / temp_path["name"]).exists())
+        self.assertFalse((incoming / (temp_path["name"] + ".done")).exists())
+
+    def test_send_file_cancel_after_move_removes_moved_destination(self):
+        import os
+        import re
+        import subprocess
+        import threading
+
+        source = self.root / "My Report.pdf"
+        source.write_bytes(b"new-data")
+        home = self.root / "remote-home-after"
+        dest = home / "Downloads" / "Work" / "My Report.pdf"
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"new-data")
+        incoming = home / ".macrunner" / "incoming"
+        incoming.mkdir(parents=True)
+        cancel = threading.Event()
+        calls = []
+        marker = {}
+
+        def fake_run(script, timeout=120, cancel_event=None):
+            calls.append(script)
+            if len(calls) == 1:
+                temp_name = re.search(r"transfer-[a-f0-9]{12}\.bin", script).group(0)
+                marker["path"] = incoming / (temp_name + ".done")
+                marker["path"].write_text("done", encoding="utf-8")
+                cancel_event.set()
+                return CommandResult(499, "", "")
+            subprocess.run(["sh", "-c", script], check=True, env={**os.environ, "HOME": str(home)})
+            return CommandResult(0, "", "")
+
+        with mock.patch.object(self.host, "validate"), mock.patch.object(self.host, "upload"), mock.patch.object(
+            self.host, "run", side_effect=fake_run
+        ):
+            with self.assertRaises(RemoteError) as ctx:
+                self.host.send_file(source, folder="Downloads/Work", cancel_event=cancel)
+        self.assertEqual(ctx.exception.code, "transfer_canceled")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(dest.exists())
+        self.assertFalse(marker["path"].exists())
 
     def test_download_streams_stdout_to_file(self):
         target = self.root / "downloads" / "report.pdf"

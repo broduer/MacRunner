@@ -105,6 +105,7 @@ class UploadStore:
         self.chunk_size = CHUNK_SIZE
         self._lock = threading.RLock()
         self._owners: dict[str, str] = {}
+        self._owner_kinds: dict[str, str] = {}
         self._leases: dict[str, tuple[str, float]] = {}
 
     # ---- sessions -------------------------------------------------------
@@ -143,19 +144,21 @@ class UploadStore:
             lease = self._active_lease_locked(session_id)
             return lease[0] if lease is not None else ""
 
-    def claim_owner(self, session_id: str, job_name: str) -> None:
+    def claim_owner(self, session_id: str, job_name: str, kind: str = "job") -> None:
         """Mark a live session as used by a running install or transfer job."""
         if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
             return
         name = str(job_name or "").strip() or "Upload job"
         with self._lock:
             self._owners[session_id] = name[:200]
+            self._owner_kinds[session_id] = str(kind or "job").strip()[:40] or "job"
             self._leases.pop(session_id, None)
 
     def release_owner(self, session_id: str) -> None:
         """Clear the running job mark for a session."""
         with self._lock:
             self._owners.pop(session_id, None)
+            self._owner_kinds.pop(session_id, None)
 
     def owner_of(self, session_id: str) -> str:
         with self._lock:
@@ -184,6 +187,7 @@ class UploadStore:
                     if child.is_dir() and child.stat().st_mtime < cutoff:
                         shutil.rmtree(child, ignore_errors=True)
                         if not child.exists():
+                            self._owner_kinds.pop(child.name, None)
                             removed += 1
                 except OSError:
                     continue
@@ -225,6 +229,11 @@ class UploadStore:
                     last_activity = child.stat().st_mtime
                     lease = self._active_lease_locked(child.name, now)
                     owner = self._owners.get(child.name, "") or (lease[0] if lease is not None else "")
+                    owner_kind = (
+                        self._owner_kinds.get(child.name, "") or "job"
+                        if self._owners.get(child.name)
+                        else ("upload" if lease is not None else "")
+                    )
                     if not owner and last_activity < now - ttl_seconds:
                         continue
                     meta = read_json(meta_path, None)
@@ -251,6 +260,7 @@ class UploadStore:
                             "age_seconds": round(max(0.0, now - created), 1),
                             "in_use": bool(owner),
                             "job_name": owner,
+                            "job_kind": owner_kind,
                         }
                     )
                 except OSError:
@@ -333,6 +343,7 @@ class UploadStore:
             return
         with self._lock:
             self._owners.pop(session_id, None)
+            self._owner_kinds.pop(session_id, None)
             self._leases.pop(session_id, None)
             shutil.rmtree(self.root / session_id, ignore_errors=True)
 
@@ -360,6 +371,7 @@ class UploadStore:
             if directory.exists():
                 raise AppError("MacRunner could not remove this upload session.", code="upload_failed", status=500)
             self._owners.pop(session_id, None)
+            self._owner_kinds.pop(session_id, None)
             self._leases.pop(session_id, None)
             return {
                 "removed": session_id,
