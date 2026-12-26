@@ -1039,6 +1039,46 @@ class BrowserRuntimeActionsTests(BrowserTestBase):
             self.assert_clean_console()
 
 
+class BrowserMacPickerTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=True)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=True)
+        self.host = FakeHost()
+        self.host.list_mac_apps = lambda: {
+            "apps": [
+                {
+                    "name": "Demo.app",
+                    "path": "/Applications/Demo.app",
+                    "folder": "/Applications",
+                    "modified_at": "2026-12-23T12:00:00Z",
+                }
+            ],
+            "count": 1,
+            "truncated": False,
+        }
+        self.app.runtime.get_host = lambda *args, **kwargs: self.host
+        self.app.runtime.doctor = _fake_doctor
+
+    def test_runtime_transfer_card_picker_does_not_open_install_dialog(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_selector("#runtime-transfer-host #transfer-card")
+        self.page.wait_for_selector('#runtime-transfer-host [data-action="open-mac-app-picker"]:not([disabled])')
+        button = self.page.locator('#runtime-transfer-host [data-action="open-mac-app-picker"]')
+        self.assertIn("Get app from Mac", button.inner_text())
+        button.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Get an app from the Mac'")
+        self.page.wait_for_selector(".mac-app-row")
+        self.assertEqual(self.page.locator(".mac-app-row").count(), 1)
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_timeout(150)
+        self.assertEqual(self.page.locator("#modal-root .modal").count(), 0)
+        self.assert_clean_console()
+
+
 class BrowserScreenTests(BrowserTestBase):
     def configure_app(self) -> None:
         self.fake_vnc = FakeVncServer(port_range=(5900, 5999)).start()
@@ -2932,7 +2972,6 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
                 esc: (value) => String(value ?? ""),
                 icon: () => "",
                 appIcon: () => "",
-                appCardHtml: () => "",
                 fmtBytes: (value) => `${Math.round(Number(value) || 0)} B`,
                 fmtDateTime: () => "",
                 sleep: async () => {},
@@ -2941,14 +2980,9 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
                 modalShell: ({ body = "", footer = "" } = {}) => body + footer,
                 openModal: (html, meta = {}) => { state.modal = { type: meta.type || "generic" }; },
                 bindAppIcons: () => {},
-                emptyLibraryPanel: () => "",
-                overviewApps: () => [],
                 refreshOverview: async () => {},
-                refreshRuntimeCard: () => {},
+                refreshAppsAfterInstall: () => {},
                 loadDoctor: () => {},
-                renderLibraryGrid: () => {},
-                renderRoute: () => {},
-                updateSidebar: () => {},
                 uploadError,
                 uploadResumable,
               });

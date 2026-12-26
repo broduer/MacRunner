@@ -773,12 +773,21 @@ class MacReturnApiTests(unittest.TestCase):
                 (
                     "/static/app.js",
                     (
+                        "./mac-picker.js",
                         "open-mac-app-picker",
+                        "restoreInstallModal",
+                    ),
+                ),
+                (
+                    "/static/mac-picker.js",
+                    (
+                        "createMacPickerController",
+                        "openMacAppPicker",
                         "return-mac-app",
                         "mac-app-list",
                         "/api/transfer/mac-apps",
                         "/api/transfer/mac-app",
-                        "Get app from Mac",
+                        "Get an app from the Mac",
                         "Bring app to library",
                         "mac-app-search",
                         "mac-app-return-error",

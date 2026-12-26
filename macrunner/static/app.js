@@ -2,6 +2,7 @@ import RFB from "./vendor/novnc/core/rfb.js";
 import { createAppActionsController } from "./app-actions.js";
 import { createClipboardController } from "./clipboard.js";
 import { createInstallFlowController, freshInstallState } from "./install-flow.js";
+import { createMacPickerController } from "./mac-picker.js";
 import { createReadinessController } from "./readiness.js";
 import { createRuntimeController } from "./runtime.js";
 import { createVmMaintenanceController } from "./vm-maintenance.js";
@@ -133,7 +134,6 @@ const state = {
   diskResult: null,
   diskResizeGb: null,
   transfer: { busy: false, mode: "", progress: 0, text: "", error: "", result: "", folder: "MacRunner", remotePath: "" },
-  macApps: { loading: false, loaded: false, apps: [], query: "", selected: "", busy: false, listError: "", returnError: "", returnLogId: "", returnToInstall: false, truncated: false, succeeded: false },
   storage: null,
   storageLoading: false,
   storageBusy: false,
@@ -311,10 +311,8 @@ const {
   handleDrop,
   handleFileInputChange,
   handleFolderInputChange,
-  installModalHtml,
-  loadInstallLogs,
   openInstallModal,
-  refreshAppsAfterInstall,
+  restoreInstallModal,
   sendPkgToMac,
 } = createInstallFlowController({
   state,
@@ -322,7 +320,6 @@ const {
   esc,
   icon,
   appIcon,
-  appCardHtml,
   fmtBytes,
   fmtDateTime,
   sleep,
@@ -331,16 +328,34 @@ const {
   modalShell,
   openModal,
   bindAppIcons,
-  emptyLibraryPanel,
-  overviewApps,
   refreshOverview,
-  refreshRuntimeCard,
+  refreshAppsAfterInstall: refreshAppsAfterLibraryChange,
   loadDoctor,
-  renderLibraryGrid,
-  renderRoute,
-  updateSidebar,
   uploadError,
   uploadResumable,
+});
+
+const {
+  handleChange: handleMacAppChange,
+  handleInput: handleMacAppInput,
+  loadMacApps,
+  openMacAppPicker,
+  returnMacApp,
+} = createMacPickerController({
+  state,
+  api,
+  esc,
+  icon,
+  fmtDate,
+  toast,
+  modalShell,
+  openModal,
+  closeModal,
+  isInstallRunning: () => Boolean(state.install?.running),
+  refreshOverview,
+  refreshLibraryAfterReturn: refreshAppsAfterLibraryChange,
+  refreshRuntimeLivePanel,
+  loadDoctor,
 });
 
 const {
@@ -2415,214 +2430,26 @@ function submitPasswordForm(event) {
   if (pending) pending(value);
 }
 
-/* ---------- Bring an installed app back from the Mac ---------- */
+/* ---------- Shared app view refresh ---------- */
 
-function resetMacApps(returnToInstall = false) {
-  state.macApps = { loading: false, loaded: false, apps: [], query: "", selected: "", busy: false, listError: "", returnError: "", returnLogId: "", returnToInstall, truncated: false, succeeded: false };
-}
-
-function openMacAppPicker({ returnToInstall = false } = {}) {
-  if (state.install.running) {
-    toast("Wait for the current install to finish, then get the app from the Mac.", "warn");
+function refreshAppsAfterLibraryChange() {
+  updateSidebar();
+  if (state.route === "library") {
+    renderLibraryGrid();
     return;
   }
-  resetMacApps(returnToInstall);
-  openModal(macAppPickerHtml(), {
-    type: "mac-apps",
-    dismissible: () => !state.macApps.busy,
-    onClose: handleMacAppPickerClose,
-  });
-  loadMacApps();
-}
-
-function handleMacAppPickerClose() {
-  const m = state.macApps;
-  const backToInstall = Boolean(m.returnToInstall) && !m.busy && !m.succeeded;
-  m.returnToInstall = false;
-  m.busy = false;
-  if (!backToInstall) return;
-  window.setTimeout(() => {
-    if (state.modal || state.install.running) return;
-    openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
-    loadInstallLogs();
-  }, 0);
-}
-
-function macAppFiltered() {
-  const query = String(state.macApps.query || "").trim().toLowerCase();
-  const apps = state.macApps.apps || [];
-  if (!query) return apps;
-  const words = query.split(/\s+/).filter(Boolean);
-  return apps.filter((app) => {
-    const hay = `${app.name || ""} ${app.folder || ""} ${app.path || ""}`.toLowerCase();
-    return words.every((word) => hay.includes(word));
-  });
-}
-
-function macAppRowHtml(app) {
-  const m = state.macApps;
-  const selected = m.selected === app.path;
-  const modified = app.modified_at ? `Modified ${fmtDate(app.modified_at)}` : "Modification date unknown";
-  const meta = [app.folder || "", modified].filter(Boolean).join(" · ");
-  return `<label class="mac-app-row ${selected ? "is-selected" : ""} ${m.busy ? "is-disabled" : ""}">
-    <input type="radio" name="mac-app-choice" value="${esc(app.path)}" ${selected ? "checked" : ""} ${m.busy ? "disabled" : ""}>
-    <span class="mac-app-row-icon">${icon("folder")}</span>
-    <span class="mac-app-row-main"><strong>${esc(app.name || "App")}</strong><span>${esc(meta)}</span></span>
-    <span class="mac-app-row-check">${icon("check", "icon-sm")}</span>
-  </label>`;
-}
-
-function macAppListHtml() {
-  const m = state.macApps;
-  if (m.loading) {
-    return `<div class="mac-app-empty"><span class="spinner"></span><span>Looking in /Applications on the Mac…</span></div>`;
-  }
-  if (m.listError) {
-    return `<div class="mac-app-empty is-error" role="alert">${icon("alert")}<strong>Could not list apps on the Mac</strong><span>${esc(m.listError)}</span><button class="btn btn-soft btn-sm" type="button" data-action="refresh-mac-apps">${icon("refresh")}Try again</button></div>`;
-  }
-  if (!m.loaded) return "";
-  const apps = m.apps || [];
-  if (!apps.length) {
-    return `<div class="mac-app-empty">${icon("info")}<strong>No apps found</strong><span>MacRunner looked in /Applications and ~/Applications on the Mac. Install the app there first, then refresh.</span></div>`;
-  }
-  const shown = macAppFiltered();
-  if (!shown.length) {
-    return `<div class="mac-app-empty">${icon("search")}<strong>No matches</strong><span>No app on the Mac matches “${esc(String(m.query || "").trim())}”. Try another name.</span></div>`;
-  }
-  return shown.map(macAppRowHtml).join("");
-}
-
-function macAppPickerBodyHtml() {
-  const m = state.macApps;
-  const disabled = m.busy || m.loading ? "disabled" : "";
-  const selectedApp = (m.apps || []).find((item) => item.path === m.selected);
-  const busy = m.busy
-    ? `<div class="mac-app-busy" role="status" aria-live="polite">
-        <div class="mac-app-busy-head"><span class="spinner"></span><strong>Copying ${esc(selectedApp?.name || "the app")} from the Mac…</strong></div>
-        <div class="progress is-indeterminate"><span></span></div>
-        <p>MacRunner downloads the app folder over SSH and adds it to your library. This can take a few minutes for a large app. Keep MacRunner open.</p>
-      </div>`
-    : "";
-  const logLink = m.returnLogId
-    ? `<a class="btn btn-ghost btn-sm" href="/api/install/logs/${encodeURIComponent(m.returnLogId)}/export" download>${icon("download")}Export install log</a>`
-    : "";
-  const error = m.returnError
-    ? `<div class="form-error mac-app-return-error" role="alert">${icon("alert")}<span>${esc(m.returnError)}</span>${logLink}</div>`
-    : "";
-  const truncated = m.loaded && m.truncated && !m.listError
-    ? `<p class="mac-app-note">${icon("info", "icon-sm")}<span>Showing the 300 newest apps. For an older app, run <code>macrunner return-app "/Applications/Name.app"</code> in a terminal.</span></p>`
-    : "";
-  return `${busy}${error}
-    <div class="mac-app-tools">
-      <div class="search-box mac-app-search">${icon("search")}<input class="input" id="mac-app-search" type="search" placeholder="Search apps on the Mac" value="${esc(m.query)}" autocomplete="off" aria-label="Search apps on the Mac" ${disabled}></div>
-      <button class="btn btn-ghost btn-sm" type="button" data-action="refresh-mac-apps" ${disabled}>${m.loading ? `<span class="spinner"></span>Refreshing…` : `${icon("refresh")}Refresh`}</button>
-    </div>
-    <div class="mac-app-list" id="mac-app-list" role="radiogroup" aria-label="Apps on the Mac">${macAppListHtml()}</div>
-    ${truncated}
-    <p class="mac-app-note">${icon("info", "icon-sm")}<span>MacRunner copies the app from the Mac and leaves the original in place. After it is added, press Launch in your library to run it.</span></p>`;
-}
-
-function macAppPickerFooterHtml() {
-  const m = state.macApps;
-  const selectedApp = (m.apps || []).find((item) => item.path === m.selected);
-  if (m.busy) {
-    return `<span class="install-hint" style="margin-right:auto;text-align:left">Copying ${esc(selectedApp?.name || "the app")} from the Mac. This window closes when the app is in your library.</span><button class="btn btn-primary" type="button" disabled><span class="spinner"></span>Copying…</button>`;
-  }
-  const canReturn = Boolean(m.selected) && m.loaded && !m.loading && !m.listError;
-  return `<button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button><button class="btn btn-primary" type="button" data-action="return-mac-app" id="return-mac-app-btn" ${canReturn ? "" : "disabled"}>${icon("download")}Bring app to library</button>`;
-}
-
-function macAppPickerHtml() {
-  return modalShell({
-    title: "Get an app from the Mac",
-    subtitle: "Choose an installed app from /Applications or ~/Applications. MacRunner copies it over SSH and adds it to your library.",
-    size: "modal-lg",
-    body: macAppPickerBodyHtml(),
-    footer: macAppPickerFooterHtml(),
-  });
-}
-
-function renderMacAppPicker({ focusSearch = false } = {}) {
-  if (state.modal?.type !== "mac-apps") return;
-  const body = document.getElementById("modal-body");
-  const foot = document.getElementById("modal-foot");
-  if (!body || !foot) return;
-  const scrollTop = body.scrollTop;
-  body.innerHTML = macAppPickerBodyHtml();
-  foot.innerHTML = macAppPickerFooterHtml();
-  body.scrollTop = scrollTop;
-  const closeBtn = document.querySelector("#modal-root .modal-close");
-  if (closeBtn) closeBtn.disabled = state.macApps.busy;
-  if (focusSearch && !state.macApps.busy) {
-    const input = document.getElementById("mac-app-search");
-    if (input) input.focus({ preventScroll: true });
-  }
-}
-
-async function loadMacApps({ force = false } = {}) {
-  const m = state.macApps;
-  if (state.modal?.type !== "mac-apps" || m.busy || m.loading) return;
-  if (m.loaded && !force) return;
-  m.loading = true;
-  m.listError = "";
-  m.returnError = "";
-  m.returnLogId = "";
-  renderMacAppPicker();
-  try {
-    const data = await api("/api/transfer/mac-apps");
-    if (state.modal?.type !== "mac-apps" || state.macApps !== m) return;
-    m.apps = Array.isArray(data.apps) ? data.apps.filter((item) => item && item.path && item.name) : [];
-    m.truncated = Boolean(data.truncated);
-    m.loaded = true;
-    if (m.selected && !m.apps.some((item) => item.path === m.selected)) m.selected = "";
-    if (!m.selected && m.apps.length === 1) m.selected = m.apps[0].path;
-  } catch (error) {
-    if (state.modal?.type !== "mac-apps" || state.macApps !== m) return;
-    m.loaded = false;
-    m.listError = error.message || "MacRunner could not list apps on the Mac.";
-  } finally {
-    if (state.modal?.type === "mac-apps" && state.macApps === m) {
-      m.loading = false;
-      renderMacAppPicker({ focusSearch: !m.busy && !m.listError });
+  if (state.route === "overview") {
+    if (state.vnc.status === "idle") {
+      renderRoute({ preserveFocus: true });
+    } else {
+      const container = document.getElementById("overview-apps");
+      if (container) {
+        const apps = overviewApps().slice(0, 6);
+        container.innerHTML = apps.length ? apps.map(appCardHtml).join("") : emptyLibraryPanel();
+        bindAppIcons(container);
+      }
+      refreshRuntimeCard();
     }
-  }
-}
-
-async function returnMacApp() {
-  const m = state.macApps;
-  if (state.modal?.type !== "mac-apps" || m.busy || m.loading || !m.loaded) return;
-  const app = (m.apps || []).find((item) => item.path === m.selected);
-  if (!app) {
-    toast("Choose an app from the Mac first.", "warn");
-    return;
-  }
-  m.busy = true;
-  m.returnError = "";
-  m.returnLogId = "";
-  renderMacAppPicker();
-  try {
-    const data = await api("/api/transfer/mac-app", { method: "POST", json: { path: app.path } });
-    if (state.macApps !== m) return;
-    const added = data?.app || {};
-    const name = added.name || app.name || "The app";
-    m.busy = false;
-    m.succeeded = true;
-    m.returnToInstall = false;
-    closeModal({ force: true });
-    toast(`${name} was added to your library.`, "success", 6000);
-    for (const warning of data?.warnings || []) toast(warning, "warn", 8000);
-    await refreshOverview({ refresh: true, silent: true });
-    refreshAppsAfterInstall();
-    if (state.route === "runtime") refreshRuntimeLivePanel(true);
-    loadDoctor({ refresh: true, quiet: true });
-    loadInstallLogs();
-  } catch (error) {
-    if (state.macApps !== m) return;
-    m.busy = false;
-    m.returnError = error.message || "MacRunner could not bring the app back from the Mac.";
-    m.returnLogId = error.logId || error.data?.log_id || "";
-    if (state.modal?.type === "mac-apps") renderMacAppPicker();
-    toast(m.returnError, "error", 7000);
   }
 }
 
@@ -2813,9 +2640,17 @@ async function handleDocumentClick(event) {
       connectVNC();
       toast("Run the .pkg in the display, then use Get app from Mac to add the app to your library.", "info", 7000);
       break;
-    case "open-mac-app-picker":
-      openMacAppPicker({ returnToInstall: actionEl.dataset.returnInstall === "true" });
+    case "open-mac-app-picker": {
+      const returnToInstall = actionEl.dataset.returnInstall === "true";
+      const outcome = await openMacAppPicker();
+      if (returnToInstall && !outcome.blocked && !outcome.busy && !outcome.succeeded) {
+        window.setTimeout(() => {
+          if (state.modal || state.install.running) return;
+          restoreInstallModal();
+        }, 0);
+      }
       break;
+    }
     case "refresh-mac-apps":
       loadMacApps({ force: true });
       break;
@@ -2899,18 +2734,10 @@ function handleDocumentInput(event) {
   if (!target || !target.id) return;
   if (clipboard.handleInput(target)) return;
   if (handleVmSetupInput(target)) return;
+  if (handleMacAppInput(target)) return;
   if (target.id === "library-search") {
     state.library.query = target.value;
     renderLibraryGrid();
-  } else if (target.id === "mac-app-search") {
-    state.macApps.query = target.value;
-    if (state.macApps.selected && !macAppFiltered().some((item) => item.path === state.macApps.selected)) {
-      state.macApps.selected = "";
-    }
-    const list = document.getElementById("mac-app-list");
-    if (list) list.innerHTML = macAppListHtml();
-    const foot = document.getElementById("modal-foot");
-    if (foot) foot.innerHTML = macAppPickerFooterHtml();
   } else if (target.closest?.("#runtime-form")) {
     state.settingsDirty = true;
     updateDirtyNote();
@@ -2922,6 +2749,7 @@ function handleDocumentChange(event) {
   const target = event.target;
   if (!target) return;
   if (clipboard.handleChange(target)) return;
+  if (handleMacAppChange(target)) return;
   if (target.id === "preflight-app") {
     readiness.selectApp(target.value || "");
     document.getElementById("preflight-app")?.focus();
@@ -2930,19 +2758,6 @@ function handleDocumentChange(event) {
   if (target.id === "library-sort") {
     state.library.sort = target.value;
     renderLibraryGrid();
-    return;
-  }
-  if (target.name === "mac-app-choice") {
-    state.macApps.selected = target.value;
-    state.macApps.returnError = "";
-    state.macApps.returnLogId = "";
-    document.querySelector(".mac-app-return-error")?.remove();
-    document.querySelectorAll(".mac-app-row").forEach((row) => {
-      const radio = row.querySelector('input[name="mac-app-choice"]');
-      row.classList.toggle("is-selected", Boolean(radio?.checked));
-    });
-    const foot = document.getElementById("modal-foot");
-    if (foot) foot.innerHTML = macAppPickerFooterHtml();
     return;
   }
   if (target.matches?.('input[name="runtime-mode"]')) {

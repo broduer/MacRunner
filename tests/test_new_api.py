@@ -504,6 +504,45 @@ class StaticUiTests(ApiTestBase):
             self.assertIn(marker, actions_text)
         self.assertNotIn("state.install", actions_text)
 
+    def test_mac_picker_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        self.assertIn("./mac-picker.js", app_text)
+        self.assertNotIn("function openMacAppPicker(", app_text)
+        self.assertNotIn("function renderMacAppPicker(", app_text)
+        self.assertNotIn("function returnMacApp(", app_text)
+        self.assertNotIn("/api/transfer/mac-apps", app_text)
+        status, _headers, picker_js = self.request("GET", "/static/mac-picker.js")
+        self.assertEqual(status, 200)
+        picker_text = picker_js.decode("utf-8")
+        for marker in (
+            "createMacPickerController",
+            "openMacAppPicker",
+            "returnMacApp",
+            "macAppPickerHtml",
+            "Get an app from the Mac",
+            "Bring app to library",
+            "/api/transfer/mac-apps",
+            "/api/transfer/mac-app",
+            "mac-app-list",
+            "mac-app-search",
+            "mac-app-return-error",
+            "error.logId",
+        ):
+            self.assertIn(marker, picker_text)
+        for forbidden in (
+            "state.install",
+            "installModalHtml",
+            "loadInstallLogs",
+            "openInstallModal",
+            "refreshAppsAfterInstall",
+        ):
+            self.assertNotIn(forbidden, picker_text)
+        status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
+        self.assertEqual(status, 200)
+        self.assertIn("restoreInstallModal", flow_js.decode("utf-8"))
+
     def test_upload_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)

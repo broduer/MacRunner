@@ -137,6 +137,9 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"./runtime.js", body)
         self.assertNotIn(b"function runtimePageHtml(", body)
         self.assertNotIn(b"async function startVm(", body)
+        self.assertIn(b"./mac-picker.js", body)
+        self.assertNotIn(b"function openMacAppPicker(", body)
+        self.assertNotIn(b"function returnMacApp(", body)
         self.assertIn(b"/api/support/bundle", body)
         self.assertIn(b"Download support bundle", body)
         self.assertIn(b"/api/support/bundle/preview", body)
@@ -249,6 +252,7 @@ class StaticAndBasicsTests(ServerTestBase):
             b"releaseJobPayload",
             b"freshInstallState",
             b"openInstallModal",
+            b"restoreInstallModal",
             b"sendPkgToMac",
             b"installModalHtml",
             b"refreshAppsAfterInstall",
@@ -258,6 +262,30 @@ class StaticAndBasicsTests(ServerTestBase):
         ):
             self.assertIn(marker, body)
         self.assertNotIn(b"activeXhr", body)
+
+        status, headers, body = self.request("GET", "/static/mac-picker.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createMacPickerController",
+            b"openMacAppPicker",
+            b"returnMacApp",
+            b"macAppPickerHtml",
+            b"Get an app from the Mac",
+            b"Bring app to library",
+            b"/api/transfer/mac-apps",
+            b"/api/transfer/mac-app",
+            b"mac-app-list",
+            b"mac-app-search",
+            b"mac-app-return-error",
+            b"error.logId",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"state.install", body)
+        self.assertNotIn(b"installModalHtml", body)
+        self.assertNotIn(b"loadInstallLogs", body)
+        self.assertNotIn(b"openInstallModal", body)
+        self.assertNotIn(b"refreshAppsAfterInstall", body)
 
         status, headers, body = self.request("GET", "/static/upload.js")
         self.assertEqual(status, 200)

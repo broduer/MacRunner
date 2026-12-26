@@ -10,7 +10,6 @@ export function createInstallFlowController({
   esc,
   icon,
   appIcon,
-  appCardHtml,
   fmtBytes,
   fmtDateTime,
   sleep,
@@ -19,14 +18,9 @@ export function createInstallFlowController({
   modalShell,
   openModal,
   bindAppIcons,
-  emptyLibraryPanel,
-  overviewApps,
   refreshOverview,
-  refreshRuntimeCard,
+  refreshAppsAfterInstall,
   loadDoctor,
-  renderLibraryGrid,
-  renderRoute,
-  updateSidebar,
   uploadError,
   uploadResumable,
 }) {
@@ -333,11 +327,15 @@ export function createInstallFlowController({
     if (state.modal?.type === "install") renderInstallModal();
   }
 
-  function openInstallModal() {
+  function openInstallModal({ reset = true } = {}) {
     if (state.install.running) return;
-    state.install = freshInstallState();
+    if (reset) state.install = freshInstallState();
     openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
     loadInstallLogs();
+  }
+
+  function restoreInstallModal() {
+    openInstallModal({ reset: false });
   }
 
   async function sendPkgToMac(jobId) {
@@ -531,27 +529,6 @@ export function createInstallFlowController({
     toast("Canceling the upload…", "info", 3000);
   }
 
-  function refreshAppsAfterInstall() {
-    updateSidebar();
-    if (state.route === "library") {
-      renderLibraryGrid();
-      return;
-    }
-    if (state.route === "overview") {
-      if (state.vnc.status === "idle") {
-        renderRoute({ preserveFocus: true });
-      } else {
-        const container = document.getElementById("overview-apps");
-        if (container) {
-          const apps = overviewApps().slice(0, 6);
-          container.innerHTML = apps.length ? apps.map(appCardHtml).join("") : emptyLibraryPanel();
-          bindAppIcons(container);
-        }
-        refreshRuntimeCard();
-      }
-    }
-  }
-
   async function startInstallJobs(jobs) {
     const list = (jobs || []).filter(Boolean);
     if (!list.length) return;
@@ -664,10 +641,8 @@ export function createInstallFlowController({
     handleDrop,
     handleFileInputChange,
     handleFolderInputChange,
-    installModalHtml,
-    loadInstallLogs,
     openInstallModal,
-    refreshAppsAfterInstall,
+    restoreInstallModal,
     sendPkgToMac,
   };
 }
