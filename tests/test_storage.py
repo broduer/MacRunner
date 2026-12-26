@@ -168,6 +168,12 @@ class StorageManagerTests(unittest.TestCase):
         self.assertEqual(active[0]["bytes"], 4)
         self.assertEqual(snap["active_uploads_bytes"], 4)
 
+    def test_upload_ttl_out_of_range_values_are_clamped(self):
+        low = StorageManager(self.root, upload_max_age_hours=-5)
+        high = StorageManager(self.root, upload_max_age_hours=9999)
+        self.assertEqual(low.upload_max_age_hours, 1.0)
+        self.assertEqual(high.upload_max_age_hours, 720.0)
+
     def test_setup_marks_cache_and_staging_unsafe(self):
         snap = self.manager.snapshot(setup_active=True)
         items = self.items(snap)

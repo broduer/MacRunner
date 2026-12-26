@@ -365,6 +365,42 @@ class StorageApiTests(ApiTestBase):
         self.assertEqual(status, 404)
         self.assertEqual(error["error"]["code"], "not_found")
 
+    def test_remove_now_deletes_a_partial_upload_session(self):
+        created = self.app.uploads.create("file", "Uploading.dmg")
+        session_id = created["session_id"]
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(b"chunk"), 5, total=50)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        part = session_dir / "files" / ".Uploading.dmg.upload.part"
+        self.assertTrue(part.is_file())
+
+        status, _headers, data = self.json_request("DELETE", f"/api/runtime/storage/uploads/{session_id}")
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["removed"], session_id)
+        self.assertEqual(data["removed_bytes"], 5)
+        self.assertEqual(data["removed_files"], 1)
+        self.assertFalse(session_dir.exists())
+        status, _headers, error = self.json_request("GET", f"/api/install/upload/{session_id}")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "upload_not_found")
+
+    def test_expired_upload_session_is_hidden_and_removed_while_server_runs(self):
+        created = self.app.uploads.create("file", "Old.dmg")
+        session_id = created["session_id"]
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(b"old"), 3, total=10)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        old = time.time() - 48 * 3600
+        os.utime(session_dir, (old, old))
+
+        status, _headers, data = self.json_request("GET", "/api/runtime/storage")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["active_uploads"], [])
+        self.assertEqual(data["active_uploads_bytes"], 0)
+        status, _headers, error = self.json_request("GET", f"/api/install/upload/{session_id}")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "upload_not_found")
+        self.assertFalse(session_dir.exists())
+
     def test_storage_clean_ignores_unknown_and_path_like_ids(self):
         protected = self.data_dir / "vm" / "macOS.qcow2"
         protected.parent.mkdir(parents=True, exist_ok=True)

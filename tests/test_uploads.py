@@ -3,10 +3,12 @@
 import io
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from macrunner.uploads import UploadStore
@@ -367,6 +369,23 @@ class UploadStoreTests(unittest.TestCase):
         self.assertEqual((fresh_dir / "files" / ".fresh.dmg.upload.part").read_bytes(), b"new")
         self.assertEqual(context.uploads.status(fresh_id)["total_bytes"], 3)
 
+    def test_upload_ttl_env_out_of_range_values_are_clamped(self):
+        cases = (
+            ("-5", 1.0),
+            ("0", 1.0),
+            ("0.5", 1.0),
+            ("720.5", 720.0),
+            ("9999", 720.0),
+            ("inf", 720.0),
+            ("-inf", 1.0),
+            ("nan", 24.0),
+            ("   ", 24.0),
+        )
+        for raw, expected in cases:
+            with self.subTest(value=raw):
+                with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": raw}):
+                    self.assertEqual(UploadStore(self.data_dir).max_age_hours, expected)
+
     def test_upload_ttl_env_sets_session_limit(self):
         with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "2"}):
             self.assertEqual(UploadStore(self.data_dir).max_age_hours, 2.0)
@@ -376,6 +395,87 @@ class UploadStoreTests(unittest.TestCase):
             self.assertEqual(UploadStore(self.data_dir).max_age_hours, 1.0)
         with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "9999"}):
             self.assertEqual(UploadStore(self.data_dir).max_age_hours, 720.0)
+
+    def test_session_expires_while_cleanup_timer_runs(self):
+        real_time = time.time
+        clock = {"now": real_time()}
+        with mock.patch("macrunner.uploads.time", SimpleNamespace(time=lambda: clock["now"])):
+            store = UploadStore(self.data_dir, max_age_hours=1.0)
+            session_id = store.create("file", "running.dmg")["session_id"]
+            store.write_chunk(session_id, None, 0, io.BytesIO(b"part"), 4, total=10)
+            session_dir = self.data_dir / "tmp" / "uploads" / session_id
+            stop = store.start_cleanup_timer(0.05)
+            try:
+                time.sleep(0.15)
+                self.assertTrue(session_dir.is_dir())
+                self.assertEqual(len(store.active_sessions()), 1)
+                clock["now"] += 2 * 3600
+                deadline = real_time() + 2.0
+                while session_dir.exists() and real_time() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(session_dir.exists())
+                self.assertEqual(store.active_sessions(), [])
+                with self.assertRaises(AppError) as ctx:
+                    store.status(session_id)
+                self.assertEqual(ctx.exception.code, "upload_not_found")
+                self.assertEqual(ctx.exception.status, 404)
+            finally:
+                stop.set()
+
+    def test_remove_now_waits_for_an_upload_in_progress_and_deletes_files(self):
+        session_id = self.begin_file("uploading.dmg")["session_id"]
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingReader(io.BytesIO):
+            def read(self, size=-1):
+                started.set()
+                release.wait(3)
+                return super().read(size)
+
+        upload_result: dict[str, object] = {}
+
+        def upload() -> None:
+            try:
+                upload_result["chunk"] = self.store.write_chunk(
+                    session_id, None, 0, BlockingReader(b"12345678"), 8, total=8
+                )
+            except Exception as exc:  # pragma: no cover - asserted below
+                upload_result["error"] = exc
+
+        uploader = threading.Thread(target=upload)
+        uploader.start()
+        self.assertTrue(started.wait(2))
+        remove_result: dict[str, object] = {}
+
+        def remove() -> None:
+            try:
+                remove_result["value"] = self.store.remove_session(session_id)
+            except Exception as exc:  # pragma: no cover - asserted below
+                remove_result["error"] = exc
+
+        remover = threading.Thread(target=remove)
+        remover.start()
+        time.sleep(0.1)
+        self.assertTrue(remover.is_alive())
+        self.assertTrue(session_dir.is_dir())
+        release.set()
+        uploader.join(2)
+        remover.join(2)
+        self.assertFalse(uploader.is_alive())
+        self.assertFalse(remover.is_alive())
+        self.assertNotIn("error", upload_result, upload_result.get("error"))
+        self.assertTrue(upload_result["chunk"]["complete"])
+        self.assertNotIn("error", remove_result, remove_result.get("error"))
+        self.assertEqual(remove_result["value"]["removed"], session_id)
+        self.assertEqual(remove_result["value"]["removed_bytes"], 8)
+        self.assertEqual(remove_result["value"]["removed_files"], 1)
+        self.assertFalse(session_dir.exists())
+        with self.assertRaises(AppError) as ctx:
+            self.store.write_chunk(session_id, None, 0, io.BytesIO(b"x"), 1, total=1)
+        self.assertEqual(ctx.exception.code, "upload_not_found")
+        self.assertEqual(ctx.exception.status, 404)
 
     def test_cleanup_timer_removes_expired_sessions_while_server_runs(self):
         old_id = self.begin_file("timer-old.dmg")["session_id"]
