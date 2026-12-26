@@ -525,7 +525,10 @@ class StaticUiTests(ApiTestBase):
     def test_tunnel_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
-        self.assertIn("Display on demand", app_js.decode("utf-8"))
+        self.assertNotIn("Display on demand", app_js.decode("utf-8"))
+        status, _headers, display_js = self.request("GET", "/static/display.js")
+        self.assertEqual(status, 200)
+        self.assertIn("Display on demand", display_js.decode("utf-8"))
 
     def test_macos_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")

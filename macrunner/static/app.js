@@ -2588,10 +2588,7 @@ async function poll() {
     if (setupIsActive(state.vmSetup)) loadVmSetup({ silent: true });
     const data = await refreshOverview({ silent: true });
     if (data) {
-      if (state.route === "runtime") {
-        await loadSshKey({ force: false });
-        await loadStorage({ silent: true });
-      }
+      if (state.route === "runtime") await loadSshKey({ force: false });
       syncLive();
       await maybeAutoConnectDisplay();
     }

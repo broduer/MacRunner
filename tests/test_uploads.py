@@ -1,6 +1,8 @@
 """Tests for resumable upload sessions."""
 
+import http.client
 import io
+import json
 import os
 import tempfile
 import threading
@@ -476,6 +478,48 @@ class UploadStoreTests(unittest.TestCase):
             self.store.write_chunk(session_id, None, 0, io.BytesIO(b"x"), 1, total=1)
         self.assertEqual(ctx.exception.code, "upload_not_found")
         self.assertEqual(ctx.exception.status, 404)
+
+    def test_server_cleanup_timer_removes_session_that_expires_while_running(self):
+        from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            context = AppContext(data_dir)
+            with mock.patch("macrunner.uploads.UPLOAD_CLEANUP_INTERVAL_SECONDS", 0.05):
+                server = make_server("127.0.0.1", 0, app_context=context)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                created = context.uploads.create("file", "Live.dmg")
+                session_id = created["session_id"]
+                context.uploads.write_chunk(session_id, None, 0, io.BytesIO(b"part"), 4, total=10)
+                session_dir = data_dir / "tmp" / "uploads" / session_id
+                self.assertTrue(session_dir.is_dir())
+                old = time.time() - 48 * 3600
+                os.utime(session_dir, (old, old))
+                deadline = time.time() + 3
+                while session_dir.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(session_dir.exists())
+                host, port = server.server_address
+                connection = http.client.HTTPConnection(host, port, timeout=10)
+                try:
+                    connection.request(
+                        "GET",
+                        f"/api/install/upload/{session_id}",
+                        headers={ACCESS_KEY_HEADER: server.access_key},
+                    )
+                    response = connection.getresponse()
+                    body = json.loads(response.read().decode("utf-8"))
+                finally:
+                    connection.close()
+                self.assertEqual(response.status, 404)
+                self.assertEqual(body["error"]["code"], "upload_not_found")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+                context.runtime.close()
 
     def test_cleanup_timer_removes_expired_sessions_while_server_runs(self):
         old_id = self.begin_file("timer-old.dmg")["session_id"]
