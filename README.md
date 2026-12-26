@@ -334,6 +334,8 @@ MacRunner needs only Python 3.10 or newer; the backend uses the standard library
 python3 -m unittest discover -s tests
 ```
 
+GitHub Actions runs the static checks and both test suites on each push in `.github/workflows/ci.yml`. The system Python job runs without Playwright, so the browser tests skip there. The browser job installs Chromium and runs all tests.
+
 Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated `config.plist`:
 
 ```
