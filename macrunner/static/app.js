@@ -183,9 +183,11 @@ const storage = createStorageController({
 
 const {
   cancelActiveUpload,
+  cancelAllInstallJobs,
   cleanStorage,
   handleChange: handleStorageChange,
   loadStorage,
+  openCancelAllDialog,
   openCancelUploadDialog,
   openCleanStorageDialog,
   refreshStorageDom,
@@ -2290,6 +2292,12 @@ async function handleDocumentClick(event) {
       break;
     case "confirm-cancel-upload":
       cancelActiveUpload(actionEl.dataset.sessionId);
+      break;
+    case "cancel-all-install-jobs":
+      openCancelAllDialog();
+      break;
+    case "confirm-cancel-all-uploads":
+      cancelAllInstallJobs();
       break;
     case "refresh-log":
       loadVmLogs();

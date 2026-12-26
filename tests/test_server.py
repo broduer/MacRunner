@@ -196,6 +196,10 @@ class StaticAndBasicsTests(ServerTestBase):
             b"/api/runtime/storage",
             b"/api/runtime/storage/clean",
             b"/api/runtime/storage/uploads/",
+            b"active-upload-batch",
+            b"cancel-all-install-jobs",
+            b"confirm-cancel-all-uploads",
+            b"Cancel all",
         ):
             self.assertIn(marker, body)
         self.assertNotIn(b"/api/install/", body)

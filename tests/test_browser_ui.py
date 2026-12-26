@@ -371,10 +371,11 @@ class BrowserTestBase(unittest.TestCase):
                     pass
                 self._tmp.cleanup()
 
-    def open_app(self) -> None:
+    def open_app(self, page=None) -> None:
+        target = page or self.page
         url = f"{self.base_url}/?key={self.server.access_key}"
-        self.page.goto(url, wait_until="domcontentloaded")
-        self.page.wait_for_selector("#page h1", timeout=10000)
+        target.goto(url, wait_until="domcontentloaded")
+        target.wait_for_selector("#page h1", timeout=10000)
 
     def assert_clean_console(self) -> None:
         self.page.wait_for_timeout(150)
@@ -1103,12 +1104,19 @@ class BrowserStorageTests(BrowserTestBase):
         )
         return session_id
 
-    def open_runtime_storage(self) -> None:
-        self.open_app()
-        self.page.locator('a.nav-item[href="#/runtime"]').click()
-        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
-        self.page.wait_for_selector("#runtime-storage-host #storage-card")
-        self.page.wait_for_selector("#runtime-storage-host #active-uploads")
+    def open_runtime_storage(self, page=None) -> None:
+        target = page or self.page
+        self.open_app(target)
+        target.locator('a.nav-item[href="#/runtime"]').click()
+        target.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+        target.wait_for_selector("#runtime-storage-host #storage-card")
+        target.wait_for_selector("#runtime-storage-host #active-uploads")
+
+    def new_tab(self):
+        page = self.context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        return page, errors
 
     def age_upload(self, session_id, hours=2):
         session_dir = self.data_dir / "tmp" / "uploads" / session_id
@@ -1340,6 +1348,200 @@ class BrowserStorageTests(BrowserTestBase):
             page.close()
         self.assert_clean_console()
 
+    def test_batch_install_jobs_show_one_progress_line_and_cancel_all_confirmation(self):
+        first_id = "c" * 24
+        second_id = "d" * 24
+        self.open_app()
+        page = self.context.new_page()
+        try:
+            page.route(
+                f"{self.base_url}/harness",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body='<!doctype html><html><body><main id="main"><div id="runtime-storage-host"></div><div id="modal-root"></div></main></body></html>',
+                ),
+            )
+            page.goto(f"{self.base_url}/harness")
+            page.evaluate(
+                r"""async (ids) => {
+              const { createStorageController } = await import("/static/storage.js");
+              const nowIso = new Date().toISOString();
+              const makeSession = (id, filename, expires) => ({
+                session_id: id, kind: "file", filename, bytes: 1024, file_count: 1,
+                created_at: nowIso, last_activity_at: nowIso, expires_at: expires, age_seconds: 30,
+                in_use: true, job_name: filename, job_kind: "install",
+              });
+              const sessions = [
+                makeSession(ids.firstId, "First.dmg", "2026-12-27T00:00:00Z"),
+                makeSession(ids.secondId, "Second.dmg", "2026-12-27T01:00:00Z"),
+              ];
+              const state = {
+                storage: null, storageLoading: false, storageBusy: false, storageUploadBusy: "",
+                storageCancelBusy: "", storageError: "", storageSelected: null,
+                install: {
+                  running: true, currentSessionId: "", cancellable: false,
+                  jobs: [
+                    { id: "j1", name: "First.dmg", status: "uploading", statusText: "Uploading First.dmg…", progress: 0.2, sessionId: ids.firstId },
+                    { id: "j2", name: "Second.dmg", status: "uploading", statusText: "Uploading Second.dmg…", progress: 0.6, sessionId: ids.secondId },
+                  ],
+                },
+                transfer: { busy: false, sessionId: "", fileName: "", progress: 0, text: "" },
+                modal: null,
+              };
+              const calls = [];
+              const canceled = [];
+              const toasts = [];
+              const api = async (path, options = {}) => {
+                const method = options.method || "GET";
+                calls.push([method, path]);
+                if (method === "GET" && path === "/api/runtime/storage") {
+                  const remaining = sessions.filter((item) => !canceled.includes(item.session_id));
+                  return { ok: true, data_dir: "", total_reclaimable_bytes: 0, items: [], active_uploads: remaining, active_uploads_bytes: remaining.length * 1024 };
+                }
+                return { ok: true };
+              };
+              const esc = (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+              const controller = createStorageController({
+                state, api, esc,
+                icon: () => "",
+                fmtBytes: (value) => `${Math.round(Number(value) || 0)} B`,
+                fmtDateTime: () => "Dec 27, 2026, 12:00 AM",
+                toast: (message, kind) => { toasts.push({ message, kind }); },
+                showError: () => {},
+                modalShell: (options) => `<div class="modal" role="dialog"><h2 id="modal-title">${esc(options.title)}</h2><div id="modal-body">${options.body}</div><div id="modal-foot">${options.footer}</div></div>`,
+                openModal: (html) => { document.getElementById("modal-root").innerHTML = html; state.modal = { type: "confirm" }; },
+                closeModal: () => { document.getElementById("modal-root").innerHTML = ""; state.modal = null; },
+                cancelUploadJob: async (sessionId) => { canceled.push(sessionId); return { handled: true }; },
+              });
+              document.addEventListener("click", (event) => {
+                const button = event.target.closest?.("button[data-action]");
+                if (!button || button.disabled) return;
+                if (button.dataset.action === "cancel-all-install-jobs") controller.openCancelAllDialog();
+                else if (button.dataset.action === "confirm-cancel-all-uploads") controller.cancelAllInstallJobs();
+                else if (button.dataset.action === "close-modal") { document.getElementById("modal-root").innerHTML = ""; state.modal = null; }
+              });
+              window.__batchHarness = { state, controller, calls, canceled, toasts };
+              await controller.loadStorage();
+            }""",
+                {"firstId": first_id, "secondId": second_id},
+            )
+            batch = page.locator("#storage-card [data-upload-batch]")
+            self.assertEqual(batch.count(), 1)
+            self.assertEqual(batch.get_attribute("data-upload-batch-count"), "2")
+            batch_text = batch.inner_text()
+            self.assertIn("Install jobs (2)", batch_text)
+            self.assertIn("Installing 2 jobs · 40%", batch_text)
+            self.assertEqual(batch.locator("[data-upload-progress-text]").count(), 1)
+            self.assertEqual(batch.locator("[data-upload-progress-bar] span").evaluate("(el) => el.style.width"), "40%")
+            cancel_all = batch.locator('button[data-action="cancel-all-install-jobs"]')
+            self.assertEqual(cancel_all.inner_text().strip(), "Cancel all")
+            for session_id in (first_id, second_id):
+                row = page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+                self.assertIn("In use by", row.inner_text())
+                self.assertFalse(row.locator("[data-upload-job]").is_visible())
+                self.assertFalse(row.locator('button[data-action="cancel-active-upload"]').is_visible())
+                remove = row.locator('button[data-action="remove-active-upload"]')
+                self.assertEqual(remove.inner_text().strip(), "In use")
+                self.assertTrue(remove.is_disabled())
+
+            page.evaluate(
+                """() => {
+                  const harness = window.__batchHarness;
+                  window.__batchNode = document.querySelector('#storage-card [data-upload-batch]');
+                  harness.state.install.jobs[0].progress = 0.8;
+                  harness.state.install.jobs[1].progress = 0.6;
+                  harness.controller.refreshStorageDom();
+                }"""
+            )
+            self.assertEqual(page.evaluate("() => window.__batchNode === document.querySelector('#storage-card [data-upload-batch]')"), True)
+            self.assertIn("Installing 2 jobs · 70%", batch.locator("[data-upload-progress-text]").inner_text())
+            self.assertEqual(batch.locator("[data-upload-progress-bar] span").evaluate("(el) => el.style.width"), "70%")
+
+            cancel_all.click()
+            page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Cancel all install jobs?'")
+            modal_text = page.locator("#modal-body").inner_text()
+            self.assertIn("First.dmg", modal_text)
+            self.assertIn("Second.dmg", modal_text)
+            self.assertEqual(page.evaluate("() => window.__batchHarness.canceled"), [])
+            page.locator('#modal-foot [data-action="close-modal"]').click()
+            self.assertEqual(page.evaluate("() => window.__batchHarness.canceled"), [])
+
+            cancel_all.click()
+            page.wait_for_selector('[data-action="confirm-cancel-all-uploads"]')
+            page.locator('[data-action="confirm-cancel-all-uploads"]').click()
+            page.wait_for_function(
+                "() => window.__batchHarness.toasts.some((item) => item.message === 'Canceled 2 jobs. The upload sessions are free.')"
+            )
+            self.assertEqual(page.evaluate("() => window.__batchHarness.canceled"), [first_id, second_id])
+            page.wait_for_function("() => !document.querySelector('#storage-card [data-upload-batch]')")
+            page.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')")
+            self.assertEqual(page.evaluate("() => window.__batchHarness.state.storage.active_uploads"), [])
+            self.assertEqual(page.evaluate("() => window.__batchHarness.calls.filter(([m, p]) => m === 'POST' && p.endsWith('/cancel'))"), [])
+        finally:
+            page.close()
+        self.assert_clean_console()
+
+    def test_batch_background_install_jobs_cancel_all_through_real_server(self):
+        entered = threading.Event()
+        lock = threading.Lock()
+        seen: set[str] = set()
+
+        def fake_install(target, move_source=False, log=None, progress=None, cancel=None):
+            name = Path(target).name
+            with lock:
+                seen.add(name)
+                if len(seen) >= 2:
+                    entered.set()
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if callable(cancel):
+                    cancel()
+                if progress:
+                    progress(0.5, f"Installing {name}…")
+                time.sleep(0.03)
+            return {"app": {"id": "abc123abc123", "name": "Batch", "bundle_name": "Batch.app"}, "warnings": []}
+
+        first_id = self.begin_upload("Batch One.dmg", b"one", total=3)
+        second_id = self.begin_upload("Batch Two.dmg", b"two", total=3)
+        session_ids = [first_id, second_id]
+        with mock.patch.object(self.app.installer, "install_path", side_effect=fake_install):
+            jobs = [self.app.install_jobs.start(session_id) for session_id in session_ids]
+            try:
+                self.assertTrue(entered.wait(3))
+                self.open_runtime_storage()
+                batch = self.page.locator("#storage-card [data-upload-batch]")
+                batch.wait_for(timeout=5000)
+                self.assertEqual(batch.get_attribute("data-upload-batch-count"), "2")
+                self.assertIn("Installing 2 jobs · Working…", batch.inner_text())
+                for session_id in session_ids:
+                    row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+                    self.assertIn("In use by Batch", row.inner_text())
+                    self.assertFalse(row.locator('button[data-action="cancel-active-upload"]').is_visible())
+                    remove = row.locator('button[data-action="remove-active-upload"]')
+                    self.assertEqual(remove.inner_text().strip(), "In use")
+                    self.assertTrue(remove.is_disabled())
+
+                batch.locator('button[data-action="cancel-all-install-jobs"]').click()
+                self.page.wait_for_function(
+                    "() => document.querySelector('#modal-title')?.textContent === 'Cancel all install jobs?'"
+                )
+                self.page.locator('[data-action="confirm-cancel-all-uploads"]').click()
+                self.page.wait_for_function(
+                    "() => document.querySelector('#toast-root')?.textContent.includes('Canceled 2 jobs. The upload sessions are free.')",
+                    timeout=10000,
+                )
+                self.page.wait_for_function("() => !document.querySelector('#storage-card [data-upload-batch]')")
+                self.page.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')")
+                for job, session_id in zip(jobs, session_ids):
+                    final = self.app.install_jobs.wait(job["id"], 5) or {}
+                    self.assertEqual(final.get("status"), "canceled")
+                    self.assertFalse((self.data_dir / "tmp" / "uploads" / session_id).exists())
+            finally:
+                for session_id in session_ids:
+                    self.app.install_jobs.cancel_session(session_id)
+        self.assert_clean_console()
+
     def test_transfer_job_shows_in_use_row_in_app_and_frees_after_end(self):
         started = threading.Event()
         release = threading.Event()
@@ -1534,6 +1736,253 @@ class BrowserStorageTests(BrowserTestBase):
             )
         finally:
             self.page.evaluate("() => { if (window.__realXhr) window.XMLHttpRequest = window.__realXhr; }")
+        self.assert_clean_console()
+
+    def test_second_tab_sees_in_use_lease_conflict_then_clears_when_first_tab_cancels(self):
+        tab1, tab1_errors = self.new_tab()
+        try:
+            self.open_runtime_storage(tab1)
+            tab1.evaluate(
+                """() => {
+                  const realXhr = window.XMLHttpRequest;
+                  window.__realXhr = realXhr;
+                  window.__holdingXhr = null;
+                  class HoldingXhr {
+                    constructor() { this.upload = {}; }
+                    open(method, url) { this.url = url; window.__holdingXhr = this; }
+                    setRequestHeader() {}
+                    abort() { if (this.onabort) this.onabort(); }
+                    send() {}
+                  }
+                  window.XMLHttpRequest = HoldingXhr;
+                }"""
+            )
+            try:
+                tab1.set_input_files(
+                    "#transfer-file-input",
+                    {"name": "Conflict.dmg", "mimeType": "application/octet-stream", "buffer": b"hold-me"},
+                )
+                tab1.wait_for_function("() => Boolean(window.__holdingXhr)", timeout=10000)
+                active = self.app.uploads.active_sessions()
+                self.assertEqual(len(active), 1)
+                session_id = active[0]["session_id"]
+                self.assertTrue(active[0]["in_use"])
+                self.assertEqual(active[0]["job_name"], "Conflict.dmg")
+                self.assertEqual(active[0]["job_kind"], "upload")
+                session_dir = self.data_dir / "tmp" / "uploads" / session_id
+                self.assertTrue(session_dir.is_dir())
+
+                self.open_runtime_storage()
+                row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+                row.wait_for(timeout=5000)
+                self.assertIn("In use by Conflict.dmg", row.inner_text())
+                remove = row.locator('button[data-action="remove-active-upload"]')
+                self.assertEqual(remove.inner_text().strip(), "In use")
+                self.assertTrue(remove.is_disabled())
+                self.assertTrue(row.locator('button[data-action="cancel-active-upload"]').is_visible())
+
+                conflict = self.page.evaluate(
+                    """async (id) => {
+                      const response = await fetch(`/api/runtime/storage/uploads/${id}`, { method: "DELETE" });
+                      const body = await response.json();
+                      return { status: response.status, body };
+                    }""",
+                    session_id,
+                )
+                self.assertEqual(conflict["status"], 409)
+                self.assertEqual(conflict["body"]["error"]["code"], "upload_in_use")
+                self.assertTrue(session_dir.is_dir())
+                self.page.wait_for_timeout(100)
+                self.console_errors = [message for message in self.console_errors if "409" not in message]
+
+                first_row = tab1.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+                first_row.locator('button[data-action="cancel-active-upload"]').click()
+                tab1.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Cancel this job?'")
+                tab1.locator('[data-action="confirm-cancel-upload"]').click()
+                tab1.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')", timeout=15000)
+                _wait_until(lambda: not session_dir.exists(), timeout=10, label="conflict upload session removed")
+
+                self.page.locator('[data-action="refresh-storage"]').click()
+                self.page.wait_for_function("() => !document.querySelector('#storage-card .active-upload-row')", timeout=10000)
+                self.assertIn("No active upload sessions.", self.page.locator("#active-uploads").inner_text())
+            finally:
+                tab1.evaluate("() => { if (window.__realXhr) window.XMLHttpRequest = window.__realXhr; }")
+        finally:
+            tab1.close()
+        self.assertEqual(tab1_errors, [])
+        self.assert_clean_console()
+
+    def test_second_tab_sees_in_use_then_clears_when_lease_expires(self):
+        self.app.uploads.lease_seconds = 2.0
+        session_id = self.begin_upload("Expire.dmg", b"lease-bytes", total=100)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        tab1, tab1_errors = self.new_tab()
+        try:
+            self.open_app(tab1)
+            self.open_runtime_storage()
+            lease = tab1.evaluate(
+                """async (id) => {
+                  const response = await fetch(`/api/install/upload/${id}/lease`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ job_name: "Expire.dmg" }),
+                  });
+                  return { status: response.status, body: await response.json() };
+                }""",
+                session_id,
+            )
+            self.assertEqual(lease["status"], 200)
+            self.assertTrue(lease["body"]["leased"])
+
+            self.page.locator('[data-action="refresh-storage"]').click()
+            row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+            row.wait_for(timeout=5000)
+            self.assertIn("In use by Expire.dmg", row.inner_text())
+            remove = row.locator('button[data-action="remove-active-upload"]')
+            self.assertEqual(remove.inner_text().strip(), "In use")
+            self.assertTrue(remove.is_disabled())
+
+            self.page.wait_for_timeout(2200)
+            active = {item["session_id"]: item for item in self.app.uploads.active_sessions()}
+            self.assertFalse(active[session_id]["in_use"])
+            self.assertEqual(active[session_id]["job_kind"], "")
+            self.page.locator('[data-action="refresh-storage"]').click()
+            self.page.wait_for_function(
+                """(id) => {
+                  const row = document.querySelector(`#storage-card .active-upload-row[data-upload-session="${id}"]`);
+                  if (!row) return false;
+                  const button = row.querySelector('button[data-action="remove-active-upload"]');
+                  return !row.textContent.includes("In use") && button && !button.disabled && button.textContent.includes("Remove now");
+                }""",
+                arg=session_id,
+                timeout=10000,
+            )
+            row.locator('button[data-action="remove-active-upload"]').click()
+            self.page.wait_for_function(
+                "(id) => !document.querySelector(`#storage-card .active-upload-row[data-upload-session=\"${id}\"]`)",
+                arg=session_id,
+                timeout=10000,
+            )
+            self.assertFalse(session_dir.exists())
+        finally:
+            tab1.close()
+        self.assertEqual(tab1_errors, [])
+        self.assert_clean_console()
+
+    def test_second_tab_sees_in_use_then_clears_when_first_tab_releases_lease(self):
+        session_id = self.begin_upload("Release.dmg", b"release!", total=8)
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        tab1, tab1_errors = self.new_tab()
+        try:
+            self.open_app(tab1)
+            tab1.evaluate(
+                """async (id) => {
+                  const realXhr = window.XMLHttpRequest;
+                  window.__realXhr = realXhr;
+                  window.__holdingXhr = null;
+                  window.__leaseCalls = [];
+                  class HoldingXhr {
+                    constructor() { this.upload = {}; }
+                    open(method, url) { this.method = method; this.url = url; window.__holdingXhr = this; }
+                    setRequestHeader() {}
+                    abort() { if (this.onabort) this.onabort(); }
+                    send(body) { this.body = body; }
+                    complete() {
+                      this.status = 200;
+                      this.responseText = JSON.stringify({ uploaded: 8, complete: true });
+                      if (this.onload) this.onload();
+                    }
+                  }
+                  window.XMLHttpRequest = HoldingXhr;
+                  const api = async (path, options = {}) => {
+                    const headers = { ...(options.headers || {}) };
+                    let body;
+                    if (options.json !== undefined) {
+                      headers["Content-Type"] = "application/json";
+                      body = JSON.stringify(options.json);
+                    }
+                    const response = await fetch(path, { method: options.method || "GET", headers, body, cache: "no-store" });
+                    let data = null;
+                    try { data = await response.json(); } catch { data = null; }
+                    if (!response.ok) {
+                      const error = new Error(data?.error?.message || `Upload failed (HTTP ${response.status}).`);
+                      error.code = data?.error?.code || "upload_failed";
+                      error.status = response.status;
+                      throw error;
+                    }
+                    return data;
+                  };
+                  const { createUploadTransport } = await import("/static/upload.js");
+                  const transport = createUploadTransport({
+                    api: async (path, options = {}) => {
+                      window.__leaseCalls.push([options.method || "GET", path]);
+                      return api(path, options);
+                    },
+                    sleep: async () => {},
+                  });
+                  const file = new File([new Uint8Array(8)], "Release.dmg");
+                  window.__uploadDone = transport.uploadResumable(id, null, file, {
+                    fileKey: "Release.dmg",
+                    total: 8,
+                    lease: true,
+                  }).then(
+                    (result) => ({ ok: true, result }),
+                    (error) => ({ ok: false, code: error.code, message: error.message }),
+                  );
+                }""",
+                session_id,
+            )
+            tab1.wait_for_function("() => Boolean(window.__holdingXhr)", timeout=10000)
+            active = self.app.uploads.active_sessions()
+            self.assertEqual(len(active), 1)
+            self.assertTrue(active[0]["in_use"])
+            self.assertEqual(active[0]["job_name"], "Release.dmg")
+            self.assertEqual(active[0]["job_kind"], "upload")
+
+            self.open_runtime_storage()
+            row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+            row.wait_for(timeout=5000)
+            self.assertIn("In use by Release.dmg", row.inner_text())
+            remove = row.locator('button[data-action="remove-active-upload"]')
+            self.assertEqual(remove.inner_text().strip(), "In use")
+            self.assertTrue(remove.is_disabled())
+
+            tab1.evaluate("() => window.__holdingXhr.complete()")
+            outcome = tab1.evaluate("() => window.__uploadDone")
+            self.assertTrue(outcome["ok"], outcome)
+            self.assertEqual(outcome["result"], {"ok": True, "uploaded": 8, "complete": True})
+            lease_calls = tab1.evaluate("() => window.__leaseCalls")
+            self.assertIn(["POST", f"/api/install/upload/{session_id}/lease"], lease_calls)
+            self.assertIn(["DELETE", f"/api/install/upload/{session_id}/lease"], lease_calls)
+
+            active = {item["session_id"]: item for item in self.app.uploads.active_sessions()}
+            self.assertIn(session_id, active)
+            self.assertFalse(active[session_id]["in_use"])
+            self.assertEqual(active[session_id]["job_kind"], "")
+            self.assertTrue(session_dir.is_dir())
+
+            self.page.locator('[data-action="refresh-storage"]').click()
+            self.page.wait_for_function(
+                """(id) => {
+                  const row = document.querySelector(`#storage-card .active-upload-row[data-upload-session="${id}"]`);
+                  if (!row) return false;
+                  const button = row.querySelector('button[data-action="remove-active-upload"]');
+                  return !row.textContent.includes("In use") && button && !button.disabled && button.textContent.includes("Remove now");
+                }""",
+                arg=session_id,
+                timeout=10000,
+            )
+            row.locator('button[data-action="remove-active-upload"]').click()
+            self.page.wait_for_function(
+                "(id) => !document.querySelector(`#storage-card .active-upload-row[data-upload-session=\"${id}\"]`)",
+                arg=session_id,
+                timeout=10000,
+            )
+            self.assertFalse(session_dir.exists())
+            tab1.evaluate("() => { if (window.__realXhr) window.XMLHttpRequest = window.__realXhr; }")
+        finally:
+            tab1.close()
+        self.assertEqual(tab1_errors, [])
         self.assert_clean_console()
 
     def _rewrite_upload_created_at(self, session_id, hours_ago):
@@ -2879,7 +3328,7 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.failed_log_id = ""
         self.original_install_path = self.app.installer.install_path
 
-        def fake_install(target, move_source=False, log=None, progress=None):
+        def fake_install(target, move_source=False, log=None, progress=None, cancel=None):
             name = Path(target).name
             if name == "Demo.app":
                 if self.fail_demo_install:
@@ -2894,7 +3343,7 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
                     error.log_id = log_id
                     self.failed_log_id = log_id
                     raise error
-                return self.original_install_path(target, move_source=move_source, log=log, progress=progress)
+                return self.original_install_path(target, move_source=move_source, log=log, progress=progress, cancel=cancel)
             log_id = self.app.install_logs.start(source_name=name, kind="dmg")
             self.app.install_logs.append(log_id, f"Reading {name}")
             self.app.install_logs.finish(
