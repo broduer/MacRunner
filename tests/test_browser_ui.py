@@ -2150,6 +2150,37 @@ class BrowserLaunchProgressTests(BrowserTestBase):
         self.assertIn("SSH did not answer within 180 seconds.", self.page.locator("#toast-root").inner_text())
         self.assert_clean_console()
 
+    def test_app_detail_remove_dialog_and_confirm_remove(self):
+        self.app.runtime.remove_remote = lambda app_id: {"remote_removed": False}
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        card = self.page.locator("[data-app-card]", has_text="Test App")
+        card.wait_for()
+        card.locator('button[data-action="detail"]').last.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Test App'")
+        body_text = self.page.locator("#modal-body").inner_text()
+        self.assertIn("Bundle ID", body_text)
+        self.assertIn("com.example.test", body_text)
+        self.assertIn("v1.0", self.page.locator("#modal-root").inner_text())
+        self.page.locator('#modal-foot [data-action="remove"]').click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Remove this app?'")
+        self.assertIn("Test App", self.page.locator("#modal-body").inner_text())
+        keep_button = self.page.locator('#modal-foot [data-action="close-modal"]')
+        self.assertIn("Keep app", keep_button.inner_text())
+        keep_button.click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assertEqual(len(self.app.library.list_apps()), 1)
+
+        card.locator('button[data-action="remove"]').click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Remove this app?'")
+        self.page.locator('#modal-foot [data-action="confirm-remove"]').click()
+        self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Removed Test App from this PC')")
+        self.page.wait_for_function("() => document.querySelector('#page')?.textContent.includes('No apps installed yet.')")
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assertEqual(self.app.library.list_apps(), [])
+        self.assert_clean_console()
+
 
 class BrowserPkgGuideAndLogsTests(BrowserTestBase):
     def configure_app(self) -> None:

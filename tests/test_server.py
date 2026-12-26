@@ -125,6 +125,7 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"/api/install/queue", body)
         self.assertIn(b"Install on Mac", body)
         self.assertIn(b"Mac install queue", body)
+        self.assertIn(b"./app-actions.js", body)
         self.assertIn(b"./clipboard.js", body)
         self.assertIn(b"./install-flow.js", body)
         self.assertIn(b"./upload.js", body)
@@ -191,6 +192,24 @@ class StaticAndBasicsTests(ServerTestBase):
             b"refreshDiskDom",
         ):
             self.assertIn(marker, body)
+
+        status, headers, body = self.request("GET", "/static/app-actions.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createAppActionsController",
+            b"openAppDetail",
+            b"openRemoveDialog",
+            b"launchApp",
+            b"quitApp",
+            b"confirmRemoveApp",
+            b"/api/launch/jobs/",
+            b"launch-progress-host",
+            b"Launch progress",
+            b"Remove this app?",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"state.install", body)
 
         status, headers, body = self.request("GET", "/static/install-flow.js")
         self.assertEqual(status, 200)

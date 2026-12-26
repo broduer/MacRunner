@@ -450,12 +450,37 @@ class StaticUiTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertIn("parseMacVersion", app_js.decode("utf-8"))
 
+    def test_app_actions_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        self.assertIn("./app-actions.js", app_text)
+        self.assertNotIn("function openAppDetail(", app_text)
+        self.assertNotIn("function launchApp(", app_text)
+        status, _headers, actions_js = self.request("GET", "/static/app-actions.js")
+        self.assertEqual(status, 200)
+        actions_text = actions_js.decode("utf-8")
+        for marker in (
+            "createAppActionsController",
+            "openAppDetail",
+            "openRemoveDialog",
+            "launchApp",
+            "quitApp",
+            "confirmRemoveApp",
+            "/api/launch/jobs/",
+        ):
+            self.assertIn(marker, actions_text)
+        self.assertNotIn("state.install", actions_text)
+
     def test_upload_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
         app_text = app_js.decode("utf-8")
         self.assertIn("./install-flow.js", app_text)
         self.assertIn("./upload.js", app_text)
+        self.assertIn("freshInstallState()", app_text)
+        self.assertIn("clearInstallJobs", app_text)
+        self.assertIn('if (current.type === "install") clearInstallJobs();', app_text)
         status, _headers, upload_js = self.request("GET", "/static/upload.js")
         self.assertEqual(status, 200)
         upload_text = upload_js.decode("utf-8")
