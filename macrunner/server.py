@@ -192,7 +192,7 @@ class AppContext:
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
-        self.storage = StorageManager(self.data_dir, gate=self.vm_gate)
+        self.storage = StorageManager(self.data_dir, gate=self.vm_gate, upload_max_age_hours=self.uploads.max_age_hours)
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
         self.install_jobs = InstallJobManager(self.uploads, self.installer)
         self.launch_jobs = LaunchJobManager(self.runtime)
@@ -485,9 +485,14 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         self.access_key = access_key or secrets.token_urlsafe(32)
         self.allow_remote = bool(allow_remote)
         self.bind_host = str(bind_host or "").strip()
+        self.upload_cleanup_stop: threading.Event | None = None
         super().__init__(server_address, handler)
 
     def server_close(self) -> None:
+        stop = getattr(self, "upload_cleanup_stop", None)
+        if stop is not None:
+            stop.set()
+            self.upload_cleanup_stop = None
         try:
             self.app.close()
         except Exception:
@@ -1477,4 +1482,5 @@ def make_server(
         bind_host=bind_host,
     )
     context.install_queue.start()
+    server.upload_cleanup_stop = context.uploads.start_cleanup_timer()
     return server

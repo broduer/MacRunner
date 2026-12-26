@@ -83,6 +83,31 @@ class ServerTestBase(unittest.TestCase):
 
 
 class StaticAndBasicsTests(ServerTestBase):
+    def test_server_starts_and_stops_upload_cleanup_timer(self):
+        def cleanup_threads():
+            return sum(
+                1
+                for thread in threading.enumerate()
+                if thread.name == "macrunner-upload-cleanup" and thread.is_alive()
+            )
+
+        before = cleanup_threads()
+        with tempfile.TemporaryDirectory() as tmp:
+            context = AppContext(Path(tmp))
+            server = make_server("127.0.0.1", 0, app_context=context)
+            stop = server.upload_cleanup_stop
+            try:
+                self.assertIsInstance(stop, threading.Event)
+                self.assertFalse(stop.is_set())
+                self.assertEqual(cleanup_threads(), before + 1)
+            finally:
+                server.server_close()
+            self.assertTrue(stop.is_set())
+            deadline = time.time() + 2
+            while time.time() < deadline and cleanup_threads() != before:
+                time.sleep(0.01)
+            self.assertEqual(cleanup_threads(), before)
+
     def test_health_and_static_files(self):
         status, _headers, data = self.json_request("GET", "/api/health")
         self.assertEqual(status, 200)

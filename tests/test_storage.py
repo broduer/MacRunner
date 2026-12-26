@@ -127,6 +127,31 @@ class StorageManagerTests(unittest.TestCase):
             self.assertFalse(item["active"])
             self.assertNotIn("_targets", item)
 
+    def test_stale_uploads_follows_upload_ttl_setting(self):
+        session_30h = self.root / "tmp" / "uploads" / "session-30h"
+        _write(session_30h / "files" / "App.dmg", b"z" * 100, age_hours=30)
+        _age_tree(session_30h, 30)
+
+        default_item = self.items(self.manager.snapshot())["stale-uploads"]
+        self.assertEqual(default_item["bytes"], 800 + 100)
+        self.assertIn("older than 24 hours", default_item["description"])
+        self.assertIn("older than 24 hours", default_item["reason"])
+
+        longer = StorageManager(self.root, upload_max_age_hours=48)
+        item = self.items(longer.snapshot())["stale-uploads"]
+        self.assertEqual(item["bytes"], 800)
+        self.assertIn("older than 48 hours", item["description"])
+        self.assertIn("older than 48 hours", item["reason"])
+        result = longer.clean(["stale-uploads"])
+        self.assertEqual(result["failed"], [])
+        self.assertFalse((self.root / "tmp" / "uploads" / "old-session").exists())
+        self.assertTrue((session_30h / "files" / "App.dmg").is_file())
+        self.assertTrue((self.root / "tmp" / "uploads" / "new-session" / "files" / "App.dmg").is_file())
+
+        longest = StorageManager(self.root, upload_max_age_hours=72)
+        self.assertNotIn("stale-uploads", self.items(longest.snapshot()))
+        self.assertTrue((session_30h / "files" / "App.dmg").is_file())
+
     def test_setup_marks_cache_and_staging_unsafe(self):
         snap = self.manager.snapshot(setup_active=True)
         items = self.items(snap)

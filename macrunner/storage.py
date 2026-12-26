@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .uploads import MAX_UPLOAD_TTL_HOURS, MIN_UPLOAD_TTL_HOURS, upload_max_age_hours as _default_upload_max_age_hours
 from .util import AppError
 
 STALE_AGE_SECONDS = 24 * 3600
@@ -140,9 +141,11 @@ def _safe_delete(path: Path) -> None:
 
 
 class StorageManager:
-    def __init__(self, data_dir: Path, gate: Any = None):
+    def __init__(self, data_dir: Path, gate: Any = None, upload_max_age_hours: float | None = None):
         self.data_dir = Path(data_dir)
         self.gate = gate
+        default_ttl = _default_upload_max_age_hours()
+        self.upload_max_age_hours = default_ttl if upload_max_age_hours is None else max(MIN_UPLOAD_TTL_HOURS, min(float(upload_max_age_hours), MAX_UPLOAD_TTL_HOURS))
         self.tools_dir = self.data_dir / "tools"
         self.tools_cache_root = self.tools_dir / "cache"
         self.vm_dir = self.data_dir / "vm"
@@ -253,6 +256,8 @@ class StorageManager:
 
     def _scan(self, setup_active: bool = False) -> list[dict[str, Any]]:
         cutoff = time.time() - STALE_AGE_SECONDS
+        upload_cutoff = time.time() - self.upload_max_age_hours * 3600
+        upload_hours = f"{self.upload_max_age_hours:g}"
         items: list[dict[str, Any] | None] = []
 
         items.append(
@@ -318,7 +323,12 @@ class StorageManager:
             )
         )
 
-        def stale_direct(root: Path, *, skip: set[str] | frozenset[str] = frozenset()) -> list[Path]:
+        def stale_direct(
+            root: Path,
+            *,
+            cutoff: float = cutoff,
+            skip: set[str] | frozenset[str] = frozenset(),
+        ) -> list[Path]:
             stale: list[Path] = []
             for child in _children(root):
                 if child.name in skip or child.name.endswith(".lock"):
@@ -332,12 +342,12 @@ class StorageManager:
             self._item(
                 "stale-uploads",
                 "Abandoned upload sessions",
-                "Incomplete app uploads older than 24 hours.",
+                f"Incomplete app uploads older than {upload_hours} hours.",
                 self.uploads_root,
-                stale_direct(self.uploads_root),
+                stale_direct(self.uploads_root, cutoff=upload_cutoff),
                 safe=True,
                 active=False,
-                reason="Upload sessions older than 24 hours. Delete them to free disk space.",
+                reason=f"Upload sessions older than {upload_hours} hours. Delete them to free disk space.",
             )
         )
         items.append(

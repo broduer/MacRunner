@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from macrunner.uploads import UploadStore
 from macrunner.util import AppError
@@ -253,6 +254,100 @@ class UploadStoreTests(unittest.TestCase):
         self.store.discard(fresh_id)
         self.assertFalse((self.data_dir / "tmp" / "uploads" / fresh_id).exists())
         self.store.discard("../not-a-session")
+
+    def age_session(self, session_id, hours=48):
+        session_dir = self.data_dir / "tmp" / "uploads" / session_id
+        timestamp = time.time() - hours * 3600
+        for path in reversed(sorted([session_dir, *session_dir.rglob("*")])):
+            os.utime(path, (timestamp, timestamp))
+        return session_dir
+
+    def test_expired_upload_session_is_removed(self):
+        session_id = self.begin_file("old.dmg")["session_id"]
+        self.store.write_chunk(session_id, None, 0, io.BytesIO(b"old-bytes"), 9, total=9)
+        session_dir = self.age_session(session_id)
+        removed = self.store.cleanup_stale()
+        self.assertEqual(removed, 1)
+        self.assertFalse(session_dir.exists())
+        with self.assertRaises(AppError) as ctx:
+            self.store.status(session_id)
+        self.assertEqual(ctx.exception.code, "upload_not_found")
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertIn("expired", ctx.exception.message.lower())
+        self.assertEqual(self.store.cleanup_stale(), 0)
+
+        # An expired session is also rejected and removed on its next request.
+        late_id = self.begin_file("late.dmg")["session_id"]
+        self.store.write_chunk(late_id, None, 0, io.BytesIO(b"late"), 4)
+        late_dir = self.age_session(late_id)
+        with self.assertRaises(AppError) as ctx:
+            self.store.write_chunk(late_id, None, 4, io.BytesIO(b"!"), 1, total=5)
+        self.assertEqual(ctx.exception.code, "upload_not_found")
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertFalse(late_dir.exists())
+
+    def test_session_still_in_use_survives_cleanup_pass(self):
+        active_id = self.begin_file("active.dmg")["session_id"]
+        self.store.write_chunk(active_id, None, 0, io.BytesIO(b"part"), 4, total=9)
+        # The last activity on this session is inside the 24 hour limit.
+        active_dir = self.age_session(active_id, hours=23)
+        # New data arrives before the cleanup pass; this refreshes the session time.
+        second = self.store.write_chunk(active_id, None, 4, io.BytesIO(b"-mo"), 3, total=9)
+        self.assertFalse(second["complete"])
+
+        idle_id = self.begin_file("idle.dmg")["session_id"]
+        self.store.write_chunk(idle_id, None, 0, io.BytesIO(b"gone"), 4, total=4)
+        self.age_session(idle_id)
+
+        removed = self.store.cleanup_stale()
+        self.assertEqual(removed, 1)
+        self.assertTrue(active_dir.is_dir())
+        self.assertFalse((self.data_dir / "tmp" / "uploads" / idle_id).exists())
+        self.assertEqual(self.store.status(active_id)["total_bytes"], 7)
+        done = self.store.write_chunk(active_id, None, 7, io.BytesIO(b"re"), 2, total=9)
+        self.assertTrue(done["complete"])
+        self.assertEqual((active_dir / "files" / "active.dmg").read_bytes(), b"part-more")
+
+    def test_restart_cleans_old_upload_sessions_and_keeps_recent(self):
+        from macrunner.server import AppContext
+
+        old_id = self.begin_file("old.dmg")["session_id"]
+        self.store.write_chunk(old_id, None, 0, io.BytesIO(b"old"), 3, total=3)
+        old_dir = self.age_session(old_id)
+        fresh_id = self.begin_file("fresh.dmg")["session_id"]
+        self.store.write_chunk(fresh_id, None, 0, io.BytesIO(b"new"), 3)
+        fresh_dir = self.data_dir / "tmp" / "uploads" / fresh_id
+
+        context = AppContext(self.data_dir)
+        self.assertFalse(old_dir.exists())
+        self.assertTrue((fresh_dir / "meta.json").is_file())
+        self.assertEqual((fresh_dir / "files" / ".fresh.dmg.upload.part").read_bytes(), b"new")
+        self.assertEqual(context.uploads.status(fresh_id)["total_bytes"], 3)
+
+    def test_upload_ttl_env_sets_session_limit(self):
+        with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "2"}):
+            self.assertEqual(UploadStore(self.data_dir).max_age_hours, 2.0)
+        with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "not-a-number"}):
+            self.assertEqual(UploadStore(self.data_dir).max_age_hours, 24.0)
+        with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "0"}):
+            self.assertEqual(UploadStore(self.data_dir).max_age_hours, 1.0)
+        with mock.patch.dict(os.environ, {"MACRUNNER_UPLOAD_TTL_HOURS": "9999"}):
+            self.assertEqual(UploadStore(self.data_dir).max_age_hours, 720.0)
+
+    def test_cleanup_timer_removes_expired_sessions_while_server_runs(self):
+        old_id = self.begin_file("timer-old.dmg")["session_id"]
+        fresh_id = self.begin_file("timer-fresh.dmg")["session_id"]
+        self.age_session(old_id)
+        old_dir = self.data_dir / "tmp" / "uploads" / old_id
+        stop = self.store.start_cleanup_timer(0.05)
+        try:
+            deadline = time.time() + 3
+            while old_dir.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(old_dir.exists())
+            self.assertTrue((self.data_dir / "tmp" / "uploads" / fresh_id / "meta.json").is_file())
+        finally:
+            stop.set()
 
     def test_invalid_requests_and_arguments(self):
         for kind, filename, code in (

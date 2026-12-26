@@ -319,6 +319,7 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | Clipboard panel states, change times, and latest status | `%LOCALAPPDATA%\MacRunner\clipboard_status.json` |
 | Saved support bundles (Open support folder) | `%LOCALAPPDATA%\MacRunner\support` |
 | Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
+| Upload sessions | `%LOCALAPPDATA%\MacRunner\tmp\uploads` (expired sessions are removed after 24 hours without activity; set `MACRUNNER_UPLOAD_TTL_HOURS` from 1 to 720 to change the limit; the Data folder cleanup card uses the same limit) |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |

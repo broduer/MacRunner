@@ -18,6 +18,11 @@ CHUNK = 1024 * 1024
 CHUNK_SIZE = 2 * 1024 * 1024
 PART_PREFIX = "."
 PART_SUFFIX = ".upload.part"
+UPLOAD_TTL_ENV = "MACRUNNER_UPLOAD_TTL_HOURS"
+DEFAULT_UPLOAD_TTL_HOURS = 24.0
+MIN_UPLOAD_TTL_HOURS = 1.0
+MAX_UPLOAD_TTL_HOURS = 24.0 * 30
+UPLOAD_CLEANUP_INTERVAL_SECONDS = 3600.0
 
 
 def _max_upload_bytes() -> int:
@@ -28,6 +33,17 @@ def _max_upload_bytes() -> int:
         megabytes = 16384
     megabytes = max(1, min(megabytes, 262144))
     return megabytes * 1024 * 1024
+
+
+def upload_max_age_hours() -> float:
+    raw = os.environ.get(UPLOAD_TTL_ENV, "")
+    try:
+        hours = float(raw) if raw.strip() else DEFAULT_UPLOAD_TTL_HOURS
+    except ValueError:
+        hours = DEFAULT_UPLOAD_TTL_HOURS
+    if hours != hours:
+        hours = DEFAULT_UPLOAD_TTL_HOURS
+    return max(MIN_UPLOAD_TTL_HOURS, min(hours, MAX_UPLOAD_TTL_HOURS))
 
 
 def _part_name(filename: str) -> str:
@@ -56,30 +72,65 @@ def _upload_error(message: str, code: str, status: int, uploaded: int | None = N
 
 
 class UploadStore:
-    def __init__(self, data_dir: Path, max_bytes: int | None = None):
+    def __init__(self, data_dir: Path, max_bytes: int | None = None, max_age_hours: float | None = None):
         self.root = Path(data_dir) / "tmp" / "uploads"
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
+        self.max_age_hours = upload_max_age_hours() if max_age_hours is None else max(0.0, float(max_age_hours))
         self.chunk_size = CHUNK_SIZE
         self._lock = threading.RLock()
 
     # ---- sessions -------------------------------------------------------
 
-    def cleanup_stale(self, max_age_hours: int = 24) -> None:
-        cutoff = time.time() - max_age_hours * 3600
+    def cleanup_stale(self, max_age_hours: float | None = None) -> int:
+        """Remove upload sessions with no activity for longer than the time limit."""
+        hours = self.max_age_hours if max_age_hours is None else max(0.0, float(max_age_hours))
+        cutoff = time.time() - hours * 3600
+        removed = 0
         with self._lock:
             try:
                 children = list(self.root.iterdir())
             except OSError:
-                return
+                return 0
             for child in children:
                 try:
                     if child.is_symlink():
                         continue
                     if child.is_dir() and child.stat().st_mtime < cutoff:
                         shutil.rmtree(child, ignore_errors=True)
+                        if not child.exists():
+                            removed += 1
                 except OSError:
                     continue
+        return removed
+
+    def start_cleanup_timer(self, interval_seconds: float | None = None) -> threading.Event:
+        """Run cleanup_stale on a timer in a daemon thread. Set the event to stop it."""
+        interval = UPLOAD_CLEANUP_INTERVAL_SECONDS if interval_seconds is None else max(0.05, float(interval_seconds))
+        stop = threading.Event()
+
+        def run() -> None:
+            while not stop.wait(interval):
+                try:
+                    self.cleanup_stale()
+                except Exception:
+                    continue
+
+        thread = threading.Thread(target=run, name="macrunner-upload-cleanup", daemon=True)
+        thread.start()
+        return stop
+
+    def _touch(self, directory: Path) -> None:
+        try:
+            os.utime(directory, None)
+        except OSError:
+            pass
+
+    def _is_expired(self, directory: Path) -> bool:
+        try:
+            return directory.stat().st_mtime < time.time() - self.max_age_hours * 3600
+        except OSError:
+            return False
 
     def _session_dir(self, session_id: str) -> Path:
         if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
@@ -90,14 +141,19 @@ class UploadStore:
         return directory
 
     def _meta(self, session_id: str) -> tuple[Path, dict[str, Any]]:
-        directory = self._session_dir(session_id)
-        meta = read_json(directory / "meta.json", None)
-        if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
-            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
-        filename = meta.get("filename")
-        if not isinstance(filename, str) or not filename or sanitize_upload_filename(filename) != filename:
-            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
-        return directory, meta
+        with self._lock:
+            directory = self._session_dir(session_id)
+            if self._is_expired(directory):
+                shutil.rmtree(directory, ignore_errors=True)
+                raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
+            meta = read_json(directory / "meta.json", None)
+            if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
+                raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
+            filename = meta.get("filename")
+            if not isinstance(filename, str) or not filename or sanitize_upload_filename(filename) != filename:
+                raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
+            self._touch(directory)
+            return directory, meta
 
     def create(self, kind: str, filename: str) -> dict[str, Any]:
         if kind not in ("file", "folder"):
