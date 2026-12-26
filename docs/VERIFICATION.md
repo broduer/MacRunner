@@ -6,7 +6,7 @@ This file records checks that ran on real hardware. It does not replace the auto
 
 The automated tests use a fake Windows sign-in list and a fake tray object. They do not show a real Win32 tray icon or change a real Run key. Run this checklist on a real Windows PC and record the result and date at the end.
 
-- [ ] **Readiness badge and tooltip:** make the latest All apps run fail for two apps. Confirm the tray icon shows a small red badge with `2`, the tray tooltip says `MacRunner - click to open - 2 failed apps in the latest All apps run`, and the tray menu shows `2 failed apps in the latest All apps run`. Confirm the **Runtime** item in the sidebar shows a red `2` badge. Make one app fail and run **Check all apps**; confirm the count changes to `1` and the tooltip says `1 failed app in the latest All apps run`. Fix the app, click **Recheck failed apps**, and confirm the tray badge, sidebar badge, and tooltip count clear. With no All apps run yet or a passing latest run, confirm there is no badge.
+- [ ] **Tray badge:** follow the tray badge checklist below. Confirm icon reload, retry after a failed refresh, tooltip text, menu count, and cleanup when the count clears. Record the result in the tray badge table.
 
 - [ ] **Sign-in item:** in **Runtime → Windows sign-in and tray**, turn on **Start MacRunner at Windows sign-in and keep it in the tray** and click **Save changes**. Run `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MacRunner`. Confirm the value points to the install folder, uses `pythonw.exe`, and includes `--tray --no-browser`. Confirm the tray icon appears as soon as you save. If it does not, restart MacRunner and confirm again.
 - [ ] **Windows install check:** run the `macrunner verify-windows` steps in the next section. Confirm all three lines start with `PASS` and the exit code is 0.
@@ -15,6 +15,25 @@ The automated tests use a fake Windows sign-in list and a fake tray object. They
 - [ ] **Tray exit:** right-click the tray icon and choose **Exit MacRunner**. Confirm the tray icon disappears, the server stops, and the VM stops cleanly when **Stop the VM when MacRunner exits** is on. Repeat with that option off and confirm the VM keeps running.
 - [ ] **Turn off and uninstall:** turn the setting off and save. Confirm the tray icon disappears as soon as you save and the `MacRunner` value is gone from the Run key. Restart MacRunner and confirm no tray icon appears. Install again, turn the setting on, run the uninstaller, and confirm the `MacRunner` Run value is removed.
 - [ ] **Command line:** run `macrunner serve --tray --no-browser`. Confirm the tray icon appears and no browser opens. On a non-Windows PC, confirm `--tray` exits with a Windows-only error and the sign-in checkbox is disabled.
+
+### Tray badge checks
+
+Run this checklist on a real Windows PC with MacRunner in the tray, or with `macrunner serve --tray --no-browser`. Keep the MacRunner page open in a browser so you can start readiness runs; with `--tray --no-browser`, open the `Local URL` printed in the terminal. The steps use a count of 2 → 1 → 0 failed apps. Use test apps in a separate data folder if you do not want to change your real library.
+
+1. **Start with two failures.** Use two library apps that fail a limit (for example, two apps that need a newer macOS version than the Mac has) and at least one app that passes. Click **Check all apps** on Runtime. Confirm the Overview card and the sidebar **Runtime** item show 2 failed apps. Wait for the run to finish.
+2. **Count and tooltip.** Hover over the tray icon. Do not click it. Confirm the icon has a small red badge with `2`. Confirm the tooltip reads `MacRunner - click to open - 2 failed apps in the latest All apps run`.
+3. **Menu count.** Right-click the tray icon. Confirm the menu shows `2 failed apps in the latest All apps run` as a gray, unselectable line between **Open MacRunner** and **Exit MacRunner**.
+4. **Icon reload when the count changes.** Remove one of the two failed apps from the library so only one failed app remains, then click **Check all apps**. Do not restart MacRunner. Wait for the run to finish. Confirm the red badge changes from `2` to `1`, the tooltip reads `MacRunner - click to open - 1 failed app in the latest All apps run`, and the right-click menu shows `1 failed app in the latest All apps run`.
+5. **Reload after Windows Explorer restarts.** Open Task Manager, select **Windows Explorer**, and click **Restart**. Confirm the tray icon and its red `1` badge come back without restarting MacRunner. Confirm the tooltip and menu still show the count for 1 failed app.
+6. **Retry after a failed refresh.** Open Task Manager, select **Windows Explorer**, and click **End task**. The taskbar and tray disappear. Leave MacRunner and the browser open. On the MacRunner page, change the count and click **Check all apps** so the tray update fails while the taskbar is gone. Start Windows Explorer again: in Task Manager, choose **Run new task** and enter `explorer.exe`. Confirm the tray icon comes back within 5 seconds with the latest count. MacRunner retries a failed tray update every 2 seconds. If the icon is still missing after 10 seconds, record a failure and add the last tray badge lines to the notes. For the installed app, read `%LOCALAPPDATA%\MacRunner\logs\server.log`. For `macrunner serve --tray --no-browser`, read the terminal output.
+7. **Cleanup when the count clears.** Remove the remaining failed test app from the library so only passing apps remain, then click **Check all apps**. (If you fixed an app instead, click **Check all apps** or **Recheck failed apps**.) Confirm the red badge disappears and the plain MacRunner icon returns. Confirm the tooltip reads only `MacRunner - click to open`, the right-click menu has **Open MacRunner** and **Exit MacRunner** with no failed-app line, and the sidebar **Runtime** badge is hidden. Confirm a later count change draws a new badge instead of showing a stale icon.
+8. **Badge file cleanup.** Before you exit, open `%TEMP%\macrunner-tray` and note the `badge-<pid>-*.ico` files for this MacRunner process (one for each count it drew). Right-click the tray icon and choose **Exit MacRunner**. Confirm the files for that process are gone. MacRunner frees the badge icon when the count clears and removes the temporary badge `.ico` files for that process when MacRunner exits. Remove files left by a crashed or killed process by hand.
+
+### Tray badge result record
+
+| Date | Tester | Windows version | Count 2 → 1 → 0, tooltip, and menu | Reload and retry | Cleanup | Result (pass / fail) | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+|  |  |  |  |  |  |  |  |
 
 ### Windows sign-in and tray result record
 
