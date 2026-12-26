@@ -1,4 +1,4 @@
-/* ---------- Install dialog, uploads, and drag-and-drop ---------- */
+/* ---------- Install dialog, install jobs, and drag-and-drop ---------- */
 
 export function createInstallFlowController({
   state,
@@ -23,6 +23,8 @@ export function createInstallFlowController({
   renderLibraryGrid,
   renderRoute,
   updateSidebar,
+  uploadError,
+  uploadResumable,
 }) {
   let installRenderTimer = null;
   let dragDepth = 0;
@@ -320,7 +322,7 @@ export function createInstallFlowController({
 
   function openInstallModal() {
     if (state.install.running) return;
-    state.install = { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false };
+    state.install = { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false };
     openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
     loadInstallLogs();
   }
@@ -353,109 +355,6 @@ export function createInstallFlowController({
     }
   }
 
-  function uploadError(message, code = "upload_failed", status = 0, uploaded = null) {
-    const error = new Error(message);
-    error.code = code;
-    error.status = status;
-    if (uploaded !== null) error.uploaded = uploaded;
-    return error;
-  }
-
-  function sendUploadChunk(sessionId, relativePath, file, offset, end, total, onLoaded, cancellable) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const params = new URLSearchParams();
-      if (relativePath) params.set("path", relativePath);
-      params.set("offset", String(offset));
-      params.set("total", String(total));
-      xhr.open("PUT", `/api/install/upload/${sessionId}?${params.toString()}`, true);
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      if (total > 0) xhr.setRequestHeader("Content-Range", `bytes ${offset}-${end - 1}/${total}`);
-      if (cancellable) state.install.activeXhr = xhr;
-      const clearActive = () => {
-        if (state.install.activeXhr === xhr) state.install.activeXhr = null;
-      };
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) onLoaded(event.loaded);
-      };
-      xhr.onload = () => {
-        clearActive();
-        let data = null;
-        try { data = JSON.parse(xhr.responseText); } catch { data = null; }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          onLoaded(Math.max(0, end - offset));
-          resolve(data || {});
-        } else {
-          reject(uploadError(
-            data?.error?.message || `Upload failed (HTTP ${xhr.status}).`,
-            data?.error?.code || "upload_failed",
-            xhr.status,
-            typeof data?.uploaded === "number" ? data.uploaded : data?.error?.uploaded,
-          ));
-        }
-      };
-      xhr.onerror = () => {
-        clearActive();
-        reject(uploadError("The upload connection dropped. Trying to resume…", "network"));
-      };
-      xhr.onabort = () => {
-        clearActive();
-        reject(uploadError("The upload was canceled.", "upload_canceled"));
-      };
-      xhr.send(total === 0 ? new Blob([]) : file.slice(offset, end));
-    });
-  }
-
-  async function uploadResumable(sessionId, relativePath, file, { fileKey, total = file.size, chunkSize = 2 * 1024 * 1024, cancellable = false, onProgress = () => {} } = {}) {
-    const size = Math.max(0, Number(total) || 0);
-    const chunkBytes = Math.max(64 * 1024, Number(chunkSize) || 2 * 1024 * 1024);
-    let offset = 0;
-    let attempts = 0;
-    if (size === 0) {
-      await sendUploadChunk(sessionId, relativePath, file, 0, 0, 0, () => {}, cancellable);
-      onProgress(0);
-      return { ok: true, uploaded: 0, complete: true };
-    }
-    while (offset < size) {
-      if (cancellable && state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
-      const end = Math.min(size, offset + chunkBytes);
-      try {
-        const result = await sendUploadChunk(sessionId, relativePath, file, offset, end, size, (loaded) => onProgress(offset + loaded), cancellable);
-        const next = Number(result?.uploaded);
-        offset = Number.isFinite(next) ? Math.max(offset, Math.min(size, next)) : end;
-        attempts = 0;
-        onProgress(offset);
-        if (result?.complete) offset = size;
-      } catch (error) {
-        if (error.code === "upload_canceled") throw error;
-        const resumable = ["network", "upload_offset_mismatch", "upload_incomplete"].includes(error.code);
-        if (!resumable) throw error;
-        attempts += 1;
-        if (attempts > 5) {
-          throw uploadError("The upload could not be resumed. Check that MacRunner is still running, then try again.", "upload_resume_failed");
-        }
-        await sleep(Math.min(4000, 400 * attempts));
-        if (cancellable && state.install.cancelRequested) throw uploadError("The upload was canceled.", "upload_canceled");
-        try {
-          const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : "";
-          const data = await api(`/api/install/upload/${sessionId}${query}`);
-          const info = data.files?.[fileKey];
-          if (info?.complete) {
-            offset = size;
-            onProgress(size);
-            break;
-          }
-          const serverOffset = Number(info?.uploaded);
-          if (Number.isFinite(serverOffset) && serverOffset >= 0 && serverOffset <= size) offset = serverOffset;
-          onProgress(offset);
-        } catch (statusError) {
-          if (statusError.code === "upload_not_found") throw statusError;
-        }
-      }
-    }
-    return { ok: true, uploaded: offset, complete: true };
-  }
-
   async function runInstallJob(job) {
     if (job.error) return;
     job.status = "uploading";
@@ -466,8 +365,10 @@ export function createInstallFlowController({
     job.logId = job.logId || "";
     state.install.cancelRequested = false;
     state.install.cancellable = true;
+    state.install.abortController = new AbortController();
     renderInstallModal();
     try {
+      const signal = state.install.abortController.signal;
       if (job.kind === "file") {
         const begin = await api("/api/install/begin", { method: "POST", json: { kind: "file", filename: job.name } });
         job.sessionId = begin.session_id;
@@ -476,7 +377,7 @@ export function createInstallFlowController({
           fileKey: begin.filename,
           total: job.size,
           chunkSize: begin.chunk_size,
-          cancellable: true,
+          signal,
           onProgress: (loaded) => {
             job.uploaded = loaded;
             job.progress = job.size ? (loaded / job.size) * 0.96 : 0.5;
@@ -500,7 +401,7 @@ export function createInstallFlowController({
             fileKey: entry.path,
             total: entry.file.size,
             chunkSize: begin.chunk_size,
-            cancellable: true,
+            signal,
             onProgress: (loaded) => {
               const overall = base + loaded;
               job.uploaded = overall;
@@ -583,7 +484,7 @@ export function createInstallFlowController({
       }
     } finally {
       state.install.cancellable = false;
-      state.install.activeXhr = null;
+      state.install.abortController = null;
       state.install.currentSessionId = null;
     }
   }
@@ -591,9 +492,9 @@ export function createInstallFlowController({
   async function cancelInstallUpload() {
     if (!state.install.running || !state.install.cancellable) return;
     state.install.cancelRequested = true;
-    const xhr = state.install.activeXhr;
-    if (xhr) {
-      try { xhr.abort(); } catch { /* ignore */ }
+    const controller = state.install.abortController;
+    if (controller) {
+      try { controller.abort(); } catch { /* ignore */ }
     }
     const sessionId = state.install.currentSessionId;
     if (sessionId) {
@@ -632,7 +533,7 @@ export function createInstallFlowController({
       return;
     }
     if (state.modal?.type !== "install") {
-      state.install = { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false };
+      state.install = { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false };
       openModal(installModalHtml(), { type: "install", dismissible: () => !state.install.running });
     }
     state.install.jobs = list;
@@ -738,6 +639,5 @@ export function createInstallFlowController({
     openInstallModal,
     refreshAppsAfterInstall,
     sendPkgToMac,
-    uploadResumable,
   };
 }

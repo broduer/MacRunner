@@ -412,6 +412,10 @@ class TransferApiTests(ApiTestBase):
         self.assertEqual(body, b"pdf-bytes")
         self.assertIn("attachment; filename=\"My Report.pdf\"", headers["content-disposition"])
         self.assertEqual(headers["content-length"], "9")
+        # The server removes the token in a finally block after it sends the body.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (self.app.transfers.root / f"{token}.json").exists():
+            time.sleep(0.01)
         status, _headers, data = self.json_request("GET", f"/api/transfer/download/{token}")
         self.assertEqual(status, 404)
         self.assertEqual(data["error"]["code"], "transfer_not_found")
@@ -449,12 +453,21 @@ class StaticUiTests(ApiTestBase):
     def test_upload_ui_hooks(self):
         status, _headers, app_js = self.request("GET", "/static/app.js")
         self.assertEqual(status, 200)
-        self.assertIn("./install-flow.js", app_js.decode("utf-8"))
+        app_text = app_js.decode("utf-8")
+        self.assertIn("./install-flow.js", app_text)
+        self.assertIn("./upload.js", app_text)
+        status, _headers, upload_js = self.request("GET", "/static/upload.js")
+        self.assertEqual(status, 200)
+        upload_text = upload_js.decode("utf-8")
+        for marker in ("createUploadTransport", "uploadResumable", "/api/install/upload/"):
+            self.assertIn(marker, upload_text)
+        self.assertNotIn("state.install", upload_text)
         status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
         self.assertEqual(status, 200)
-        text = flow_js.decode("utf-8")
-        for marker in ("uploadResumable", "cancelInstallUpload"):
-            self.assertIn(marker, text)
+        flow_text = flow_js.decode("utf-8")
+        for marker in ("uploadResumable", "cancelInstallUpload", "uploadError"):
+            self.assertIn(marker, flow_text)
+        self.assertNotIn("activeXhr", flow_text)
         status, _headers, css = self.request("GET", "/static/styles.css")
         self.assertEqual(status, 200)
         self.assertIn(".job-row.is-canceled", css.decode("utf-8"))
@@ -478,6 +491,11 @@ class StaticUiTests(ApiTestBase):
         text = app_js.decode("utf-8")
         for marker in ("runtime-transfer-host", "pick-transfer-file", "receive-file"):
             self.assertIn(marker, text)
+        start = text.index("async function handleTransferFileInput")
+        end = text.index("\nasync function receiveFile", start)
+        transfer_body = text[start:end]
+        self.assertIn("uploadResumable(", transfer_body)
+        self.assertNotIn("state.install", transfer_body)
         status, _headers, index_html = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn('id="transfer-file-input"', index_html.decode("utf-8"))

@@ -127,6 +127,7 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertIn(b"Mac install queue", body)
         self.assertIn(b"./clipboard.js", body)
         self.assertIn(b"./install-flow.js", body)
+        self.assertIn(b"./upload.js", body)
         self.assertIn(b"./readiness.js", body)
         self.assertIn(b"./vm-setup.js", body)
 
@@ -211,6 +212,20 @@ class StaticAndBasicsTests(ServerTestBase):
             b"drop-overlay",
         ):
             self.assertIn(marker, body)
+        self.assertNotIn(b"activeXhr", body)
+
+        status, headers, body = self.request("GET", "/static/upload.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createUploadTransport",
+            b"/api/install/upload/",
+            b"uploadResumable",
+            b"upload_canceled",
+            b"upload_resume_failed",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn(b"state.install", body)
 
         status, headers, body = self.request("GET", "/static/vm-setup.js")
         self.assertEqual(status, 200)

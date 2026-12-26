@@ -2377,6 +2377,225 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.assertIn("Drop Demo.dmg", self.page.locator("#modal-body").inner_text())
         self.assert_clean_console()
 
+    def test_shared_upload_transport_chunks_resumes_and_aborts(self):
+        self.open_app()
+        result = self.page.evaluate(
+            """async () => {
+              const realXhr = window.XMLHttpRequest;
+              const requests = [];
+              let behavior = "ok";
+              let hold = null;
+              class FakeXhr {
+                constructor() {
+                  this.upload = {};
+                  this.status = 0;
+                  this.responseText = "";
+                  this.headers = {};
+                  this.aborted = false;
+                }
+                open(method, url) { this.method = method; this.url = url; }
+                setRequestHeader(name, value) { this.headers[name] = value; }
+                abort() {
+                  this.aborted = true;
+                  if (this.onabort) this.onabort();
+                }
+                send(body) {
+                  const url = new URL(this.url, window.location.origin);
+                  const offset = Number(url.searchParams.get("offset"));
+                  const total = Number(url.searchParams.get("total"));
+                  const size = body && typeof body.size === "number" ? body.size : 0;
+                  this.upload.onprogress?.({ lengthComputable: true, loaded: size });
+                  requests.push({
+                    offset, total, size,
+                    contentRange: this.headers["Content-Range"] || "",
+                    path: url.searchParams.get("path") || "",
+                  });
+                  if (behavior === "abort") { hold = this; return; }
+                  if (behavior === "drop-always") {
+                    setTimeout(() => this.onerror?.(), 0);
+                    return;
+                  }
+                  if (behavior === "drop-once" && requests.length === 2) {
+                    behavior = "ok";
+                    setTimeout(() => this.onerror?.(), 0);
+                    return;
+                  }
+                  const uploaded = offset + size;
+                  setTimeout(() => {
+                    this.status = 200;
+                    this.responseText = JSON.stringify({ uploaded, complete: uploaded >= total });
+                    this.onload?.();
+                  }, 0);
+                }
+              }
+              window.XMLHttpRequest = FakeXhr;
+              try {
+                const { createUploadTransport } = await import("/static/upload.js");
+                const apiCalls = [];
+                const sleepCalls = [];
+                const transport = createUploadTransport({
+                  api: async (path) => {
+                    apiCalls.push(path);
+                    return { files: { "big.bin": { uploaded: 65536, complete: false } } };
+                  },
+                  sleep: async (ms) => { sleepCalls.push(ms); },
+                });
+                const file = new File([new Uint8Array(256 * 1024)], "big.bin");
+                const progress = [];
+                const chunked = await transport.uploadResumable("session-1", "Demo.app/big.bin", file, {
+                  fileKey: "big.bin",
+                  total: 256 * 1024,
+                  chunkSize: 64 * 1024,
+                  onProgress: (loaded) => progress.push(loaded),
+                });
+                const chunkedRequests = requests.slice();
+
+                requests.length = 0;
+                behavior = "drop-once";
+                const resumed = await transport.uploadResumable("session-1", null, file, {
+                  fileKey: "big.bin",
+                  total: 256 * 1024,
+                  chunkSize: 64 * 1024,
+                });
+                const resumedRequests = requests.slice();
+                const resumeApiCalls = apiCalls.slice();
+                const resumeSleepCalls = sleepCalls.slice();
+
+                requests.length = 0;
+                apiCalls.length = 0;
+                sleepCalls.length = 0;
+                behavior = "drop-always";
+                const retryCap = await transport.uploadResumable("session-1", null, file, {
+                  fileKey: "big.bin",
+                  total: 256 * 1024,
+                  chunkSize: 64 * 1024,
+                }).then(() => null, (error) => ({ code: error.code, message: error.message }));
+                const retryCapRequests = requests.length;
+                const retryCapApiCalls = apiCalls.length;
+                const retryCapSleeps = sleepCalls.slice();
+
+                requests.length = 0;
+                behavior = "ok";
+                const empty = await transport.uploadResumable("session-1", null, new File([], "empty.bin"), {
+                  fileKey: "empty.bin",
+                  total: 0,
+                  chunkSize: 64 * 1024,
+                });
+                const emptyRequest = requests[0];
+
+                requests.length = 0;
+                behavior = "abort";
+                const controller = new AbortController();
+                const pending = transport.uploadResumable("session-1", null, file, {
+                  fileKey: "big.bin",
+                  total: 256 * 1024,
+                  chunkSize: 64 * 1024,
+                  signal: controller.signal,
+                }).then(() => null, (error) => ({ code: error.code, message: error.message }));
+                const held = hold;
+                controller.abort();
+                const canceled = await pending;
+                const afterAbort = await transport.uploadResumable("session-1", null, file, {
+                  fileKey: "big.bin",
+                  total: 256 * 1024,
+                  chunkSize: 64 * 1024,
+                  signal: controller.signal,
+                }).then(() => null, (error) => error.code);
+                return {
+                  chunked, chunkedRequests, progress,
+                  resumed, resumedRequests, apiCalls: resumeApiCalls, sleepCalls: resumeSleepCalls,
+                  retryCap, retryCapRequests, retryCapApiCalls, retryCapSleeps,
+                  empty, emptyRequest,
+                  canceled, afterAbort, aborted: held ? held.aborted : false,
+                };
+              } finally {
+                window.XMLHttpRequest = realXhr;
+              }
+            }"""
+        )
+        self.assertEqual(result["chunked"], {"ok": True, "uploaded": 262144, "complete": True})
+        self.assertEqual([item["offset"] for item in result["chunkedRequests"]], [0, 65536, 131072, 196608])
+        self.assertEqual(result["chunkedRequests"][0]["path"], "Demo.app/big.bin")
+        self.assertEqual(result["chunkedRequests"][0]["contentRange"], "bytes 0-65535/262144")
+        self.assertEqual(result["chunkedRequests"][0]["size"], 65536)
+        self.assertEqual(result["progress"][-1], 262144)
+        self.assertEqual(result["resumed"], {"ok": True, "uploaded": 262144, "complete": True})
+        self.assertEqual([item["offset"] for item in result["resumedRequests"]], [0, 65536, 65536, 131072, 196608])
+        self.assertEqual(result["apiCalls"], ["/api/install/upload/session-1"])
+        self.assertEqual(result["sleepCalls"], [400])
+        self.assertEqual(result["canceled"], {"code": "upload_canceled", "message": "The upload was canceled."})
+        self.assertTrue(result["aborted"])
+        self.assertEqual(result["afterAbort"], "upload_canceled")
+        self.assertEqual(result["retryCap"]["code"], "upload_resume_failed")
+        self.assertEqual(
+            result["retryCap"]["message"],
+            "The upload could not be resumed. Check that MacRunner is still running, then try again.",
+        )
+        self.assertEqual(result["retryCapRequests"], 6)
+        self.assertEqual(result["retryCapApiCalls"], 5)
+        self.assertEqual(result["retryCapSleeps"], [400, 800, 1200, 1600, 2000])
+        self.assertEqual(result["empty"], {"ok": True, "uploaded": 0, "complete": True})
+        self.assertEqual(
+            result["emptyRequest"],
+            {"offset": 0, "total": 0, "size": 0, "contentRange": "", "path": ""},
+        )
+        self.assert_clean_console()
+
+    def test_cancel_install_upload_aborts_active_chunk(self):
+        self.open_app()
+        self.page.evaluate(
+            """() => {
+              const realXhr = window.XMLHttpRequest;
+              window.__realXhr = realXhr;
+              window.__uploadAborted = false;
+              window.__uploadStarted = false;
+              class HoldingXhr {
+                constructor() { this.upload = {}; }
+                open(method, url) { this.url = url; }
+                setRequestHeader() {}
+                abort() { window.__uploadAborted = true; if (this.onabort) this.onabort(); }
+                send() { window.__uploadStarted = true; }
+              }
+              window.XMLHttpRequest = HoldingXhr;
+            }"""
+        )
+        dmg = self.data_dir / "Cancel Demo.dmg"
+        dmg.write_bytes(b"cancel-me")
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        self.page.set_input_files("#file-input", str(dmg))
+        self.page.wait_for_function("() => window.__uploadStarted === true", timeout=10000)
+        self.page.wait_for_selector('[data-action="cancel-install"]', timeout=10000)
+        self.page.locator('[data-action="cancel-install"]').click()
+        self.page.wait_for_selector("#modal-body .job-row.is-canceled", timeout=10000)
+        self.page.wait_for_function("() => document.querySelector('#modal-foot')?.textContent.includes('0 of 1 installed')", timeout=10000)
+        self.assertTrue(self.page.evaluate("() => window.__uploadAborted"))
+        self.assertIn("Upload canceled", self.page.locator("#modal-body .job-row.is-canceled").inner_text())
+        self.page.evaluate("() => { window.XMLHttpRequest = window.__realXhr; }")
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assert_clean_console()
+
+    def test_transfer_send_uses_shared_upload_without_install_state(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_selector("#runtime-transfer-host #transfer-card")
+        source = self.data_dir / "notes.txt"
+        source.write_text("hello from pc", encoding="utf-8")
+        self.page.set_input_files("#transfer-file-input", str(source))
+        self.page.wait_for_function(
+            "() => document.querySelector('#runtime-transfer-host')?.textContent.includes('Sent notes.txt')",
+            timeout=15000,
+        )
+        self.assertIn(
+            "Sent notes.txt (13 B) to ~/MacRunner/notes.txt.",
+            self.page.locator("#runtime-transfer-host").inner_text(),
+        )
+        self.assertIn(("send", "notes.txt", "MacRunner"), self.host_calls)
+        self.assertEqual(self.page.locator("#modal-root .modal").count(), 0)
+        self.assertEqual(self.app.library.list_apps(), [])
+        self.assert_clean_console()
+
     def test_mac_app_picker_returns_installed_app_to_library(self):
         self.open_app()
         self.page.locator('button[data-action="install"]').first.click()

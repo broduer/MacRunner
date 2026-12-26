@@ -4,6 +4,7 @@ import { createInstallFlowController } from "./install-flow.js";
 import { createReadinessController } from "./readiness.js";
 import { createVmMaintenanceController } from "./vm-maintenance.js";
 import { createVmSetupController } from "./vm-setup.js";
+import { createUploadTransport } from "./upload.js";
 
 const ROUTES = ["overview", "library", "runtime", "guide"];
 const ICON_PATHS = {
@@ -99,7 +100,7 @@ const state = {
   busy: new Set(),
   qemuCommand: null,
   qemuLog: null,
-  install: { jobs: [], running: false, cancelRequested: false, activeXhr: null, currentSessionId: null, cancellable: false },
+  install: { jobs: [], running: false, cancelRequested: false, abortController: null, currentSessionId: null, cancellable: false },
   installLogs: [],
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
@@ -247,6 +248,8 @@ const {
   syncStage,
 });
 
+const { uploadError, uploadResumable } = createUploadTransport({ api, sleep });
+
 const {
   cancelInstallUpload,
   handleDragEnter,
@@ -260,7 +263,6 @@ const {
   openInstallModal,
   refreshAppsAfterInstall,
   sendPkgToMac,
-  uploadResumable,
 } = createInstallFlowController({
   state,
   api,
@@ -284,6 +286,8 @@ const {
   renderLibraryGrid,
   renderRoute,
   updateSidebar,
+  uploadError,
+  uploadResumable,
 });
 
 /* ---------- Small helpers ---------- */
@@ -1016,7 +1020,6 @@ async function handleTransferFileInput(event) {
   const folderInput = document.getElementById("transfer-send-folder");
   const folder = String(folderInput?.value ?? state.transfer.folder ?? "MacRunner").trim() || "MacRunner";
   state.transfer = { ...state.transfer, busy: true, mode: "send", progress: 0, text: "Preparing upload…", error: "", result: "", folder };
-  state.install.cancelRequested = false;
   refreshTransferDom(true);
   let sessionId = null;
   try {
@@ -1028,7 +1031,6 @@ async function handleTransferFileInput(event) {
       fileKey: begin.filename,
       total: file.size,
       chunkSize: begin.chunk_size,
-      cancellable: false,
       onProgress: (loaded) => {
         state.transfer.progress = file.size ? Math.min(0.96, (loaded / file.size) * 0.96) : 0.5;
         state.transfer.text = `Uploading ${fmtBytes(loaded)} of ${fmtBytes(file.size)}…`;
