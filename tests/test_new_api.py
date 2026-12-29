@@ -219,7 +219,7 @@ class BackgroundInstallApiTests(ApiTestBase):
         self.assertIn("Checking the uploaded app…", finished["steps"])
         self.assertIn("Installing Test.app…", finished["steps"])
         self.assertEqual(calls[0][0].name, "Test.app.zip")
-        self.assertTrue(calls[0][1])
+        self.assertFalse(calls[0][1])
         self.assertFalse((self.data_dir / "tmp" / "uploads" / session_id).exists())
 
     def test_background_install_error_is_reported(self):
@@ -1116,6 +1116,50 @@ class StaticUiTests(ApiTestBase):
         css_text = css.decode("utf-8")
         for marker in (".storage-row", ".confirm-list", ".active-upload-in-use", ".active-upload-job", ".active-upload-batch", ".storage-clean-skipped"):
             self.assertIn(marker, css_text)
+
+
+    def test_followup_job_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        for marker in (
+            "/api/install/jobs/cancel-all",
+            "/api/install/queue/",
+            "retryInstallJob",
+            "resumeActiveLaunch",
+            "cancelQueueItem",
+            "cancel-launch",
+            "cancel-queue-item",
+        ):
+            self.assertIn(marker, app_text)
+        status, _headers, actions_js = self.request("GET", "/static/app-actions.js")
+        self.assertEqual(status, 200)
+        actions_text = actions_js.decode("utf-8")
+        for marker in ("/api/launch/jobs", "cancel-launch", "resumeActiveLaunch", "launch_interrupted", "/cancel"):
+            self.assertIn(marker, actions_text)
+        status, _headers, flow_js = self.request("GET", "/static/install-flow.js")
+        self.assertEqual(status, 200)
+        flow_text = flow_js.decode("utf-8")
+        for marker in (
+            "MAX_CONCURRENT_INSTALLS = 2",
+            "canHideInstallModal",
+            "Retry install",
+            "retryInstallJob",
+            "resumeUploadSession",
+            "resume: true",
+            "active=true",
+            "includeFinished: true",
+            "install_interrupted",
+            "/api/install/jobs/",
+            "/retry",
+        ):
+            self.assertIn(marker, flow_text)
+        status, _headers, storage_js = self.request("GET", "/static/storage.js")
+        self.assertEqual(status, 200)
+        storage_text = storage_js.decode("utf-8")
+        for marker in ("resume-active-upload", "Resume", "cancelAllJobs"):
+            self.assertIn(marker, storage_text)
+        self.assertNotIn("/api/install/", storage_text)
 
 
 class CliTests(ApiTestBase):

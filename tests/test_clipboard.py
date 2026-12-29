@@ -18,6 +18,7 @@ from macrunner.clipboard import (
     record_clipboard_panel_status,
     render_clipboard_panel,
 )
+from macrunner.process import CapturedProcess
 from macrunner.util import AppError
 from macrunner.remote import CommandResult, MacHost, RemoteError
 
@@ -46,15 +47,15 @@ class MacHostClipboardTests(unittest.TestCase):
         self.assertIn("'secret $HOME `id` \"quoted\" ; | & café 🔑'", script)
 
     def test_run_sends_the_script_on_ssh_stdin_not_the_command_line(self):
-        with mock.patch("macrunner.remote.subprocess.run") as proc_run:
-            proc_run.return_value = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        with mock.patch("macrunner.remote.run_captured") as run_captured:
+            run_captured.return_value = CapturedProcess(0, b"", b"")
             self.host.copy_to_clipboard("my secret license key")
 
-        args = proc_run.call_args.args[0]
+        args = run_captured.call_args.args[0]
         self.assertEqual(args[-1], "sh -s")
         self.assertFalse(any("my secret license key" in str(part) for part in args))
-        self.assertIn("my secret license key", proc_run.call_args.kwargs["input"].decode("utf-8"))
-        self.assertEqual(proc_run.call_args.kwargs.get("timeout"), 20)
+        self.assertIn("my secret license key", run_captured.call_args.kwargs["input_bytes"].decode("utf-8"))
+        self.assertEqual(run_captured.call_args.kwargs.get("timeout"), 20)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "POSIX shell is not available.")
     def test_copy_to_clipboard_script_preserves_exact_text(self):

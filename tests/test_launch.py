@@ -168,7 +168,7 @@ class MacHostUploadTests(unittest.TestCase):
         app = make_record(source_file="source.dmg")
         events = []
 
-        def fake_upload(path, remote_rel, progress=None):
+        def fake_upload(path, remote_rel, progress=None, cancel_event=None):
             self.assertEqual(remote_rel, f".macrunner/incoming/{APP_ID}.dmg")
             progress(0, len(payload))
             progress(len(payload), len(payload))
@@ -203,7 +203,7 @@ class MacHostUploadTests(unittest.TestCase):
         events = []
         uploads = []
 
-        def fake_upload(path, remote_rel, progress=None):
+        def fake_upload(path, remote_rel, progress=None, cancel_event=None):
             uploads.append((Path(path), remote_rel))
             total = Path(path).stat().st_size
             progress(0, total)

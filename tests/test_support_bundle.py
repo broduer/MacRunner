@@ -318,7 +318,16 @@ class SupportBundleTests(unittest.TestCase):
                 {
                     key: value
                     for key, value in item.items()
-                    if key not in ("entry_count", "has_previous", "new_failure_count", "fixed_count")
+                    if key not in (
+                        "entry_count",
+                        "has_previous",
+                        "new_failure_count",
+                        "fixed_count",
+                        "install_count",
+                        "launch_count",
+                        "queue_count",
+                        "transfer_count",
+                    )
                 }
                 for item in manifest["files"]
             ],

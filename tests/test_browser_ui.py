@@ -24,6 +24,8 @@ from typing import Any
 from unittest import mock
 
 from macrunner.installer import InstallError
+from macrunner.installjobs import InstallJobManager
+from macrunner.launchjobs import LaunchJobManager
 from macrunner.preflight import PREFLIGHT_END, PREFLIGHT_MARKER
 from macrunner.remote import CommandResult, RemoteError
 from macrunner.provision import (
@@ -1199,6 +1201,53 @@ class BrowserStorageTests(BrowserTestBase):
         self.page.wait_for_function("() => document.querySelector('#toast-root')?.textContent.includes('Removed Remove.dmg')")
         self.assert_clean_console()
 
+    def test_resume_abandoned_upload_from_data_folder_card(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(
+                "Demo.app/Contents/Info.plist",
+                """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.demo</string>
+  <key>CFBundleName</key><string>Demo</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict>
+</plist>
+""",
+            )
+            archive.writestr("Demo.app/Contents/MacOS/Demo", "#!/bin/sh\necho demo\n")
+        data = buffer.getvalue()
+        partial = data[: len(data) // 2]
+        created = self.app.uploads.create("file", "Resume Demo.zip")
+        session_id = created["session_id"]
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(partial), len(partial), total=len(data))
+        source = self.data_dir / "Resume Demo.zip"
+        source.write_bytes(data)
+
+        self.open_runtime_storage()
+        row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
+        resume = row.locator('button[data-action="resume-active-upload"]')
+        self.assertEqual(resume.inner_text().strip(), "Resume")
+        self.assertTrue(resume.is_visible())
+        self.assertFalse(resume.is_disabled())
+        with self.page.expect_file_chooser() as chooser_info:
+            resume.click()
+        chooser_info.value.set_files(str(source))
+        self.page.wait_for_selector('[data-action="launch-from-job"]', timeout=15000)
+        self.assertIn("Installed", self.page.locator("#modal-body").inner_text())
+        self.assertIn("1 of 1 installed", self.page.locator("#modal-foot").inner_text())
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="resumed app in library")
+        self.assertFalse((self.data_dir / "tmp" / "uploads" / session_id).exists())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            "(id) => !document.querySelector('#storage-card .active-upload-row[data-upload-session=\"' + id + '\"]')",
+            arg=session_id,
+        )
+        self.assert_clean_console()
+
     def test_in_use_rows_follow_running_jobs_and_free_up(self):
         install_id = "a" * 24
         transfer_id = "b" * 24
@@ -1413,6 +1462,13 @@ class BrowserStorageTests(BrowserTestBase):
                 openModal: (html) => { document.getElementById("modal-root").innerHTML = html; state.modal = { type: "confirm" }; },
                 closeModal: () => { document.getElementById("modal-root").innerHTML = ""; state.modal = null; },
                 cancelUploadJob: async (sessionId) => { canceled.push(sessionId); return { handled: true }; },
+                cancelAllJobs: async () => {
+                  const ids = sessions.map((item) => item.session_id);
+                  for (const id of ids) {
+                    if (!canceled.includes(id)) canceled.push(id);
+                  }
+                  return { ok: true, canceled: ids.length, job_ids: ["j1", "j2"], session_ids: ids };
+                },
               });
               document.addEventListener("click", (event) => {
                 const button = event.target.closest?.("button[data-action]");
@@ -1509,11 +1565,19 @@ class BrowserStorageTests(BrowserTestBase):
             jobs = [self.app.install_jobs.start(session_id) for session_id in session_ids]
             try:
                 self.assertTrue(entered.wait(3))
-                self.open_runtime_storage()
+                self.open_app()
+                self.page.wait_for_selector("#modal-root .modal", timeout=10000)
+                self.assertIn("Hide", self.page.locator("#modal-foot").inner_text())
+                self.page.locator('#modal-foot [data-action="close-modal"]').click()
+                self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+                self.page.locator('a.nav-item[href="#/runtime"]').click()
+                self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Runtime'")
+                self.page.wait_for_selector("#runtime-storage-host #storage-card")
+                self.page.wait_for_selector("#runtime-storage-host #active-uploads")
                 batch = self.page.locator("#storage-card [data-upload-batch]")
                 batch.wait_for(timeout=5000)
                 self.assertEqual(batch.get_attribute("data-upload-batch-count"), "2")
-                self.assertIn("Installing 2 jobs · Working…", batch.inner_text())
+                self.assertIn("Installing 2 jobs · 50%", batch.inner_text())
                 for session_id in session_ids:
                     row = self.page.locator(f'#storage-card .active-upload-row[data-upload-session="{session_id}"]')
                     self.assertIn("In use by Batch", row.inner_text())
@@ -1813,7 +1877,7 @@ class BrowserStorageTests(BrowserTestBase):
         self.assert_clean_console()
 
     def test_second_tab_sees_in_use_then_clears_when_lease_expires(self):
-        self.app.uploads.lease_seconds = 2.0
+        self.app.uploads.lease_seconds = 5.0
         session_id = self.begin_upload("Expire.dmg", b"lease-bytes", total=100)
         session_dir = self.data_dir / "tmp" / "uploads" / session_id
         tab1, tab1_errors = self.new_tab()
@@ -1842,7 +1906,7 @@ class BrowserStorageTests(BrowserTestBase):
             self.assertEqual(remove.inner_text().strip(), "In use")
             self.assertTrue(remove.is_disabled())
 
-            self.page.wait_for_timeout(2200)
+            self.page.wait_for_timeout(5200)
             active = {item["session_id"]: item for item in self.app.uploads.active_sessions()}
             self.assertFalse(active[session_id]["in_use"])
             self.assertEqual(active[session_id]["job_kind"], "")
@@ -3252,6 +3316,83 @@ class BrowserLaunchProgressTests(BrowserTestBase):
         self.assertIn("Launch", launch.inner_text())
         self.assert_clean_console()
 
+    def test_interrupted_saved_launch_opens_error_dialog(self):
+        job_id = "b" * 16
+        (self.data_dir / "launch_jobs.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "jobs": [
+                        {
+                            "id": job_id,
+                            "app_id": self.record["id"],
+                            "status": "running",
+                            "phase": "copying",
+                            "progress": 0.5,
+                            "message": "Copying Test App to the Mac…",
+                            "bytes_done": 5,
+                            "bytes_total": 10,
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z",
+                            "finished_at": None,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.app.launch_jobs = LaunchJobManager(self.app.runtime, self.data_dir)
+        self.open_app()
+        self.page.wait_for_function(
+            "() => document.querySelector('#modal-title')?.textContent === 'Could not launch Test App'",
+            timeout=10000,
+        )
+        self.assertIn(
+            "MacRunner restarted while this launch was running. Try again.",
+            self.page.locator("#modal-body").inner_text(),
+        )
+        self.assertIn("Close", self.page.locator("#modal-foot").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        launch = self.page.locator('button[data-action="launch"]').first
+        launch.wait_for()
+        self.assertFalse(launch.is_disabled())
+        self.assertEqual(self.app.launch_jobs.list()[0]["error"]["code"], "launch_interrupted")
+        self.assert_clean_console()
+
+    def test_cancel_launch_from_modal(self):
+        reached = threading.Event()
+
+        def cancellable_launch(app_id, *, progress=None, cancel_event=None):
+            progress({"phase": "waiting_ssh", "message": "Waiting for macOS SSH to answer…"})
+            reached.set()
+            if cancel_event is not None and cancel_event.wait(5):
+                raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+            return {"app": self.record, "installed_now": False, "started_vm": False}
+
+        self.app.runtime.launch = cancellable_launch
+        self.open_app()
+        launch = self.page.locator('button[data-action="launch"]').first
+        launch.wait_for()
+        launch.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Launching Test App'")
+        self.assertTrue(reached.wait(3))
+        cancel_button = self.page.locator('#modal-foot [data-action="cancel-launch"]')
+        cancel_button.wait_for()
+        self.assertIn("Cancel launch", cancel_button.inner_text())
+        cancel_button.click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            "() => document.querySelector('#toast-root')?.textContent.includes('Canceled launching Test App.')"
+        )
+        jobs = self.app.launch_jobs.list()
+        self.assertEqual(jobs[0]["status"], "canceled")
+        launch.wait_for()
+        self.page.wait_for_function(
+            "() => { const b = document.querySelector('button[data-action=\"launch\"]'); return b && !b.disabled; }"
+        )
+        self.assert_clean_console()
+
     def test_launch_error_stays_in_modal_until_closed(self):
         self.at_ssh.set()
         self.at_half.set()
@@ -3480,6 +3621,91 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.locator('#modal-foot [data-action="close-modal"]').click()
         self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
         self.page.wait_for_selector("[data-pkg-guide]")
+        self.assert_clean_console()
+
+    def test_interrupted_saved_install_opens_retry_dialog(self):
+        bundle = self.data_dir / "MacAppsSource" / "Demo.app"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for path in sorted(bundle.rglob("*")):
+                if path.is_file():
+                    archive.write(path, "Demo.app/" + path.relative_to(bundle).as_posix())
+        data = buffer.getvalue()
+        created = self.app.uploads.create("file", "Demo.app.zip")
+        session_id = created["session_id"]
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(data), len(data), total=len(data))
+        job_id = "a" * 16
+        (self.data_dir / "install_jobs.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "jobs": [
+                        {
+                            "id": job_id,
+                            "name": "Demo.app.zip",
+                            "source_kind": "file",
+                            "size_bytes": len(data),
+                            "status": "running",
+                            "phase": "installing",
+                            "progress": 0.5,
+                            "message": "Installing…",
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z",
+                            "finished_at": None,
+                            "error": None,
+                            "app": None,
+                            "warnings": [],
+                            "log_id": "",
+                            "steps": [],
+                            "session_id": session_id,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.app.installer.install_path = self.original_install_path
+        self.app.install_jobs = InstallJobManager(self.app.uploads, self.app.installer, self.data_dir)
+        self.open_app()
+        self.page.wait_for_selector("#modal-root .modal", timeout=10000)
+        self.assertIn(
+            "MacRunner restarted while this install was running. Retry the install.",
+            self.page.locator("#modal-body").inner_text(),
+        )
+        retry = self.page.locator('#modal-body button[data-action="retry-install"]')
+        self.assertEqual(retry.count(), 1)
+        self.assertIn("Retry install", retry.inner_text())
+        retry.click()
+        self.page.wait_for_selector('[data-action="launch-from-job"]', timeout=15000)
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="retried interrupted app")
+        self.assertFalse((self.data_dir / "tmp" / "uploads" / session_id).exists())
+        jobs = self.app.install_jobs.list()
+        self.assertEqual(len([job for job in jobs if job["status"] == "done"]), 1)
+        self.assert_clean_console()
+
+    def test_retry_failed_install_without_uploading_again(self):
+        self.fail_demo_install = True
+        self.open_app()
+        self.page.locator('button[data-action="install"]').first.click()
+        self.page.wait_for_function("() => document.querySelector('#modal-title')?.textContent === 'Install an app'")
+        bundle = self.data_dir / "MacAppsSource" / "Demo.app"
+        self.page.set_input_files("#folder-input", str(bundle))
+        self.page.wait_for_selector('#modal-body .job-row.is-error', timeout=15000)
+        error_row = self.page.locator("#modal-body .job-row.is-error")
+        self.assertIn("Demo bundle is not valid.", error_row.inner_text())
+        retry = error_row.locator('button[data-action="retry-install"]')
+        self.assertEqual(retry.count(), 1)
+        self.assertIn("Retry install", retry.inner_text())
+        _wait_until(lambda: len(self.app.uploads.active_sessions()) == 1, timeout=5, label="saved upload session")
+        saved = self.app.uploads.active_sessions()[0]
+        self.fail_demo_install = False
+        retry.click()
+        self.page.wait_for_selector('[data-action="launch-from-job"]', timeout=15000)
+        self.assertIn("Installed", self.page.locator("#modal-body").inner_text())
+        _wait_until(lambda: len(self.app.library.list_apps()) == 1, timeout=10, label="retried app in library")
+        self.assertFalse((self.data_dir / "tmp" / "uploads" / saved["session_id"]).exists())
+        jobs = self.app.install_jobs.list()
+        self.assertEqual(len([job for job in jobs if job["status"] == "done"]), 1)
         self.assert_clean_console()
 
     def test_folder_upload_drag_drop_overlay_and_drop_paths(self):
@@ -3884,6 +4110,7 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
               const requests = [];
               let mode = "ok";
               let heldInfo = null;
+              const heldItems = [];
               let beginCount = 0;
 
               class FakeXhr {
@@ -3905,6 +4132,10 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
                   requests.push({ offset, total, size, session });
                   if (mode === "hold") {
                     heldInfo = { xhr: this, offset, size, total };
+                    return;
+                  }
+                  if (mode === "hold-all") {
+                    heldItems.push({ xhr: this, offset, size, total });
                     return;
                   }
                   if (mode === "fail" || mode === "fail-once") {
@@ -4022,6 +4253,16 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
                   xhr.responseText = JSON.stringify({ uploaded, complete: uploaded >= total });
                   xhr.onload?.();
                   return true;
+                },
+                releaseAll() {
+                  const items = heldItems.splice(0, heldItems.length);
+                  for (const { xhr, offset, size, total } of items) {
+                    const uploaded = offset + size;
+                    xhr.status = 200;
+                    xhr.responseText = JSON.stringify({ uploaded, complete: uploaded >= total });
+                    xhr.onload?.();
+                  }
+                  return items.length;
                 },
                 async waitIdle() {
                   await waitFor(() => {
@@ -4170,6 +4411,34 @@ class BrowserInstallFlowHardeningTests(BrowserTestBase):
         self.assertIsNone(final["abortController"])
         self.assertEqual([job["name"] for job in final["jobs"]], ["Third.dmg"])
         self.assertEqual(final["jobs"][0]["status"], "done")
+        self.assert_clean_console()
+
+    def test_two_dropped_files_install_at_once_and_third_waits(self):
+        self.open_harness()
+        result = self.page.evaluate(
+            """async () => {
+              const h = window.__installHarness;
+              h.setMode("hold-all");
+              h.startFiles(["One.dmg", "Two.dmg", "Three.dmg"]);
+              await h.waitRequests(2);
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              const during = h.snapshot();
+              const released = h.releaseAll();
+              h.setMode("ok");
+              await h.waitIdle();
+              return { during, released, after: h.snapshot() };
+            }"""
+        )
+        during = result["during"]["install"]
+        self.assertTrue(during["running"])
+        self.assertEqual([job["status"] for job in during["jobs"]], ["uploading", "uploading", "pending"])
+        self.assertEqual([item["session"] for item in result["during"]["requests"]], ["sess-1", "sess-2"])
+        self.assertEqual(result["released"], 2)
+        after = result["after"]["install"]
+        self.assertFalse(after["running"])
+        self.assertEqual([job["status"] for job in after["jobs"]], ["done", "done", "done"])
+        self.assertEqual([item["session"] for item in result["after"]["requests"]], ["sess-1", "sess-2", "sess-3"])
+        self.assertEqual([job["name"] for job in after["jobs"]], ["One.dmg", "Two.dmg", "Three.dmg"])
         self.assert_clean_console()
 
     def test_folder_and_multi_job_cleanup_paths(self):
@@ -5090,6 +5359,56 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertEqual(reasons, ["Installed on the Mac.", "Installed on the Mac."])
         self.assertEqual(self.install_host.calls, ["abcdef012345", "abcdef012346"])
         self.assertEqual(self.install_host.max_active, 1)
+        self.assert_clean_console()
+
+    def test_running_queue_item_can_be_canceled_from_ui(self):
+        started = threading.Event()
+        base = self.install_host
+
+        class CancellableQueueHost:
+            def run(self, script, timeout=30):
+                return base.run(script, timeout=timeout)
+
+            def probe(self):
+                return base.probe()
+
+            def ensure_installed(self, record, library, progress=None, cancel_event=None):
+                if progress:
+                    progress({
+                        "phase": "copying",
+                        "message": f"Copying {record['name']} to the Mac…",
+                        "bytes_done": 5,
+                        "bytes_total": 10,
+                    })
+                started.set()
+                if cancel_event is not None and cancel_event.wait(5):
+                    raise AppError("The install was canceled.", code="operation_canceled", status=409)
+                return True
+
+        self.app.runtime.get_host = lambda cfg=None: CancellableQueueHost()
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'running'",
+            timeout=10000,
+        )
+        self.assertTrue(started.wait(5))
+        cancel = self.page.locator('[data-queue-id] button[data-action="cancel-queue-item"]')
+        cancel.wait_for(timeout=5000)
+        cancel.click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'canceled'",
+            timeout=10000,
+        )
+        self.assertIn("Canceled", self.page.locator("[data-queue-id] .queue-status").inner_text())
+        self.assertIn("Canceled.", self.page.locator("[data-queue-id] .queue-reason").inner_text())
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Cancel requested. The Mac install stops at the next safe point.')"
+        )
+        saved = self.app.install_queue.snapshot()
+        self.assertEqual(saved["items"][0]["status"], "canceled")
         self.assert_clean_console()
 
     def test_runtime_queue_card_shows_same_queue(self):
