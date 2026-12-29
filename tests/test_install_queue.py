@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
+from macrunner import cli
 from macrunner.installqueue import InstallQueueManager
+from macrunner.server import AppContext, make_server
 from macrunner.util import AppError
 
 
@@ -707,6 +713,227 @@ class InstallQueueTests(unittest.TestCase):
         (self.data_dir / "install_queue.json").write_text("{not json", encoding="utf-8")
         queue = self._manager()
         self.assertEqual(queue.snapshot(), {"items": [], "active": False, "paused": False})
+
+
+class CliQueueTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        self.records = [
+            make_record("aaaaaaaaaaaa", "App One"),
+            make_record("bbbbbbbbbbbb", "App Two"),
+            make_record("cccccccccccc", "App Three"),
+            make_record("dddddddddddd", "App Four"),
+        ]
+        self.library = FakeLibrary(self.records)
+        self.host = FakeHost(library=self.library)
+        self.runtime = FakeRuntime(self.host)
+        self.preflight = FakePreflight()
+        self._env = mock.patch.dict(os.environ, {"MACRUNNER_HOME": str(self.data_dir)})
+        self._env.start()
+        self.app = AppContext(self.data_dir)
+        self.queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
+        self.host.queue = self.queue
+        self.app.install_queue = self.queue
+        self.server = make_server("127.0.0.1", 0, app_context=self.app)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        (self.data_dir / "server_state.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": self.port,
+                    "host": "127.0.0.1",
+                    "url": f"http://127.0.0.1:{self.port}/",
+                    "access_key": self.server.access_key,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        for gate in self.host.gates.values():
+            gate.set()
+        self.queue.close()
+        self.app.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+        self._env.stop()
+        time.sleep(0.05)
+        self._tmp.cleanup()
+
+    def _run(self, argv: list[str]) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(argv)
+        return code, out.getvalue()
+
+    def test_queue_parser_and_help_lists_all_commands(self):
+        parser = cli.build_parser()
+        self.assertIn("queue", cli.COMMANDS)
+        list_args = parser.parse_args(["queue", "list", "--json"])
+        self.assertEqual(list_args.queue_command, "list")
+        self.assertTrue(list_args.json)
+        add_args = parser.parse_args(["queue", "add", "App One"])
+        self.assertEqual((add_args.queue_command, add_args.app), ("add", "App One"))
+        retry_args = parser.parse_args(["queue", "retry", "0123456789abcdef", "--json"])
+        self.assertEqual((retry_args.queue_command, retry_args.item), ("retry", "0123456789abcdef"))
+        cancel_args = parser.parse_args(["queue", "cancel", "0123456789abcdef"])
+        self.assertEqual((cancel_args.queue_command, cancel_args.item), ("cancel", "0123456789abcdef"))
+        self.assertFalse(parser.parse_args(["queue", "pause"]).off)
+        self.assertTrue(parser.parse_args(["queue", "pause", "--off"]).off)
+        self.assertTrue(parser.parse_args(["queue", "pause", "--resume"]).off)
+        move_args = parser.parse_args(["queue", "move", "0123456789abcdef", "down"])
+        self.assertEqual((move_args.queue_command, move_args.item, move_args.direction), ("move", "0123456789abcdef", "down"))
+        self.assertEqual(parser.parse_args(["queue", "list"]).func, cli.cmd_queue)
+        help_out = io.StringIO()
+        with redirect_stdout(help_out), self.assertRaises(SystemExit) as caught:
+            parser.parse_args(["queue", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = help_out.getvalue()
+        for marker in ("list", "add", "retry", "cancel", "pause", "move", "--off"):
+            self.assertIn(marker, help_text)
+        pause_help = io.StringIO()
+        with redirect_stdout(pause_help), self.assertRaises(SystemExit) as caught:
+            cli.build_parser().parse_args(["queue", "pause", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        for marker in ("--off", "--resume", "Resume the queue", "--json"):
+            self.assertIn(marker, pause_help.getvalue())
+
+    def test_cli_queue_commands_drive_the_real_queue(self):
+        code, out = self._run(["queue", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("Queue is running.", out)
+        self.assertIn("empty", out)
+        code, out = self._run(["queue", "pause", "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["paused"])
+        code, out = self._run(["queue", "pause"])
+        self.assertEqual(code, 0)
+        self.assertIn("Paused the Mac install queue", out)
+
+        code, out = self._run(["queue", "add", "App One", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["item"]["app_name"], "App One")
+        self.assertEqual(payload["item"]["position"], 1)
+        self.assertEqual([item["app_name"] for item in payload["items"]], ["App One"])
+        one_id = payload["item"]["id"]
+        code, out = self._run(["queue", "add", "App Two"])
+        self.assertEqual(code, 0)
+        self.assertIn("Added App Two to the Mac install queue at position 2.", out)
+        code, out = self._run(["queue", "add", "App Three", "--json"])
+        three_id = json.loads(out)["item"]["id"]
+        self.assertEqual(
+            [item["app_id"] for item in self.queue.snapshot()["items"]],
+            ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"],
+        )
+        code, out = self._run(["queue", "add", "App One", "--json"])
+        self.assertEqual(code, 1)
+        error = json.loads(out)
+        self.assertFalse(error["ok"])
+        self.assertEqual(error["error"]["code"], "already_queued")
+
+        code, out = self._run(["queue", "move", three_id, "up", "--json"])
+        self.assertEqual(code, 0)
+        moved = json.loads(out)
+        self.assertTrue(moved["moved"])
+        self.assertEqual([item["app_name"] for item in moved["items"]], ["App One", "App Three", "App Two"])
+        code, out = self._run(["queue", "move", three_id, "up"])
+        self.assertEqual(code, 0)
+        self.assertIn("Moved App Three up.", out)
+        code, out = self._run(["queue", "move", three_id, "up", "--json"])
+        self.assertFalse(json.loads(out)["moved"])
+        code, out = self._run(["queue", "move", three_id, "up"])
+        self.assertEqual(code, 0)
+        self.assertIn("already at the top", out)
+
+        code, out = self._run(["queue", "add", "App Four", "--json"])
+        four_id = json.loads(out)["item"]["id"]
+        code, out = self._run(["queue", "cancel", four_id, "--json"])
+        self.assertEqual(code, 0)
+        removed = json.loads(out)
+        self.assertTrue(removed["canceled"])
+        self.assertEqual(removed["removed"], four_id)
+        self.assertNotIn(four_id, [item["id"] for item in removed["items"]])
+        self.assertNotIn(four_id, [item["id"] for item in self.queue.snapshot()["items"]])
+        code, out = self._run(["queue", "add", "App Four", "--json"])
+        four_id = json.loads(out)["item"]["id"]
+        code, out = self._run(["queue", "cancel", four_id])
+        self.assertEqual(code, 0)
+        self.assertIn("Removed App Four from the Mac install queue.", out)
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        code, out = self._run(["queue", "pause", "--resume", "--json"])
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(out)["paused"])
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in self.queue.items() if item["id"] == three_id)["status"] == "running",
+            label="CLI resumed app running",
+        )
+        code, out = self._run(["queue", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("Queue is running.", out)
+        self.assertIn("App Three", out)
+        self.assertIn("running", out)
+        code, out = self._run(["queue", "list", "--json"])
+        listed = json.loads(out)
+        self.assertEqual([item["position"] for item in listed["items"]], [1, 2, 3])
+
+        code, out = self._run(["queue", "cancel", three_id, "--json"])
+        self.assertEqual(code, 0)
+        canceled = json.loads(out)
+        self.assertTrue(canceled["ok"])
+        self.assertTrue(canceled["canceled"])
+        gate.set()
+        finished = self.queue.wait(10)
+        statuses = {item["id"]: item["status"] for item in finished["items"]}
+        self.assertEqual(statuses[three_id], "canceled")
+        self.assertEqual(statuses[one_id], "done")
+
+        code, out = self._run(["queue", "pause", "--json"])
+        self.assertTrue(json.loads(out)["paused"])
+        code, out = self._run(["queue", "retry", three_id, "--json"])
+        self.assertEqual(code, 0)
+        retried = json.loads(out)
+        self.assertEqual(retried["item"]["status"], "waiting")
+        code, out = self._run(["queue", "pause", "--off"])
+        self.assertEqual(code, 0)
+        self.assertIn("Resumed the Mac install queue.", out)
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == three_id)["status"], "done")
+        code, out = self._run(["queue", "retry", "0000000000000000", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_found")
+        code, out = self._run(["queue", "cancel", one_id, "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_running")
+
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(["queue", "cancel", one_id])
+        self.assertEqual(code, 1)
+        self.assertIn("not running", err.getvalue())
+
+    def test_queue_commands_need_a_running_server(self):
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}):
+            code, out = self._run(["queue", "list", "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "server_not_running")
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = cli.main(["queue", "pause"])
+            self.assertEqual(code, 1)
+            self.assertIn("MacRunner is not running", err.getvalue())
 
 
 if __name__ == "__main__":

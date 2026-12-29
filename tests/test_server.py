@@ -171,6 +171,34 @@ class StaticAndBasicsTests(ServerTestBase):
         self.assertNotIn(b"async function removeActiveUpload(", body)
         self.assertNotIn(b"/api/runtime/storage/uploads/", body)
         self.assertIn(b"./vm-setup.js", body)
+        self.assertIn(b"./job-history.js", body)
+        self.assertIn(b"createJobHistoryController", body)
+        self.assertIn(b"clear-install-history", body)
+        self.assertIn(b"clear-launch-history", body)
+        self.assertIn(b"confirm-clear-job-history", body)
+        self.assertNotIn(b"function jobHistoryCardHtml(", body)
+
+        status, headers, body = self.request("GET", "/static/job-history.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-cache")
+        for marker in (
+            b"createJobHistoryController",
+            b"Saved job history",
+            b"Install jobs",
+            b"Launch jobs",
+            b"Clear history",
+            b"/api/install/jobs",
+            b"/api/launch/jobs",
+            b"/api/install/jobs/clear",
+            b"/api/launch/jobs/clear",
+            b"clear-install-history",
+            b"clear-launch-history",
+            b"confirm-clear-job-history",
+            b"data-job-kind",
+            b"job-history-row",
+            b"data-job-history-section",
+        ):
+            self.assertIn(marker, body)
 
         status, headers, body = self.request("GET", "/static/storage.js")
         self.assertEqual(status, 200)

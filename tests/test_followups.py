@@ -298,6 +298,54 @@ class InstallJobFollowupTests(unittest.TestCase):
         self.assertEqual(canceled["status"], "canceled")
         self.assertFalse(self.uploads.session_exists(session_id))
 
+    def test_clear_history_keeps_running_job_and_leaves_upload_sessions(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class MixedInstaller:
+            def install_path(self, target, **kwargs):
+                name = Path(target).name
+                if name.startswith("Fail"):
+                    raise AppError("Temporary install error.", code="install_failed", status=500)
+                if name.startswith("Block"):
+                    entered.set()
+                    release.wait(5)
+                return {
+                    "app": {"id": APP_ID, "name": "Demo", "bundle_name": "Demo.app"},
+                    "warnings": [],
+                    "log_id": "f" * 16,
+                }
+
+        manager = InstallJobManager(self.uploads, MixedInstaller(), self.data_dir)
+        done = manager.wait(manager.start(upload_zip(self.uploads, "Done.app.zip"))["id"], 5)
+        self.assertEqual(done["status"], "done")
+        failed_session = upload_zip(self.uploads, "Fail.app.zip")
+        failed = manager.wait(manager.start(failed_session)["id"], 5)
+        self.assertEqual(failed["status"], "error")
+        self.assertTrue(failed["retryable"])
+        self.assertTrue(self.uploads.session_exists(failed_session))
+        block_session = upload_zip(self.uploads, "Block.app.zip")
+        running = manager.start(block_session)
+        try:
+            self.assertTrue(entered.wait(3))
+            result = manager.clear_history()
+            self.assertEqual(result, {"cleared": 2, "kept": 1})
+            self.assertEqual([job["id"] for job in manager.list()], [running["id"]])
+            saved = json.loads((self.data_dir / "install_jobs.json").read_text(encoding="utf-8"))
+            self.assertEqual([job["id"] for job in saved["jobs"]], [running["id"]])
+            self.assertIsNone(manager.status(done["id"]))
+            self.assertTrue(self.uploads.session_exists(failed_session))
+            self.assertTrue(self.uploads.session_exists(block_session))
+        finally:
+            release.set()
+        finished = manager.wait(running["id"], 5)
+        self.assertEqual(finished["status"], "done")
+        self.assertEqual(manager.clear_history(), {"cleared": 1, "kept": 0})
+        self.assertEqual(manager.list(), [])
+        saved = json.loads((self.data_dir / "install_jobs.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["jobs"], [])
+        self.assertEqual(manager.clear_history(), {"cleared": 0, "kept": 0})
+
     def test_interrupted_saved_job_stays_retryable_when_upload_survives(self):
         class GoodInstaller:
             def install_path(self, target, **kwargs):
@@ -641,6 +689,112 @@ class FollowupApiTests(ApiTestBase):
                 return last
             time.sleep(0.01)
         self.fail(f"Install job did not reach the expected state: {last}")
+
+    def _wait_launch_job(self, job_id: str, predicate, timeout: float = 6.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            status, _headers, data = self.json_request("GET", f"/api/launch/jobs/{job_id}")
+            self.assertEqual(status, 200, data)
+            last = data["job"]
+            if predicate(last):
+                return last
+            time.sleep(0.01)
+        self.fail(f"Launch job did not reach the expected state: {last}")
+
+    def test_clear_history_routes_remove_finished_jobs_and_keep_running(self):
+        record = seed_installed_app(self.app)
+        install_gate = threading.Event()
+        install_reached = threading.Event()
+
+        def install_path(target, **kwargs):
+            name = Path(target).name
+            if name.startswith("Block"):
+                cancel = kwargs.get("cancel")
+                install_reached.set()
+                while not install_gate.wait(0.01):
+                    if callable(cancel):
+                        cancel()
+            return {
+                "app": {"id": record["id"], "name": "Demo", "bundle_name": "Demo.app"},
+                "warnings": [],
+                "log_id": "f" * 16,
+            }
+
+        launch_gate = threading.Event()
+        launch_reached = threading.Event()
+        launch_calls = []
+
+        def fake_launch(app_id, *, progress=None):
+            launch_calls.append(app_id)
+            if len(launch_calls) > 1:
+                launch_reached.set()
+                launch_gate.wait(5)
+            return {"app": record, "installed_now": False, "started_vm": False}
+
+        try:
+            with mock.patch.object(self.app.installer, "install_path", side_effect=install_path):
+                first_session = self._upload_zip_http("Done.app.zip")
+                status, _headers, started = self.json_request(
+                    "POST", "/api/install/commit", {"session_id": first_session, "background": True}
+                )
+                self.assertEqual(status, 202, started)
+                self._wait_install_job(started["job"]["id"], lambda job: job["status"] == "done")
+                block_session = self._upload_zip_http("Block.app.zip")
+                status, _headers, blocking = self.json_request(
+                    "POST", "/api/install/commit", {"session_id": block_session, "background": True}
+                )
+                self.assertEqual(status, 202, blocking)
+                self.assertTrue(install_reached.wait(3))
+                running_id = blocking["job"]["id"]
+                status, _headers, cleared = self.json_request("POST", "/api/install/jobs/clear", {})
+                self.assertEqual(status, 200, cleared)
+                self.assertTrue(cleared["ok"])
+                self.assertEqual((cleared["cleared"], cleared["kept"]), (1, 1))
+                self.assertEqual([job["id"] for job in cleared["jobs"]], [running_id])
+                status, _headers, listing = self.json_request("GET", "/api/install/jobs")
+                self.assertEqual([job["id"] for job in listing["jobs"]], [running_id])
+                status, _headers, again = self.json_request("POST", "/api/install/jobs/clear", {})
+                self.assertEqual(status, 200, again)
+                self.assertEqual((again["cleared"], again["kept"]), (0, 1))
+                self.assertEqual(again["message"], "MacRunner has no finished install jobs to clear.")
+                install_gate.set()
+                self._wait_install_job(running_id, lambda job: job["status"] == "done")
+                status, _headers, final = self.json_request("POST", "/api/install/jobs/clear", {})
+                self.assertEqual((final["cleared"], final["kept"]), (1, 0))
+                self.assertEqual(final["jobs"], [])
+
+            with mock.patch.object(self.app.runtime, "launch", new=fake_launch):
+                status, _headers, first_launch = self.json_request(
+                    "POST", f"/api/apps/{record['id']}/launch", {"background": True}
+                )
+                self.assertEqual(status, 202, first_launch)
+                self._wait_launch_job(first_launch["job"]["id"], lambda job: job["status"] == "done")
+                status, _headers, second_launch = self.json_request(
+                    "POST", f"/api/apps/{record['id']}/launch", {"background": True}
+                )
+                self.assertEqual(status, 202, second_launch)
+                self.assertTrue(launch_reached.wait(3))
+                launch_id = second_launch["job"]["id"]
+                self.assertNotEqual(launch_id, first_launch["job"]["id"])
+                status, _headers, cleared = self.json_request("POST", "/api/launch/jobs/clear", {})
+                self.assertEqual(status, 200, cleared)
+                self.assertTrue(cleared["ok"])
+                self.assertEqual((cleared["cleared"], cleared["kept"]), (1, 1))
+                self.assertEqual([job["id"] for job in cleared["jobs"]], [launch_id])
+                status, _headers, again = self.json_request("POST", "/api/launch/jobs/clear", {})
+                self.assertEqual((again["cleared"], again["kept"]), (0, 1))
+                self.assertEqual(again["message"], "MacRunner has no finished launch jobs to clear.")
+                launch_gate.set()
+                self._wait_launch_job(launch_id, lambda job: job["status"] == "done")
+                status, _headers, final = self.json_request("POST", "/api/launch/jobs/clear", {})
+                self.assertEqual((final["cleared"], final["kept"]), (1, 0))
+                self.assertEqual(final["jobs"], [])
+                status, _headers, listing = self.json_request("GET", "/api/launch/jobs")
+                self.assertEqual(listing["jobs"], [])
+        finally:
+            install_gate.set()
+            launch_gate.set()
 
     def test_install_jobs_list_retry_and_cancel_all_routes(self):
         calls = []

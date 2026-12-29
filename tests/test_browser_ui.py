@@ -4090,6 +4090,254 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
 
 
 
+class BrowserJobHistoryTests(BrowserTestBase):
+    def configure_app(self) -> None:
+        self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)
+        self.app.provisioner = self.setup
+        self.app.runtime.provisioner = self.setup
+        self.app.qemu.status = lambda config=None: _qemu_status(running=False)
+        self.app.runtime.doctor = _fake_doctor
+        self.record = {
+            "id": "abcdef012345",
+            "name": "Test App",
+            "bundle_id": "com.example.test",
+            "bundle_name": "Test App.app",
+            "executable": "Test",
+            "fingerprint": "a" * 64,
+            "architectures": ["arm64"],
+            "min_macos": "13.0",
+            "size_bytes": 1024,
+            "version": "1.0",
+            "added_at": now_iso(),
+            "app_dir": "app",
+        }
+        staging = self.app.data_dir / "tmp" / "seed-browser-history"
+        (staging / "Contents" / "MacOS").mkdir(parents=True)
+        (staging / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        (staging / "Contents" / "MacOS" / "Test").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.record = self.app.library.finalize_install(self.record["id"], staging, self.record)
+        (self.data_dir / "install_jobs.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "jobs": [
+                        {
+                            "id": "a" * 16,
+                            "name": "Test App.app.zip",
+                            "source_kind": "file",
+                            "size_bytes": 2048,
+                            "status": "done",
+                            "phase": "done",
+                            "progress": 1.0,
+                            "message": "Installed on the Mac.",
+                            "started_at": "2026-12-28T12:00:00Z",
+                            "updated_at": "2026-12-28T12:00:05Z",
+                            "finished_at": "2026-12-28T12:00:05Z",
+                            "error": None,
+                            "app": {"id": self.record["id"], "name": "Test App", "bundle_name": "Test App.app"},
+                            "warnings": [],
+                            "log_id": "",
+                            "steps": [],
+                            "session_id": "",
+                        },
+                        {
+                            "id": "b" * 16,
+                            "name": "Broken.app.zip",
+                            "source_kind": "file",
+                            "size_bytes": 1024,
+                            "status": "error",
+                            "phase": "error",
+                            "progress": 0.5,
+                            "message": "Install failed",
+                            "started_at": "2026-12-28T11:00:00Z",
+                            "updated_at": "2026-12-28T11:00:05Z",
+                            "finished_at": "2026-12-28T11:00:05Z",
+                            "error": {"code": "install_failed", "message": "Temporary install error.", "status": 500},
+                            "app": None,
+                            "warnings": [],
+                            "log_id": "",
+                            "steps": [],
+                            "session_id": "",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.data_dir / "launch_jobs.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "jobs": [
+                        {
+                            "id": "c" * 16,
+                            "app_id": self.record["id"],
+                            "status": "done",
+                            "phase": "done",
+                            "progress": 1.0,
+                            "message": "Launched",
+                            "bytes_done": 0,
+                            "bytes_total": 0,
+                            "started_at": "2026-12-28T12:00:00Z",
+                            "updated_at": "2026-12-28T12:00:02Z",
+                            "finished_at": "2026-12-28T12:00:02Z",
+                            "error": None,
+                            "result": {
+                                "app": {"id": self.record["id"], "name": "Test App"},
+                                "installed_now": False,
+                                "started_vm": False,
+                            },
+                        },
+                        {
+                            "id": "d" * 16,
+                            "app_id": self.record["id"],
+                            "status": "error",
+                            "phase": "error",
+                            "progress": 0.4,
+                            "message": "Launch failed",
+                            "bytes_done": 0,
+                            "bytes_total": 0,
+                            "started_at": "2026-12-28T11:00:00Z",
+                            "updated_at": "2026-12-28T11:00:04Z",
+                            "finished_at": "2026-12-28T11:00:04Z",
+                            "error": {
+                                "code": "ssh_timeout",
+                                "message": "SSH did not answer within 180 seconds.",
+                                "status": 504,
+                            },
+                            "result": None,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.app.install_jobs = InstallJobManager(self.app.uploads, self.app.installer, self.data_dir)
+        self.app.launch_jobs = LaunchJobManager(self.app.runtime, self.data_dir)
+
+    def test_saved_job_history_view_and_clear_controls(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_selector(
+            '#runtime-job-history-host [data-job-history-section="install"] [data-job-id="aaaaaaaaaaaaaaaa"]',
+            timeout=10000,
+        )
+        host = self.page.locator("#runtime-job-history-host")
+        install_section = host.locator('[data-job-history-section="install"]')
+        launch_section = host.locator('[data-job-history-section="launch"]')
+        self.page.wait_for_selector(
+            '#runtime-job-history-host [data-job-history-section="launch"] [data-job-id="dddddddddddddddd"]',
+            timeout=10000,
+        )
+        self.assertIn("Saved job history", host.inner_text())
+        self.assertIn("Install jobs (2)", install_section.inner_text())
+        install_text = install_section.inner_text()
+        self.assertIn("Test App", install_text)
+        self.assertIn("Broken.app.zip", install_text)
+        self.assertIn("Temporary install error.", install_text)
+        self.assertIn("Installed", install_text)
+        self.assertIn("Failed", install_text)
+        self.assertEqual(install_section.locator("[data-job-id]").count(), 2)
+        launch_text = launch_section.inner_text()
+        self.assertIn("Launch jobs (2)", launch_text)
+        self.assertIn("Test App", launch_text)
+        self.assertIn("Launched", launch_text)
+        self.assertIn("SSH did not answer within 180 seconds.", launch_text)
+        self.assertEqual(launch_section.locator("[data-job-id]").count(), 2)
+
+        install_section.locator('[data-action="clear-install-history"]').click()
+        self.page.wait_for_selector("#modal-root .modal")
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Clear saved install jobs?")
+        self.assertIn("2 finished install jobs", self.page.locator("#modal-body").inner_text())
+        self.page.locator('#modal-foot [data-action="close-modal"]').click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.assertEqual(install_section.locator("[data-job-id]").count(), 2)
+        self.assertEqual(len(self.app.install_jobs.list()), 2)
+
+        install_section.locator('[data-action="clear-install-history"]').click()
+        self.page.wait_for_selector(
+            '#modal-root [data-action="confirm-clear-job-history"][data-job-kind="install"]'
+        )
+        self.page.locator(
+            '#modal-root [data-action="confirm-clear-job-history"][data-job-kind="install"]'
+        ).click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            """() => document.querySelector('[data-job-history-section="install"]')?.textContent.includes('No saved install jobs yet.')"""
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('#toast-root')?.textContent.includes('Cleared 2 finished install jobs.')"
+        )
+        self.assertEqual(install_section.locator("[data-job-id]").count(), 0)
+        self.assertIn("Install jobs (0)", install_section.inner_text())
+        self.assertTrue(install_section.locator('[data-action="clear-install-history"]').is_disabled())
+        self.assertEqual(self.app.install_jobs.list(), [])
+        self.assertEqual(len(self.app.launch_jobs.list()), 2)
+        self.assertEqual(launch_section.locator("[data-job-id]").count(), 2)
+
+        launch_section.locator('[data-action="clear-launch-history"]').click()
+        self.page.wait_for_selector(
+            '#modal-root [data-action="confirm-clear-job-history"][data-job-kind="launch"]'
+        )
+        self.assertEqual(self.page.locator("#modal-title").inner_text(), "Clear saved launch jobs?")
+        self.page.locator(
+            '#modal-root [data-action="confirm-clear-job-history"][data-job-kind="launch"]'
+        ).click()
+        self.page.wait_for_function("() => !document.querySelector('#modal-root .modal')")
+        self.page.wait_for_function(
+            """() => document.querySelector('[data-job-history-section="launch"]')?.textContent.includes('No saved launch jobs yet.')"""
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('#toast-root')?.textContent.includes('Cleared 2 finished launch jobs.')"
+        )
+        self.assertEqual(launch_section.locator("[data-job-id]").count(), 0)
+        self.assertIn("Launch jobs (0)", launch_section.inner_text())
+        self.assertTrue(launch_section.locator('[data-action="clear-launch-history"]').is_disabled())
+        self.assertEqual(self.app.launch_jobs.list(), [])
+        host.locator('[data-action="refresh-job-history"]').click()
+        self.page.wait_for_function(
+            "() => { const b = document.querySelector('[data-action=\"refresh-job-history\"]'); return b && !b.disabled; }"
+        )
+        self.assertEqual(install_section.locator("[data-job-id]").count(), 0)
+        self.assertEqual(launch_section.locator("[data-job-id]").count(), 0)
+        self.assert_clean_console()
+
+    def test_saved_job_history_load_failure_shows_retry_state(self):
+        self.open_app()
+        fail = lambda route: route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error": {"code": "server_error", "message": "History test failure."}}),
+        )
+        self.page.route("**/api/install/jobs", fail)
+        self.page.route("**/api/launch/jobs", fail)
+        self.page.locator('a.nav-item[href="#/runtime"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#runtime-job-history-host')?.textContent.includes('MacRunner could not load saved job history.')"
+        )
+        host = self.page.locator("#runtime-job-history-host")
+        text = host.inner_text()
+        self.assertIn("Try again", text)
+        self.assertIn("Saved job history could not load.", text)
+        self.assertNotIn("No saved install jobs yet.", text)
+        self.assertNotIn("No saved launch jobs yet.", text)
+        self.assertEqual(host.locator("[data-job-history-section]").count(), 0)
+        self.page.unroute("**/api/install/jobs")
+        self.page.unroute("**/api/launch/jobs")
+        self.page.evaluate("() => { document.querySelector('#toast-root').innerHTML = ''; }")
+        self.console_errors.clear()
+        host.locator('.job-history-empty [data-action="refresh-job-history"]').click()
+        self.page.wait_for_selector(
+            '#runtime-job-history-host [data-job-history-section="install"] [data-job-id="aaaaaaaaaaaaaaaa"]',
+            timeout=10000,
+        )
+        self.page.wait_for_selector(
+            '#runtime-job-history-host [data-job-history-section="launch"] [data-job-id="dddddddddddddddd"]'
+        )
+        self.assertEqual(host.locator("[data-job-history-section]").count(), 2)
+        self.assert_clean_console()
+
+
 class BrowserInstallFlowHardeningTests(BrowserTestBase):
     def configure_app(self) -> None:
         self.setup = FakeSetupProvisioner(self.app.provisioner.vm_dir, ready=False)

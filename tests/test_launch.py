@@ -520,6 +520,39 @@ class LaunchJobManagerTests(unittest.TestCase):
         self.assertEqual(job["error"]["code"], "launch_failed")
         self.assertNotIn("secret stack detail", job["error"]["message"])
 
+    def test_clear_history_keeps_running_job_and_saves_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            gate = threading.Event()
+            reached = threading.Event()
+
+            def fake_launch(app_id, *, progress=None):
+                if app_id != "done-app":
+                    reached.set()
+                    gate.wait(5)
+                return {"app": make_record(id=app_id), "installed_now": False, "started_vm": False}
+
+            manager = LaunchJobManager(SimpleNamespace(launch=fake_launch), data_dir)
+            first = manager.wait(manager.start("done-app")["id"], 5)
+            self.assertEqual(first["status"], "done")
+            second = manager.start("blocked-app")
+            try:
+                self.assertTrue(reached.wait(2))
+                self.assertEqual(manager.clear_history(), {"cleared": 1, "kept": 1})
+                self.assertEqual([job["id"] for job in manager.list()], [second["id"]])
+                saved = json.loads((data_dir / "launch_jobs.json").read_text(encoding="utf-8"))
+                self.assertEqual([job["id"] for job in saved["jobs"]], [second["id"]])
+                self.assertIsNone(manager.status(first["id"]))
+            finally:
+                gate.set()
+            done = manager.wait(second["id"], 5)
+            self.assertEqual(done["status"], "done")
+            self.assertEqual(manager.clear_history(), {"cleared": 1, "kept": 0})
+            self.assertEqual(manager.list(), [])
+            saved = json.loads((data_dir / "launch_jobs.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["jobs"], [])
+            self.assertEqual(manager.clear_history(), {"cleared": 0, "kept": 0})
+
     def test_unknown_job_returns_none(self):
         manager = LaunchJobManager(SimpleNamespace(launch=lambda app_id, progress=None: {}))
         self.assertIsNone(manager.status("0123456789abcdef"))

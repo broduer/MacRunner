@@ -847,6 +847,7 @@ class StaticUiTests(ApiTestBase):
             "/api/runtime/qemu/stop",
             "/api/runtime/test",
             "f-proxy-url",
+            "runtime-job-history-host",
         ):
             self.assertIn(marker, runtime_text)
         self.assertNotIn("state.install", runtime_text)
@@ -1170,6 +1171,54 @@ class StaticUiTests(ApiTestBase):
         for marker in ("resume-active-upload", "Resume", "cancelAllJobs"):
             self.assertIn(marker, storage_text)
         self.assertNotIn("/api/install/", storage_text)
+
+    def test_job_history_ui_hooks(self):
+        status, _headers, app_js = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        app_text = app_js.decode("utf-8")
+        for marker in (
+            "./job-history.js",
+            "createJobHistoryController",
+            "refreshJobHistoryDom",
+            "openClearJobHistoryDialog",
+            "confirmClearJobHistory",
+            "jobHistory",
+            "refresh-job-history",
+            "clear-install-history",
+            "clear-launch-history",
+            "confirm-clear-job-history",
+        ):
+            self.assertIn(marker, app_text)
+        self.assertNotIn("function jobHistoryCardHtml(", app_text)
+        self.assertNotIn("/api/launch/jobs/clear", app_text)
+        status, _headers, history_js = self.request("GET", "/static/job-history.js")
+        self.assertEqual(status, 200)
+        history_text = history_js.decode("utf-8")
+        for marker in (
+            "createJobHistoryController",
+            "Saved job history",
+            "Install jobs",
+            "Launch jobs",
+            "Clear history",
+            "No saved ${label} jobs yet.",
+            "/api/install/jobs",
+            "/api/launch/jobs",
+            "/api/install/jobs/clear",
+            "/api/launch/jobs/clear",
+            "clear-install-history",
+            "clear-launch-history",
+            "confirm-clear-job-history",
+            "data-job-kind",
+            "job-history-row",
+            "data-job-history-section",
+        ):
+            self.assertIn(marker, history_text)
+        self.assertNotIn("state.install", history_text)
+        status, _headers, css = self.request("GET", "/static/styles.css")
+        self.assertEqual(status, 200)
+        css_text = css.decode("utf-8")
+        for marker in (".job-history-section", ".job-history-row", ".job-history-status", ".job-history-empty"):
+            self.assertIn(marker, css_text)
 
 
 class CliTests(ApiTestBase):

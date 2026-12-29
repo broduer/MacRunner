@@ -211,9 +211,15 @@ Open **Library** and click **Install on Mac** on an app card. This adds the app 
 
 Use **Pause queue** to stop waiting items from starting. A running install finishes. **Resume queue** continues in the saved order. Waiting items have up and down buttons to change which app installs next.
 
+From the command line, `macrunner queue list`, `queue add <app>`, `queue retry <item-id>`, `queue cancel <item-id>`, `queue pause [--off|--resume]`, and `queue move <item-id> up|down` run the same queue actions. Queue commands talk to the running MacRunner server, so start MacRunner first. Without a running server they exit 1 with `server_not_running`. `queue list` prints each item id. `queue cancel` stops the running item at the next safe point or removes a waiting item. Add `--json` to any queue command for JSON output that matches the API. Run `macrunner queue --help` for command help.
+
 Only one install runs at a time. MacRunner runs the Mac connection preflight before each app starts. If preflight fails, the item shows **Failed** with the failed check reason.
 
-The queue and its pause state are saved to `<data folder>/install_queue.json`. It survives a MacRunner restart. Finished and canceled items stay. Waiting items resume when the queue is not paused. An item that was running goes back to **Waiting** and runs again. You can remove waiting, done, failed, or canceled items. You cannot remove the item that is running now; cancel it first. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, `POST /api/install/queue/pause` with `{"paused": true}` or `{"paused": false}`, `DELETE /api/install/queue/<item-id>`, `POST /api/install/queue/<item-id>/cancel`, `POST /api/install/queue/<item-id>/retry`, and `POST /api/install/queue/<item-id>/move` with `{"direction": "up"}` or `{"direction": "down"}`. The install job API also serves `GET /api/install/jobs`, `GET /api/launch/jobs`, `POST /api/install/jobs/<id>/cancel`, `POST /api/install/jobs/<id>/retry`, `POST /api/install/jobs/cancel-all`, and `POST /api/launch/jobs/<id>/cancel`.
+The queue and its pause state are saved to `<data folder>/install_queue.json`. It survives a MacRunner restart. Finished and canceled items stay. Waiting items resume when the queue is not paused. An item that was running goes back to **Waiting** and runs again. You can remove waiting, done, failed, or canceled items. You cannot remove the item that is running now; cancel it first. The API serves `GET /api/install/queue`, `POST /api/install/queue` with `{"app_id": "..."}`, `POST /api/install/queue/pause` with `{"paused": true}` or `{"paused": false}`, `DELETE /api/install/queue/<item-id>`, `POST /api/install/queue/<item-id>/cancel`, `POST /api/install/queue/<item-id>/retry`, and `POST /api/install/queue/<item-id>/move` with `{"direction": "up"}` or `{"direction": "down"}`. The install job API also serves `GET /api/install/jobs`, `GET /api/launch/jobs`, `POST /api/install/jobs/<id>/cancel`, `POST /api/install/jobs/<id>/retry`, `POST /api/install/jobs/cancel-all`, `POST /api/install/jobs/clear`, `POST /api/launch/jobs/<id>/cancel`, and `POST /api/launch/jobs/clear`.
+
+## Saved job history
+
+The **Saved job history** card on the Runtime page lists recent install jobs and launch jobs, newest first. Each row shows the app or file name, finish time, status, and error message when a job failed. The card shows running jobs too. **Refresh** reloads both lists. **Clear history** asks for confirmation, then removes finished jobs from `install_jobs.json` or `launch_jobs.json`. Running jobs stay in the list. Upload sessions and installed apps are not changed. `POST /api/install/jobs/clear` and `POST /api/launch/jobs/clear` return `{"ok": true, "cleared": n, "kept": m, "jobs": [...]}`.
 
 ## File transfer with the Mac
 
@@ -293,6 +299,12 @@ python -m macrunner receive <remote-path> [-o LOCAL] [--json]
 python -m macrunner mac-apps [--json]
 python -m macrunner return-app <app-name-or-path> [--json]
 python -m macrunner cleanup [--clean] [--ids ITEM ...] [--json]
+python -m macrunner queue list [--json]
+python -m macrunner queue add <app> [--json]
+python -m macrunner queue retry <item-id> [--json]
+python -m macrunner queue cancel <item-id> [--json]
+python -m macrunner queue pause [--off|--resume] [--json]
+python -m macrunner queue move <item-id> up|down [--json]
 ```
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:
@@ -327,6 +339,8 @@ MacRunner rejects requests whose `Host` header is not `localhost`, `127.0.0.1`, 
 | Clipboard panel states, change times, and latest status | `%LOCALAPPDATA%\MacRunner\clipboard_status.json` |
 | Saved support bundles (Open support folder) | `%LOCALAPPDATA%\MacRunner\support` |
 | Mac install queue | `%LOCALAPPDATA%\MacRunner\install_queue.json` |
+| Saved install jobs | `%LOCALAPPDATA%\MacRunner\install_jobs.json` |
+| Saved launch jobs | `%LOCALAPPDATA%\MacRunner\launch_jobs.json` |
 | Upload sessions | `%LOCALAPPDATA%\MacRunner\tmp\uploads` (expired sessions are removed after 24 hours without activity; set `MACRUNNER_UPLOAD_TTL_HOURS` from 1 to 720 to change the limit; the Data folder cleanup card shows active sessions and uses the same limit, and blocks **Remove now** while a job uses a session) |
 | Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
