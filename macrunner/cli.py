@@ -30,7 +30,7 @@ from .server import (
 from .sshkey import ensure_ssh_key
 from .tray import TrayController, create_tray, tray_icon_path, tray_supported
 from .transfer import transfer_filename
-from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
+from .util import AppError, atomic_write_json, default_data_dir, format_bytes, now_iso, read_json
 
 COMMANDS = (
     "serve",
@@ -51,6 +51,7 @@ COMMANDS = (
     "mac-apps",
     "return-app",
     "cleanup",
+    "queue",
     "logs",
     "version",
 )
@@ -799,6 +800,205 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_queue_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _live_queue_server() -> dict[str, str] | None:
+    state = read_json(default_data_dir() / "server_state.json", None)
+    if not isinstance(state, dict):
+        return None
+    port = state.get("port")
+    pid = state.get("pid")
+    if not isinstance(port, int) or not isinstance(pid, int) or not _is_pid_alive(pid):
+        return None
+    base = str(state.get("url") or _base_browser_url("127.0.0.1", port)).rstrip("/") + "/"
+    access_key = _state_access_key(state)
+    if not _check_existing_server(port, access_key, base):
+        return None
+    return {"base": base, "access_key": access_key or ""}
+
+
+def _queue_api(server: dict[str, str], method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    url = server["base"] + path.lstrip("/")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if server["access_key"]:
+        headers[ACCESS_KEY_HEADER] = server["access_key"]
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=5) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+        except (ValueError, OSError):
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        message = str(error.get("message") or "") if isinstance(error, dict) else ""
+        code = str(error.get("code") or "server_error") if isinstance(error, dict) else "server_error"
+        raise AppError(message or f"MacRunner returned HTTP {exc.code}.", code=code, status=int(exc.code)) from None
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise AppError(f"MacRunner did not answer: {reason}", code="server_unreachable", status=503) from None
+
+
+def _queue_item_name(items: Any, item_id: str, fallback: str = "") -> str:
+    if isinstance(items, list):
+        for entry in items:
+            if isinstance(entry, dict) and entry.get("id") == item_id:
+                return str(entry.get("app_name") or fallback or item_id)
+    return fallback or item_id
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    action = getattr(args, "queue_command", "")
+    json_out = bool(getattr(args, "json", False))
+    try:
+        server = _live_queue_server()
+        if server is None:
+            raise AppError(
+                "MacRunner is not running. Start MacRunner, then run the queue command.",
+                code="server_not_running",
+                status=503,
+            )
+        if action == "list":
+            payload = {"ok": True, **_queue_api(server, "GET", "/api/install/queue")}
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            print("Queue is paused." if payload.get("paused") else "Queue is running.")
+            items = payload.get("items") or []
+            if not items:
+                print("The Mac install queue is empty.")
+                return 0
+            print(f"{'Order':<5}  {'ID':<16}  {'Status':<8}  {'App':<24}  Reason")
+            for item in items:
+                reason = str(item.get("reason") or "")
+                print(
+                    f"{int(item.get('position') or 0):<5}  {str(item.get('id') or ''):<16}  "
+                    f"{str(item.get('status') or ''):<8}  {str(item.get('app_name') or 'App')[:24]:<24}  {reason}"
+                )
+            return 0
+        if action == "add":
+            payload = {"ok": True, **_queue_api(server, "POST", "/api/install/queue", {"app_id": args.app})}
+            item = payload.get("item") or {}
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            print(
+                f"Added {item.get('app_name') or 'the app'} to the Mac install queue "
+                f"at position {item.get('position')}."
+            )
+            return 0
+        if action == "retry":
+            item_id = str(args.item)
+            payload = {
+                "ok": True,
+                **_queue_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/retry", {}),
+            }
+            item = payload.get("item") or {}
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            print(f"Queued {item.get('app_name') or 'the app'} again at position {item.get('position')}.")
+            return 0
+        if action == "cancel":
+            item_id = str(args.item)
+            snapshot = _queue_api(server, "GET", "/api/install/queue")
+            items = snapshot.get("items") or []
+            match = next(
+                (entry for entry in items if isinstance(entry, dict) and entry.get("id") == item_id),
+                None,
+            )
+            if match is None:
+                raise AppError(
+                    "This queue item was not found. It may have been removed.",
+                    code="queue_item_not_found",
+                    status=404,
+                )
+            name = str(match.get("app_name") or item_id)
+            status = str(match.get("status") or "")
+            if status == "waiting":
+                removed = _queue_api(server, "DELETE", f"/api/install/queue/{quote(item_id, safe='')}")
+                payload = {"ok": True, **removed, "canceled": True, "removed": removed.get("removed", item_id)}
+                if json_out:
+                    _print_queue_json(payload)
+                    return 0
+                print(f"Removed {name} from the Mac install queue.")
+                return 0
+            if status != "running":
+                raise AppError(
+                    "This Mac install queue item is not running. Only a waiting or running item can be canceled.",
+                    code="queue_item_not_running",
+                    status=409,
+                )
+            payload = {
+                "ok": True,
+                **_queue_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/cancel", {}),
+            }
+            if not payload.get("canceled"):
+                raise AppError(
+                    "This Mac install queue item is not running. Only a waiting or running item can be canceled.",
+                    code="queue_item_not_running",
+                    status=409,
+                )
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            print(f"Cancel requested for {name}. The Mac install stops at the next safe point.")
+            return 0
+        if action == "pause":
+            paused = not bool(getattr(args, "off", False))
+            payload = {
+                "ok": True,
+                **_queue_api(server, "POST", "/api/install/queue/pause", {"paused": paused}),
+            }
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            if payload.get("paused"):
+                print("Paused the Mac install queue. Running installs will finish.")
+            else:
+                print("Resumed the Mac install queue.")
+            return 0
+        if action == "move":
+            item_id = str(args.item)
+            payload = {
+                "ok": True,
+                **_queue_api(
+                    server,
+                    "POST",
+                    f"/api/install/queue/{quote(item_id, safe='')}/move",
+                    {"direction": args.direction},
+                ),
+            }
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            name = _queue_item_name(payload.get("items"), item_id)
+            if payload.get("moved"):
+                print(f"Moved {name} {args.direction}.")
+            else:
+                edge = "top" if args.direction == "up" else "bottom"
+                print(f"{name} is already at the {edge} of the waiting queue.")
+            return 0
+        raise AppError(
+            "Choose a queue command: list, add, retry, cancel, pause, or move.",
+            code="bad_request",
+            status=400,
+        )
+    except AppError as exc:
+        if json_out:
+            _print_queue_json({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+            return 1
+        raise
+
+
 def _cmd_vm_disk(context: AppContext, args: argparse.Namespace) -> int:
     action = args.vm_command
     if action == "disk-info":
@@ -1303,6 +1503,33 @@ def build_parser() -> argparse.ArgumentParser:
     cleanup.add_argument("--ids", nargs="*", default=None, help="Limit cleanup to these item ids")
     cleanup.add_argument("--json", action="store_true", help="Print JSON")
     cleanup.set_defaults(func=cmd_cleanup)
+
+    queue = sub.add_parser("queue", help="Manage the Mac install queue")
+    queue_sub = queue.add_subparsers(dest="queue_command", required=True)
+    queue_list = queue_sub.add_parser("list", help="List the Mac install queue and its pause state")
+    queue_list.add_argument("--json", action="store_true", help="Print the queue as JSON")
+    queue_list.set_defaults(func=cmd_queue)
+    queue_add = queue_sub.add_parser("add", help="Add a library app to the Mac install queue")
+    queue_add.add_argument("app", help="App id, name, or bundle id")
+    queue_add.add_argument("--json", action="store_true", help="Print the added item and queue as JSON")
+    queue_add.set_defaults(func=cmd_queue)
+    queue_retry = queue_sub.add_parser("retry", help="Put a failed or canceled item at the end of the waiting queue")
+    queue_retry.add_argument("item", help="Queue item id from `macrunner queue list`")
+    queue_retry.add_argument("--json", action="store_true", help="Print the item and queue as JSON")
+    queue_retry.set_defaults(func=cmd_queue)
+    queue_cancel = queue_sub.add_parser("cancel", help="Cancel the running install or remove a waiting item")
+    queue_cancel.add_argument("item", help="Queue item id from `macrunner queue list`")
+    queue_cancel.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
+    queue_cancel.set_defaults(func=cmd_queue)
+    queue_pause = queue_sub.add_parser("pause", help="Pause new installs from starting, or resume with --off")
+    queue_pause.add_argument("--off", "--resume", dest="off", action="store_true", help="Resume the queue instead of pausing it")
+    queue_pause.add_argument("--json", action="store_true", help="Print the queue as JSON")
+    queue_pause.set_defaults(func=cmd_queue)
+    queue_move = queue_sub.add_parser("move", help="Move a waiting item up or down in the install queue")
+    queue_move.add_argument("item", help="Queue item id from `macrunner queue list`")
+    queue_move.add_argument("direction", choices=("up", "down"), help="Move the waiting item up or down")
+    queue_move.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
+    queue_move.set_defaults(func=cmd_queue)
 
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime")
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)

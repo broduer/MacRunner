@@ -356,6 +356,23 @@ class InstallJobManager:
                 self._save_locked()
         return {"canceled": len(job_ids), "job_ids": job_ids, "session_ids": session_ids}
 
+    def clear_history(self) -> dict[str, Any]:
+        """Remove saved finished jobs. Running jobs stay in the list."""
+        with self._lock:
+            if self._prune_locked():
+                self._save_locked()
+            cleared = 0
+            for job_id, job in list(self._jobs.items()):
+                if job.get("status") == "running":
+                    continue
+                self._jobs.pop(job_id, None)
+                self._threads.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                cleared += 1
+            if cleared:
+                self._save_locked()
+            return {"cleared": cleared, "kept": len(self._jobs)}
+
     def retry(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             if self._prune_locked():

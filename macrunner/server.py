@@ -999,6 +999,20 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     payload["message"] = "MacRunner has no running install jobs to cancel."
                 self._send_json(200, payload)
                 return
+            if path == "/api/install/jobs/clear":
+                result = app.install_jobs.clear_history()
+                payload = {"ok": True, **result, "jobs": app.install_jobs.list()}
+                if not result.get("cleared"):
+                    payload["message"] = "MacRunner has no finished install jobs to clear."
+                self._send_json(200, payload)
+                return
+            if path == "/api/launch/jobs/clear":
+                result = app.launch_jobs.clear_history()
+                payload = {"ok": True, **result, "jobs": app.launch_jobs.list()}
+                if not result.get("cleared"):
+                    payload["message"] = "MacRunner has no finished launch jobs to clear."
+                self._send_json(200, payload)
+                return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/cancel", path)
             if match:
                 job_id = match.group(1)
