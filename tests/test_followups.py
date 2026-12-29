@@ -780,6 +780,129 @@ class FollowupApiTests(ApiTestBase):
                 label="queue item cancel",
             )
 
+    def test_queue_pause_retry_move_routes(self):
+        first = seed_installed_app(self.app)
+        second = seed_installed_app(
+            self.app,
+            make_record(
+                id="abcdef012346",
+                name="Second App",
+                bundle_id="com.example.second",
+                bundle_name="Second App.app",
+                executable="Second",
+            ),
+        )
+        failed_apps = {first["id"]}
+        calls: list[str] = []
+
+        def preflight_run(app_id=None):
+            if app_id in failed_apps:
+                return {
+                    "ok": False,
+                    "checks": [
+                        {
+                            "id": "ssh_login",
+                            "label": "SSH login",
+                            "ok": False,
+                            "message": "Mac offline.",
+                        }
+                    ],
+                }
+            return {"ok": True, "checks": []}
+
+        class QueueHost:
+            def ensure_installed(self, record, library, progress=None, cancel_event=None):
+                calls.append(record["id"])
+                return True
+
+        queue_preflight = mock.Mock()
+        queue_preflight.run.side_effect = preflight_run
+        queue_runtime = mock.Mock()
+        queue_runtime.get_host.return_value = QueueHost()
+        with mock.patch.object(self.app.install_queue, "preflight", queue_preflight), mock.patch.object(
+            self.app.install_queue, "runtime", queue_runtime
+        ):
+            status, _headers, added = self.json_request("POST", "/api/install/queue", {"app_id": first["id"]})
+            self.assertEqual(status, 202, added)
+            failed_id = added["item"]["id"]
+            wait_until(
+                lambda: next(
+                    (item for item in self.app.install_queue.snapshot()["items"] if item["id"] == failed_id), {}
+                ).get("status")
+                == "failed",
+                label="queue preflight failure",
+            )
+
+            status, _headers, bad = self.json_request("POST", "/api/install/queue/pause", {"paused": "yes"})
+            self.assertEqual(status, 400, bad)
+            self.assertEqual(bad["error"]["code"], "bad_request")
+            status, _headers, paused = self.json_request("POST", "/api/install/queue/pause", {"paused": True})
+            self.assertEqual(status, 200, paused)
+            self.assertTrue(paused["paused"])
+
+            status, _headers, added_b = self.json_request("POST", "/api/install/queue", {"app_id": second["id"]})
+            self.assertEqual(status, 202, added_b)
+            waiting_b_id = added_b["item"]["id"]
+            self.assertEqual(added_b["item"]["status"], "waiting")
+            self.assertEqual(added_b["item"]["reason"], "Queue is paused. Resume it to continue.")
+            status, _headers, added_a = self.json_request("POST", "/api/install/queue", {"app_id": first["id"]})
+            self.assertEqual(status, 202, added_a)
+            waiting_a_id = added_a["item"]["id"]
+
+            status, _headers, duplicate = self.json_request("POST", f"/api/install/queue/{failed_id}/retry", {})
+            self.assertEqual(status, 409, duplicate)
+            self.assertEqual(duplicate["error"]["code"], "already_queued")
+            status, _headers, not_waiting = self.json_request(
+                "POST", f"/api/install/queue/{failed_id}/move", {"direction": "up"}
+            )
+            self.assertEqual(status, 409, not_waiting)
+            self.assertEqual(not_waiting["error"]["code"], "queue_item_not_waiting")
+            status, _headers, bad_direction = self.json_request(
+                "POST", f"/api/install/queue/{waiting_b_id}/move", {"direction": "left"}
+            )
+            self.assertEqual(status, 400, bad_direction)
+            status, _headers, missing_retry = self.json_request(
+                "POST", "/api/install/queue/0123456789abcdef/retry", {}
+            )
+            self.assertEqual(status, 404, missing_retry)
+            status, _headers, missing_move = self.json_request(
+                "POST", "/api/install/queue/0123456789abcdef/move", {"direction": "up"}
+            )
+            self.assertEqual(status, 404, missing_move)
+
+            status, _headers, moved = self.json_request(
+                "POST", f"/api/install/queue/{waiting_a_id}/move", {"direction": "up"}
+            )
+            self.assertEqual(status, 200, moved)
+            self.assertTrue(moved["moved"])
+            self.assertEqual(
+                [item["app_id"] for item in moved["items"] if item["status"] == "waiting"],
+                [first["id"], second["id"]],
+            )
+
+            failed_apps.clear()
+            status, _headers, resumed = self.json_request("POST", "/api/install/queue/pause", {"paused": False})
+            self.assertEqual(status, 200, resumed)
+            self.assertFalse(resumed["paused"])
+            wait_until(
+                lambda: [item["status"] for item in self.app.install_queue.snapshot()["items"]]
+                == ["failed", "done", "done"],
+                label="paused waiting items finish",
+            )
+            self.assertEqual(calls, [first["id"], second["id"]])
+
+            status, _headers, retried = self.json_request("POST", f"/api/install/queue/{failed_id}/retry", {})
+            self.assertEqual(status, 202, retried)
+            self.assertEqual(retried["item"]["id"], failed_id)
+            wait_until(
+                lambda: next(
+                    item for item in self.app.install_queue.snapshot()["items"] if item["id"] == failed_id
+                )["status"]
+                == "done",
+                label="retried queue item finishes",
+            )
+            self.assertEqual(calls, [first["id"], second["id"], first["id"]])
+
 
 class DiagnosticsJobsTests(unittest.TestCase):
     def test_diagnostics_and_support_bundle_include_saved_jobs(self):

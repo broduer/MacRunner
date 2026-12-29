@@ -1130,6 +1130,16 @@ class StaticUiTests(ApiTestBase):
             "cancelQueueItem",
             "cancel-launch",
             "cancel-queue-item",
+            "/api/install/queue/pause",
+            "/retry",
+            "/move",
+            "setQueuePaused",
+            "retryQueueItem",
+            "moveQueueItem",
+            "toggle-queue-pause",
+            "retry-queue-item",
+            "move-queue-item",
+            "queue-paused-note",
         ):
             self.assertIn(marker, app_text)
         status, _headers, actions_js = self.request("GET", "/static/app-actions.js")

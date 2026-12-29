@@ -4052,7 +4052,7 @@ class BrowserPkgGuideAndLogsTests(BrowserTestBase):
         self.page.wait_for_function("() => document.querySelectorAll('.mac-app-row').length === 1")
         self.assertIn("Other.app", self.page.locator(".mac-app-row").inner_text())
         self.assertTrue(self.page.locator("#return-mac-app-btn").is_disabled())
-        self.page.locator("#mac-app-search").fill("")
+        self.page.locator("#mac-app-search").fill("   ")
         self.page.wait_for_function("() => document.querySelectorAll('.mac-app-row').length === 2")
 
         self.page.locator(".mac-app-row", has_text="Demo.app").click()
@@ -5411,6 +5411,190 @@ class BrowserPreflightPreviewQueueTests(BrowserTestBase):
         self.assertEqual(saved["items"][0]["status"], "canceled")
         self.assert_clean_console()
 
+    def test_queue_pause_and_resume_from_ui(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector('button[data-action="queue-install"][data-app-id="abcdef012345"]')
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'running'",
+            timeout=10000,
+        )
+        self.assertTrue(self.install_host.started.wait(5))
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012346"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('[data-queue-id]').length === 2")
+        pause = self.page.locator('#install-queue-card button[data-action="toggle-queue-pause"]')
+        self.assertEqual(pause.inner_text().strip(), "Pause queue")
+        pause.click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#install-queue-card')?.dataset.queuePaused === 'true'"
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('#install-queue-card .queue-paused-note')?.textContent.includes('The queue is paused')"
+        )
+        self.assertEqual(
+            self.page.locator('#install-queue-card button[data-action="toggle-queue-pause"]').inner_text().strip(),
+            "Resume queue",
+        )
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('[data-queue-id]')[1]?.querySelector('.queue-reason')?.textContent === 'Queue is paused. Resume it to continue.'"
+        )
+        self.assertTrue(self.app.install_queue.snapshot()["paused"])
+
+        self.install_host.release.set()
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows[0].dataset.queueStatus === 'done' && rows[1].dataset.queueStatus === 'waiting'; }",
+            timeout=15000,
+        )
+        self.assertEqual(self.install_host.calls, ["abcdef012345"])
+        self.page.locator('#install-queue-card button[data-action="toggle-queue-pause"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#install-queue-card')?.dataset.queuePaused === 'false'"
+        )
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows.every((row) => row.dataset.queueStatus === 'done'); }",
+            timeout=15000,
+        )
+        self.assertEqual(self.install_host.calls, ["abcdef012345", "abcdef012346"])
+        self.assert_clean_console()
+
+    def test_queue_failed_item_can_be_retried_from_ui(self):
+        self.install_host.fail_once.add("abcdef012345")
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector('button[data-action="queue-install"][data-app-id="abcdef012345"]')
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'failed'",
+            timeout=10000,
+        )
+        self.assertIn("The Mac copy failed.", self.page.locator("[data-queue-id] .queue-reason").inner_text())
+        retry = self.page.locator('[data-queue-id] button[data-action="retry-queue-item"]')
+        retry.wait_for(timeout=5000)
+        self.assertEqual(retry.inner_text().strip(), "Retry")
+        retry.click()
+        self.page.wait_for_function(
+            "() => document.getElementById('toast-root')?.textContent.includes('Test App is back in the Mac install queue.')",
+            timeout=5000,
+        )
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'done'",
+            timeout=10000,
+        )
+        self.assertEqual(self.install_host.calls, ["abcdef012345", "abcdef012345"])
+        self.assert_clean_console()
+
+    def test_queue_canceled_item_can_be_retried_from_ui(self):
+        calls: list[str] = []
+        base = self.install_host
+
+        class CancelThenSucceedHost:
+            def run(self, script, timeout=30):
+                return base.run(script, timeout=timeout)
+
+            def probe(self):
+                return base.probe()
+
+            def ensure_installed(self, record, library, progress=None, cancel_event=None):
+                calls.append(record["id"])
+                if len(calls) == 1:
+                    if progress:
+                        progress({
+                            "phase": "copying",
+                            "message": f"Copying {record['name']} to the Mac…",
+                            "bytes_done": 5,
+                            "bytes_total": 10,
+                        })
+                    if cancel_event is not None and cancel_event.wait(5):
+                        raise AppError("The install was canceled.", code="operation_canceled", status=409)
+                return True
+
+        self.app.runtime.get_host = lambda cfg=None: CancelThenSucceedHost()
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector('button[data-action="queue-install"][data-app-id="abcdef012345"]')
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'running'",
+            timeout=10000,
+        )
+        cancel = self.page.locator('[data-queue-id] button[data-action="cancel-queue-item"]')
+        cancel.wait_for(timeout=5000)
+        cancel.click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'canceled'",
+            timeout=10000,
+        )
+        retry = self.page.locator('[data-queue-id] button[data-action="retry-queue-item"]')
+        retry.wait_for(timeout=5000)
+        self.assertEqual(retry.inner_text().strip(), "Retry")
+        retry.click()
+        self.page.wait_for_function(
+            "() => document.querySelector('[data-queue-id]')?.dataset.queueStatus === 'done'",
+            timeout=15000,
+        )
+        self.assertEqual(calls, ["abcdef012345", "abcdef012345"])
+        self.assert_clean_console()
+
+    def test_queue_waiting_items_can_be_reordered_from_ui(self):
+        self.open_app()
+        self.page.locator('a.nav-item[href="#/library"]').click()
+        self.page.wait_for_function("() => document.querySelector('#page h1')?.textContent === 'Library'")
+        self.page.wait_for_selector("#install-queue-card")
+        self.assertIn("No apps in the Mac install queue.", self.page.locator("#install-queue-card").inner_text())
+        self.page.wait_for_selector('button[data-action="queue-install"][data-app-id="abcdef012345"]')
+        pause = self.page.locator('#install-queue-card button[data-action="toggle-queue-pause"]')
+        self.assertEqual(pause.inner_text().strip(), "Pause queue")
+        pause.click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#install-queue-card')?.dataset.queuePaused === 'true'"
+        )
+        self.assertIn("The queue is paused", self.page.locator("#install-queue-card .queue-paused-note").inner_text())
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012345"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('[data-queue-id]').length === 1")
+        self.page.locator('button[data-action="queue-install"][data-app-id="abcdef012346"]').click()
+        self.page.wait_for_function("() => document.querySelectorAll('[data-queue-id]').length === 2")
+        self.assertEqual(
+            [
+                name.split("\n")[0].strip()
+                for name in self.page.locator("[data-queue-id] .queue-main strong").all_inner_texts()
+            ],
+            ["Test App", "Second App"],
+        )
+        first_row = self.page.locator("[data-queue-id]").nth(0)
+        second_row = self.page.locator("[data-queue-id]").nth(1)
+        self.assertTrue(
+            first_row.locator('button[data-action="move-queue-item"][data-direction="up"]').is_disabled()
+        )
+        self.assertTrue(
+            second_row.locator('button[data-action="move-queue-item"][data-direction="down"]').is_disabled()
+        )
+        up = second_row.locator('button[data-action="move-queue-item"][data-direction="up"]')
+        self.assertTrue(up.is_enabled())
+        up.click()
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows[0].querySelector('.queue-main strong').textContent.includes('Second App'); }"
+        )
+        self.assertEqual(
+            [item["app_id"] for item in self.app.install_queue.snapshot()["items"]],
+            ["abcdef012346", "abcdef012345"],
+        )
+        self.page.locator('#install-queue-card button[data-action="toggle-queue-pause"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelector('#install-queue-card')?.dataset.queuePaused === 'false'"
+        )
+        self.assertTrue(self.install_host.started.wait(5))
+        self.assertEqual(self.install_host.calls, ["abcdef012346", "abcdef012345"])
+        self.install_host.release.set()
+        self.page.wait_for_function(
+            "() => { const rows = [...document.querySelectorAll('[data-queue-id]')]; return rows.length === 2 && rows.every((row) => row.dataset.queueStatus === 'done'); }",
+            timeout=15000,
+        )
+        self.assert_clean_console()
+
     def test_runtime_queue_card_shows_same_queue(self):
         self.open_app()
         self.page.locator('a.nav-item[href="#/library"]').click()
@@ -5433,6 +5617,7 @@ class _BrowserQueueHost:
         self.max_active = 0
         self.started = threading.Event()
         self.release = threading.Event()
+        self.fail_once: set[str] = set()
         self._lock = threading.Lock()
 
     def run(self, script: str, timeout: int = 30) -> CommandResult:
@@ -5456,6 +5641,9 @@ class _BrowserQueueHost:
             self.calls.append(app_id)
             self.active += 1
             self.max_active = max(self.max_active, self.active)
+            fail_once = app_id in self.fail_once
+            if fail_once:
+                self.fail_once.discard(app_id)
         try:
             if progress:
                 progress(
@@ -5466,6 +5654,8 @@ class _BrowserQueueHost:
                         "bytes_total": 10,
                     }
                 )
+            if fail_once:
+                raise AppError("The Mac copy failed.", code="remote_error", status=502)
             if app_id == "abcdef012345":
                 self.started.set()
                 self.release.wait(5)

@@ -132,7 +132,7 @@ class FakeHost:
         if gate is not None:
             gate.wait(5)
 
-    def ensure_installed(self, record, library, progress=None) -> bool:
+    def ensure_installed(self, record, library, progress=None, cancel_event=None) -> bool:
         app_id = str(record["id"])
         name = str(record.get("name") or "App")
         with self._lock:
@@ -145,6 +145,8 @@ class FakeHost:
                     progress({"phase": "installing", "message": f"Installing {name} on the Mac…"})
                 raise self.fail_errors[app_id]
             self._wait_for_gate(app_id, progress, name)
+            if cancel_event is not None and cancel_event.is_set():
+                raise AppError("The install was canceled.", code="operation_canceled", status=409)
             return app_id not in self.already_installed
         finally:
             with self._lock:
@@ -481,10 +483,230 @@ class InstallQueueTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, code)
         self.assertEqual(queue.snapshot()["items"], [])
 
+    def test_pause_keeps_running_item_and_holds_waiting_items_until_resumed(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        queue.add("aaaaaaaaaaaa")
+        self.assertTrue(reached.wait(5))
+        wait_until(lambda: queue.items()[0]["status"] == "running", label="first app running")
+        queue.add("bbbbbbbbbbbb")
+
+        paused = queue.set_paused(True)
+        self.assertTrue(paused["paused"])
+        self.assertEqual(paused["items"][0]["status"], "running")
+        self.assertEqual(paused["items"][1]["status"], "waiting")
+        self.assertEqual(paused["items"][1]["reason"], "Queue is paused. Resume it to continue.")
+        saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved["paused"])
+
+        gate.set()
+        finished_running = queue.wait(10)
+        self.assertTrue(finished_running["active"])
+        self.assertTrue(finished_running["paused"])
+        self.assertEqual([item["status"] for item in finished_running["items"]], ["done", "waiting"])
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa"])
+        self.assertEqual(self.preflight.calls, ["aaaaaaaaaaaa"])
+
+        queue.close()
+        restarted = self._manager()
+        self.assertTrue(restarted.snapshot()["paused"])
+        restarted.start()
+        time.sleep(0.1)
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa"])
+        self.assertEqual([item["status"] for item in restarted.snapshot()["items"]], ["done", "waiting"])
+
+        resumed = restarted.set_paused(False)
+        self.assertFalse(resumed["paused"])
+        done = restarted.wait(10)
+        self.assertEqual([item["status"] for item in done["items"]], ["done", "done"])
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+        saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+        self.assertFalse(saved["paused"])
+
+    def test_paused_queue_holds_new_items(self):
+        queue = self._manager()
+        queue.set_paused(True)
+        item = queue.add("aaaaaaaaaaaa")
+        self.assertEqual(item["status"], "waiting")
+        self.assertEqual(item["reason"], "Queue is paused. Resume it to continue.")
+        time.sleep(0.1)
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.preflight.calls, [])
+        queue.set_paused(False)
+        finished = queue.wait(10)
+        self.assertEqual(finished["items"][0]["status"], "done")
+
+    def test_retry_failed_items_puts_them_back_in_order(self):
+        queue = self._manager()
+        self.preflight.fail_reasons["aaaaaaaaaaaa"] = "SSH login failed."
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError("The Mac disk is full.", code="remote_error")
+        first = queue.add("aaaaaaaaaaaa")
+        second = queue.add("bbbbbbbbbbbb")
+        failed = queue.wait(10)
+        self.assertEqual([item["status"] for item in failed["items"]], ["failed", "failed"])
+        self.preflight.fail_reasons.clear()
+        self.host.fail_errors.clear()
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        retried = queue.retry(first["id"])
+        self.assertEqual(retried["status"], "waiting")
+        self.assertEqual(retried["started_at"], "")
+        self.assertEqual(retried["finished_at"], "")
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in queue.items() if item["id"] == first["id"])["status"] == "running",
+            label="retried app running",
+        )
+        waiting = queue.retry(second["id"])
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertEqual(waiting["reason"], "Waiting for an earlier install.")
+        snapshot = queue.snapshot()
+        self.assertEqual([item["id"] for item in snapshot["items"]], [first["id"], second["id"]])
+
+        gate.set()
+        finished = queue.wait(10)
+        self.assertEqual([item["status"] for item in finished["items"]], ["done", "done"])
+        self.assertEqual([item["reason"] for item in finished["items"]], ["Installed on the Mac."] * 2)
+        self.assertEqual(self.host.calls, ["bbbbbbbbbbbb", "aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+        self.assertEqual(self.preflight.calls, ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+        with self.assertRaises(AppError) as caught:
+            queue.retry(first["id"])
+        self.assertEqual(caught.exception.code, "queue_item_not_retryable")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_retry_canceled_item_runs_again(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        added = queue.add("cccccccccccc")
+        self.assertTrue(reached.wait(5))
+        wait_until(lambda: queue.items()[0]["status"] == "running", label="cancel target running")
+        self.assertTrue(queue.cancel(added["id"]))
+        gate.set()
+        canceled = queue.wait(10)
+        self.assertEqual(canceled["items"][0]["status"], "canceled")
+        self.host.gates.pop("cccccccccccc", None)
+        self.host.reached.pop("cccccccccccc", None)
+
+        retried = queue.retry(added["id"])
+        self.assertEqual(retried["status"], "waiting")
+        finished = queue.wait(10)
+        self.assertEqual(finished["items"][0]["status"], "done")
+        self.assertEqual(self.host.calls, ["cccccccccccc", "cccccccccccc"])
+
+    def test_retry_rejects_duplicate_done_missing_and_waiting_items(self):
+        queue = self._manager()
+        self.preflight.fail_reasons["aaaaaaaaaaaa"] = "SSH login failed."
+        self.preflight.fail_reasons["dddddddddddd"] = "SSH login failed."
+        failed_a = queue.add("aaaaaaaaaaaa")
+        failed_d = queue.add("dddddddddddd")
+        finished = queue.wait(10)
+        self.assertEqual([item["status"] for item in finished["items"]], ["failed", "failed"])
+        queue.set_paused(True)
+        queued_a = queue.add("aaaaaaaaaaaa")
+        with self.assertRaises(AppError) as caught:
+            queue.retry(failed_a["id"])
+        self.assertEqual(caught.exception.code, "already_queued")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.data["item"]["id"], queued_a["id"])
+        with self.assertRaises(AppError) as caught:
+            queue.retry(queued_a["id"])
+        self.assertEqual(caught.exception.code, "queue_item_not_retryable")
+        self.library.records.pop("dddddddddddd", None)
+        with self.assertRaises(AppError) as caught:
+            queue.retry(failed_d["id"])
+        self.assertEqual(caught.exception.code, "app_not_found")
+        self.assertEqual(caught.exception.status, 404)
+        with self.assertRaises(AppError) as caught:
+            queue.retry("0123456789abcdef")
+        self.assertEqual(caught.exception.code, "queue_item_not_found")
+
+    def test_move_reorders_waiting_items_and_changes_install_order(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        a = queue.add("aaaaaaaaaaaa")
+        self.assertTrue(reached.wait(5))
+        wait_until(lambda: queue.items()[0]["status"] == "running", label="first app running")
+        b = queue.add("bbbbbbbbbbbb")
+        c = queue.add("cccccccccccc")
+        with self.assertRaises(AppError) as caught:
+            queue.move(a["id"], "down")
+        self.assertEqual(caught.exception.code, "queue_item_not_waiting")
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(AppError) as caught:
+            queue.move(b["id"], "left")
+        self.assertEqual(caught.exception.code, "bad_request")
+        with self.assertRaises(AppError) as caught:
+            queue.move("0123456789abcdef", "up")
+        self.assertEqual(caught.exception.code, "queue_item_not_found")
+        self.assertFalse(queue.move(b["id"], "up")["moved"])
+        moved = queue.move(c["id"], "up")
+        self.assertTrue(moved["moved"])
+        self.assertEqual(
+            [item["app_id"] for item in moved["items"]],
+            ["aaaaaaaaaaaa", "cccccccccccc", "bbbbbbbbbbbb"],
+        )
+        self.assertEqual([item["position"] for item in moved["items"]], [1, 2, 3])
+        saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [entry["app_id"] for entry in saved["items"]],
+            ["aaaaaaaaaaaa", "cccccccccccc", "bbbbbbbbbbbb"],
+        )
+        self.assertFalse(queue.move(c["id"], "up")["moved"])
+        self.assertFalse(queue.move(b["id"], "down")["moved"])
+
+        gate.set()
+        finished = queue.wait(10)
+        self.assertEqual([item["status"] for item in finished["items"]], ["done", "done", "done"])
+        self.assertEqual(self.host.calls, ["aaaaaaaaaaaa", "cccccccccccc", "bbbbbbbbbbbb"])
+        with self.assertRaises(AppError) as caught:
+            queue.move(b["id"], "up")
+        self.assertEqual(caught.exception.code, "queue_item_not_waiting")
+
+    def test_retry_appends_item_to_end_of_waiting_queue(self):
+        queue = self._manager()
+        self.preflight.fail_reasons["aaaaaaaaaaaa"] = "SSH login failed."
+        failed_a = queue.add("aaaaaaaaaaaa")
+        failed = queue.wait(10)
+        self.assertEqual(failed["items"][0]["status"], "failed")
+        self.preflight.fail_reasons.clear()
+        queue.set_paused(True)
+        queue.add("bbbbbbbbbbbb")
+
+        retried = queue.retry(failed_a["id"])
+        self.assertEqual(retried["status"], "waiting")
+        self.assertEqual(retried["position"], 2)
+        self.assertEqual(retried["reason"], "Queue is paused. Resume it to continue.")
+        snapshot = queue.snapshot()
+        self.assertEqual(
+            [item["app_id"] for item in snapshot["items"]],
+            ["bbbbbbbbbbbb", "aaaaaaaaaaaa"],
+        )
+        self.assertEqual(
+            [item["app_id"] for item in snapshot["items"] if item["status"] == "waiting"],
+            ["bbbbbbbbbbbb", "aaaaaaaaaaaa"],
+        )
+
+        queue.set_paused(False)
+        finished = queue.wait(10)
+        self.assertEqual([item["status"] for item in finished["items"]], ["done", "done"])
+        self.assertEqual(self.host.calls, ["bbbbbbbbbbbb", "aaaaaaaaaaaa"])
+
     def test_snapshot_survives_corrupt_queue_file(self):
         (self.data_dir / "install_queue.json").write_text("{not json", encoding="utf-8")
         queue = self._manager()
-        self.assertEqual(queue.snapshot(), {"items": [], "active": False})
+        self.assertEqual(queue.snapshot(), {"items": [], "active": False, "paused": False})
 
 
 if __name__ == "__main__":
