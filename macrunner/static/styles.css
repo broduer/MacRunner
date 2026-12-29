@@ -1051,6 +1051,18 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .preflight-target-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .preflight-target-row label { font-size: 12.5px; font-weight: 650; color: var(--ink-2); }
 .preflight-app-select { max-width: 340px; min-width: 180px; }
+
+.job-history-section + .job-history-section { margin-top: 14px; }
+.job-history-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.job-history-section-head h3 { margin: 0; font-size: 13px; font-weight: 750; }
+.job-history-row { align-items: flex-start; }
+.job-history-main { flex: 1; }
+.job-history-main > span { overflow-wrap: anywhere; }
+.job-history-status { flex: none; }
+.job-history-empty { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; padding: 12px 13px; border: 1.5px dashed var(--line-strong); border-radius: 14px; background: #fbfdff; color: var(--muted); font-size: 12.5px; }
+.job-history-empty .btn { margin-left: auto; }
+.job-history-error { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 10px 12px; border-radius: 12px; background: var(--amber-50); color: #845004; font-size: 12.5px; }
+.job-history-error .icon { flex: none; }
 .preflight-result { display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; border: 1px solid var(--line); border-radius: 14px; background: #f8fafd; }
 .preflight-result.is-ok { border-color: #c7ecdf; background: #f6fdfa; }
 .preflight-result.is-error { border-color: #f1d9c6; background: #fff9f4; }
@@ -1220,6 +1232,8 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
   #bundle-preview-card .backup-card-actions .btn-primary { flex: 1 1 100%; }
   .backup-row { flex-wrap: wrap; }
   .backup-actions { width: 100%; justify-content: flex-end; }
+  .job-history-section-head { align-items: flex-start; }
+  .job-history-row { flex-wrap: wrap; }
   .ssh-key-copy-row { grid-template-columns: 1fr; }
   .ssh-key-copy-row .btn { justify-content: center; }
   .first-boot-step { flex-wrap: wrap; }

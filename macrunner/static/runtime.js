@@ -525,6 +525,7 @@ type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre>
         <div id="runtime-setup-host"></div>
         <div id="runtime-preflight-host"></div>
         <div data-queue-host="runtime"></div>
+        <div id="runtime-job-history-host"></div>
         <div id="runtime-backups-host"></div>
         <div id="runtime-disk-host"></div>
         <div id="runtime-transfer-host"></div>

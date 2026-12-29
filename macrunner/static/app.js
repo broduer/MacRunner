@@ -2,6 +2,7 @@ import { createAppActionsController } from "./app-actions.js";
 import { createClipboardController } from "./clipboard.js";
 import { createDisplayController } from "./display.js";
 import { createInstallFlowController, freshInstallState } from "./install-flow.js";
+import { createJobHistoryController } from "./job-history.js";
 import { createMacPickerController } from "./mac-picker.js";
 import { createReadinessController } from "./readiness.js";
 import { createRuntimeController } from "./runtime.js";
@@ -108,6 +109,7 @@ const state = {
   installLogs: [],
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
   installQueue: { items: [], active: false, paused: false, loading: false, loaded: false, error: "" },
+  jobHistory: { install: [], launch: [], loading: false, loaded: false, error: "" },
   launch: null,
   modal: null,
   lastFocus: null,
@@ -407,6 +409,30 @@ const {
     loadStorage({ silent: true, inPlace: true });
   },
   onUploadProgress: () => refreshStorageDom(),
+});
+
+const {
+  confirmClearJobHistory,
+  loadJobHistory,
+  openClearJobHistoryDialog,
+  refreshJobHistoryDom,
+} = createJobHistoryController({
+  state,
+  api,
+  esc,
+  icon,
+  findApp,
+  fmtDateTime,
+  isBusy,
+  setBusy,
+  toast,
+  showError,
+  modalShell,
+  openModal,
+  closeModal,
+  replaceCardHtml,
+  clearInstallJobs,
+  refreshRuntimeLivePanel,
 });
 
 const {
@@ -1928,6 +1954,7 @@ function renderRoute({ preserveFocus = false } = {}) {
     refreshTransferDom(true);
     refreshStorageDom(true);
     refreshBundlePreviewDom(true);
+    refreshJobHistoryDom(true);
     refreshRuntimeLivePanel(true);
     readiness.loadPreflight({ silent: true });
     loadInstallQueue({ silent: true });
@@ -1936,6 +1963,7 @@ function renderRoute({ preserveFocus = false } = {}) {
     loadDisk({ silent: true });
     loadStorage({ silent: true });
     loadBundlePreview({ silent: true });
+    loadJobHistory();
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -1976,6 +2004,7 @@ function syncLive() {
     refreshTransferDom();
     refreshStorageDom();
     refreshBundlePreviewDom();
+    refreshJobHistoryDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -2345,6 +2374,18 @@ async function handleDocumentClick(event) {
     case "move-queue-item":
       moveQueueItem(actionEl.dataset.itemId, actionEl.dataset.direction);
       break;
+    case "refresh-job-history":
+      loadJobHistory();
+      break;
+    case "clear-install-history":
+      openClearJobHistoryDialog("install");
+      break;
+    case "clear-launch-history":
+      openClearJobHistoryDialog("launch");
+      break;
+    case "confirm-clear-job-history":
+      await confirmClearJobHistory(actionEl.dataset.jobKind);
+      break;
     case "create-ssh-key":
       createSshKey();
       break;
@@ -2642,6 +2683,7 @@ async function poll() {
       if (state.route === "runtime") {
         await loadSshKey({ force: false });
         await loadStorage({ silent: true, inPlace: true });
+        await loadJobHistory({ silent: true });
       }
       syncLive();
       await maybeAutoConnectDisplay();
@@ -2666,6 +2708,7 @@ async function boot() {
   await loadInstallQueue({ silent: true });
   await resumeActiveLaunch();
   await syncServerInstallJobs({ includeFinished: true, autoOpen: true });
+  if (state.route === "runtime") await loadJobHistory({ silent: true });
   await maybeAutoConnectDisplay();
   window.setInterval(poll, 6000);
   window.setInterval(pollQueue, 1200);
