@@ -1113,6 +1113,10 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .queue-status.is-done { background: var(--mint-50); color: #0a6c51; }
 .queue-status.is-failed { background: #fff0e8; color: #943f1a; }
 .queue-status.is-canceled { background: #eef2f7; color: #556579; }
+.queue-paused-note { display: flex; align-items: center; gap: 8px; padding: 10px 12px; margin-bottom: 12px; border: 1px solid #f0d4c0; border-radius: 10px; background: #fff9f4; color: #8a3b18; font-size: 12.5px; line-height: 1.45; }
+.queue-paused-note .icon { width: 15px; height: 15px; flex: none; }
+.queue-move-up { transform: rotate(-90deg); }
+.queue-move-down { transform: rotate(90deg); }
 
 /* ---------- Animation and responsive rules ---------- */
 

@@ -20,6 +20,7 @@ const ICON_PATHS = {
   upload: '<path d="M12 16V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
   download: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
   play: '<path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/>',
+  pause: '<path d="M8 5v14M16 5v14"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
   trash: '<path d="M4 7h16M9 7V4.8A.8.8 0 0 1 9.8 4h4.4a.8.8 0 0 1 .8.8V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 11v5.5M14 11v5.5"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.7-3.8L4 9M4 4v5h5M4 13a8 8 0 0 0 14.7 3.8L20 15M20 20v-5h-5"/>',
@@ -106,7 +107,7 @@ const state = {
   install: freshInstallState(),
   installLogs: [],
   bundlePreview: { data: null, loading: false, error: "", folder: "" },
-  installQueue: { items: [], active: false, loading: false, loaded: false, error: "" },
+  installQueue: { items: [], active: false, paused: false, loading: false, loaded: false, error: "" },
   launch: null,
   modal: null,
   lastFocus: null,
@@ -1201,41 +1202,60 @@ function queueStatusLabel(status) {
 function installQueueHtml() {
   const queue = state.installQueue || { items: [], error: "" };
   const items = Array.isArray(queue.items) ? queue.items : [];
+  const paused = Boolean(queue.paused);
+  const pauseBusy = isBusy("queue-pause");
+  const waitingItems = items.filter((item) => (item.status || "waiting") === "waiting");
   const body = !items.length
     ? `<div class="backup-empty">${icon("install")}<div><strong>No apps in the Mac install queue.</strong><span>Open Library and click Install on Mac to add an app. One app installs at a time.</span></div></div>`
     : `<ol class="backup-list queue-list">${items.map((item, index) => {
         const status = item.status || "waiting";
+        const name = item.app_name || "App";
         const removable = status !== "running";
         const busy = isBusy(`queue-remove:${item.id}`);
         const cancelBusy = isBusy(`queue-cancel:${item.id}`);
+        const retryBusy = isBusy(`queue-retry:${item.id}`);
+        const moveUpBusy = isBusy(`queue-move-up:${item.id}`);
+        const moveDownBusy = isBusy(`queue-move-down:${item.id}`);
+        const waitingIndex = status === "waiting" ? waitingItems.findIndex((entry) => entry.id === item.id) : -1;
         const cancelButton = status === "running"
           ? `<button class="btn btn-ghost btn-sm" type="button" data-action="cancel-queue-item" data-item-id="${esc(item.id)}" ${cancelBusy ? "disabled" : ""}>${cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`}</button>`
+          : "";
+        const retryButton = status === "failed" || status === "canceled"
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-action="retry-queue-item" data-item-id="${esc(item.id)}" ${retryBusy ? "disabled" : ""}>${retryBusy ? `<span class="spinner"></span>Retrying…` : `${icon("refresh")}Retry`}</button>`
+          : "";
+        const moveButtons = status === "waiting"
+          ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="move-queue-item" data-item-id="${esc(item.id)}" data-direction="up" aria-label="Move ${esc(name)} up" title="Move up" ${waitingIndex <= 0 || moveUpBusy ? "disabled" : ""}>${moveUpBusy ? `<span class="spinner"></span>` : icon("chevron", "queue-move-up")}</button>
+             <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="move-queue-item" data-item-id="${esc(item.id)}" data-direction="down" aria-label="Move ${esc(name)} down" title="Move down" ${waitingIndex < 0 || waitingIndex >= waitingItems.length - 1 || moveDownBusy ? "disabled" : ""}>${moveDownBusy ? `<span class="spinner"></span>` : icon("chevron", "queue-move-down")}</button>`
           : "";
         return `
           <li class="backup-row queue-row is-${esc(status)}" data-queue-id="${esc(item.id)}" data-queue-status="${esc(status)}">
             <span class="queue-order" aria-hidden="true">${index + 1}</span>
             <div class="backup-main queue-main">
-              <strong>${esc(item.app_name || "App")}<span class="queue-status is-${esc(status)}">${esc(queueStatusLabel(status))}</span></strong>
+              <strong>${esc(name)}<span class="queue-status is-${esc(status)}">${esc(queueStatusLabel(status))}</span></strong>
               <span class="queue-reason">${esc(item.reason || "")}</span>
             </div>
             <div class="backup-actions">
+              ${moveButtons}
               ${cancelButton}
+              ${retryButton}
               ${removable ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove-queue-item" data-item-id="${esc(item.id)}" aria-label="Remove ${esc(item.app_name || "app")} from the queue" title="Remove from queue" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>` : icon("x")}</button>` : ""}
             </div>
           </li>`;
       }).join("")}</ol>`;
   return `
-    <section class="form-card backup-card" id="install-queue-card">
+    <section class="form-card backup-card" id="install-queue-card" data-queue-paused="${paused ? "true" : "false"}">
       <div class="backup-card-head">
         <div>
           <h2>Mac install queue</h2>
-          <p>Apps install on the Mac one at a time. Each item shows waiting, running, canceled, done, or failed with its reason. Cancel a running install at a safe point. The queue stays after MacRunner restarts.</p>
+          <p>Apps install on the Mac one at a time. Each item shows waiting, running, canceled, done, or failed with its reason. Cancel a running install at a safe point. Retry a failed or canceled app. Move waiting apps up or down. Pause the queue to stop new installs from starting. The queue stays after MacRunner restarts.</p>
         </div>
         <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-sm" type="button" data-action="toggle-queue-pause" ${pauseBusy ? "disabled" : ""}>${pauseBusy ? `<span class="spinner"></span>${paused ? "Resuming…" : "Pausing…"}` : paused ? `${icon("play")}Resume queue` : `${icon("pause")}Pause queue`}</button>
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-queue" aria-label="Refresh the Mac install queue" title="Refresh queue">${icon("refresh")}</button>
         </div>
       </div>
       ${queue.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(queue.error)}</span></div>` : ""}
+      ${paused ? `<div class="queue-paused-note" role="status">${icon("pause")}<span>The queue is paused. Running installs finish, but no new app starts until you resume.</span></div>` : ""}
       ${body}
       <p class="hint">MacRunner runs the Mac connection preflight before each app starts.</p>
     </section>`;
@@ -1245,7 +1265,7 @@ function refreshInstallQueueDom(force = false) {
   const hosts = document.querySelectorAll("[data-queue-host]");
   if (!hosts.length) return;
   const queue = state.installQueue;
-  const sig = JSON.stringify([queue.items, queue.error, queue.loading && !queue.loaded]);
+  const sig = JSON.stringify([queue.items, queue.paused, queue.error, queue.loading && !queue.loaded]);
   hosts.forEach((host) => {
     if (!force && host.dataset.sig === sig) return;
     host.dataset.sig = sig;
@@ -1259,10 +1279,13 @@ async function loadInstallQueue({ silent = false } = {}) {
   refreshInstallQueueDom();
   try {
     const data = await api("/api/install/queue");
-    state.installQueue.items = Array.isArray(data.items) ? data.items : [];
-    state.installQueue.active = Boolean(data.active);
-    state.installQueue.loaded = true;
-    state.installQueue.error = "";
+    if (!applyQueueSnapshot(data)) {
+      state.installQueue.items = [];
+      state.installQueue.active = false;
+      state.installQueue.paused = false;
+      state.installQueue.loaded = true;
+      state.installQueue.error = "";
+    }
   } catch (error) {
     state.installQueue.error = error.message || "Could not load the Mac install queue.";
     if (!silent) showError(error, "Could not load the Mac install queue.");
@@ -1280,14 +1303,10 @@ async function queueInstallApp(appId) {
   syncAppCards(document);
   try {
     const data = await api("/api/install/queue", { method: "POST", json: { app_id: appId } });
-    if (Array.isArray(data.items)) {
-      state.installQueue.items = data.items;
-      state.installQueue.active = Boolean(data.active);
-      state.installQueue.loaded = true;
-      state.installQueue.error = "";
-      refreshInstallQueueDom(true);
-    } else {
+    if (!applyQueueSnapshot(data)) {
       await loadInstallQueue({ silent: true });
+    } else {
+      refreshInstallQueueDom(true);
     }
     toast(`${app?.name || "The app"} is in the Mac install queue.`, "success", 4000);
   } catch (error) {
@@ -1306,13 +1325,11 @@ async function removeQueueItem(itemId) {
   refreshInstallQueueDom(true);
   try {
     const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}`, { method: "DELETE" });
-    if (Array.isArray(data.items)) {
-      state.installQueue.items = data.items;
-      state.installQueue.active = Boolean(data.active);
+    if (!applyQueueSnapshot(data)) {
+      await loadInstallQueue({ silent: true });
+    } else {
       refreshInstallQueueDom(true);
       syncAppCards(document);
-    } else {
-      await loadInstallQueue({ silent: true });
     }
     toast("Removed the app from the Mac install queue.", "info", 3000);
   } catch (error) {
@@ -1329,13 +1346,11 @@ async function cancelQueueItem(itemId) {
   refreshInstallQueueDom(true);
   try {
     const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}/cancel`, { method: "POST", json: {} });
-    if (Array.isArray(data.items)) {
-      state.installQueue.items = data.items;
-      state.installQueue.active = Boolean(data.active);
+    if (!applyQueueSnapshot(data)) {
+      await loadInstallQueue({ silent: true });
+    } else {
       refreshInstallQueueDom(true);
       syncAppCards(document);
-    } else {
-      await loadInstallQueue({ silent: true });
     }
     if (data.canceled === false) {
       toast(data.message || "This Mac install queue item is not running.", "warn", 4000);
@@ -1346,6 +1361,85 @@ async function cancelQueueItem(itemId) {
     showError(error, "MacRunner could not cancel the Mac install queue item.");
   } finally {
     setBusy(`queue-cancel:${itemId}`, false);
+    refreshInstallQueueDom(true);
+  }
+}
+
+function applyQueueSnapshot(data) {
+  if (!Array.isArray(data?.items)) return false;
+  state.installQueue.items = data.items;
+  state.installQueue.active = Boolean(data.active);
+  state.installQueue.paused = Boolean(data.paused);
+  state.installQueue.loaded = true;
+  state.installQueue.error = "";
+  return true;
+}
+
+async function setQueuePaused(paused) {
+  if (isBusy("queue-pause")) return;
+  setBusy("queue-pause", true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api("/api/install/queue/pause", { method: "POST", json: { paused: Boolean(paused) } });
+    if (!applyQueueSnapshot(data)) await loadInstallQueue({ silent: true });
+    refreshInstallQueueDom(true);
+    syncAppCards(document);
+    toast(
+      paused ? "Mac install queue paused. Running installs will finish." : "Mac install queue resumed.",
+      "info",
+      3500,
+    );
+  } catch (error) {
+    showError(error, "MacRunner could not change the Mac install queue pause state.");
+    await loadInstallQueue({ silent: true });
+  } finally {
+    setBusy("queue-pause", false);
+    refreshInstallQueueDom(true);
+  }
+}
+
+async function retryQueueItem(itemId) {
+  if (!itemId || isBusy(`queue-retry:${itemId}`)) return;
+  const item = (state.installQueue.items || []).find((entry) => entry.id === itemId);
+  setBusy(`queue-retry:${itemId}`, true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}/retry`, { method: "POST", json: {} });
+    if (!applyQueueSnapshot(data)) await loadInstallQueue({ silent: true });
+    refreshInstallQueueDom(true);
+    syncAppCards(document);
+    toast(`${item?.app_name || "The app"} is back in the Mac install queue.`, "success", 4000);
+  } catch (error) {
+    showError(error, "MacRunner could not retry the Mac install queue item.");
+    await loadInstallQueue({ silent: true });
+  } finally {
+    setBusy(`queue-retry:${itemId}`, false);
+    refreshInstallQueueDom(true);
+  }
+}
+
+async function moveQueueItem(itemId, direction) {
+  const busyKey = `queue-move-${direction}:${itemId}`;
+  if (!itemId || isBusy(busyKey)) return;
+  const item = (state.installQueue.items || []).find((entry) => entry.id === itemId);
+  setBusy(busyKey, true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}/move`, {
+      method: "POST",
+      json: { direction },
+    });
+    if (!applyQueueSnapshot(data)) await loadInstallQueue({ silent: true });
+    refreshInstallQueueDom(true);
+    syncAppCards(document);
+    if (data.moved) {
+      toast(`Moved ${item?.app_name || "the app"} ${direction}.`, "info", 3000);
+    }
+  } catch (error) {
+    showError(error, "MacRunner could not move the Mac install queue item.");
+    await loadInstallQueue({ silent: true });
+  } finally {
+    setBusy(busyKey, false);
     refreshInstallQueueDom(true);
   }
 }
@@ -2241,6 +2335,15 @@ async function handleDocumentClick(event) {
       break;
     case "cancel-queue-item":
       cancelQueueItem(actionEl.dataset.itemId);
+      break;
+    case "toggle-queue-pause":
+      setQueuePaused(!state.installQueue.paused);
+      break;
+    case "retry-queue-item":
+      retryQueueItem(actionEl.dataset.itemId);
+      break;
+    case "move-queue-item":
+      moveQueueItem(actionEl.dataset.itemId, actionEl.dataset.direction);
       break;
     case "create-ssh-key":
       createSshKey();
