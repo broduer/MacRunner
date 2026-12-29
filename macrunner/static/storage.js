@@ -24,6 +24,8 @@ export function createStorageController({
   openModal,
   closeModal,
   cancelUploadJob = async () => ({ canceled: false }),
+  cancelAllJobs = async () => ({ canceled: 0, job_ids: [], session_ids: [] }),
+  resumeUpload = async () => ({ handled: false }),
 }) {
   let snapshotAt = 0;
   const ACTIVE_TIME_INTERVAL_MS = 1000;
@@ -82,7 +84,11 @@ export function createStorageController({
       const jobSession = job.sessionId || job.guide?.session_id || "";
       if (jobSession !== sessionId) continue;
       if (job.guideBusy) return { percent: null, text: "Copying to the Mac…" };
-      const raw = Number(job.progress);
+      let raw = Number(job.progress);
+      if ((job.status === "analyzing" || job.status === "running") && job.serverProgress !== undefined && job.serverProgress !== null) {
+        const serverRaw = Number(job.serverProgress);
+        if (Number.isFinite(serverRaw)) raw = Math.max(0, Math.min(1, serverRaw));
+      }
       const percent = Number.isFinite(raw) ? Math.round(Math.max(0, Math.min(1, raw)) * 100) : null;
       return { percent, text: job.statusText || (job.status === "analyzing" ? "Reading the app…" : "Installing…") };
     }
@@ -190,6 +196,9 @@ export function createStorageController({
     const cancelDisabled = Boolean(state.storageCancelBusy) || cancelBusy;
     const cancelLabel = cancelBusy ? "Canceling…" : "Cancel";
     const cancelHtml = cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`;
+    const installRunning = Boolean(state.install?.running);
+    const resumeDisabled = Boolean(state.storageBusy || state.storageLoading || state.storageUploadBusy || state.storageCancelBusy || owner || installRunning);
+    const resumeTitle = installRunning ? ' title="Wait for the current install to finish."' : "";
     const filename = session.filename || session.session_id;
     const size = fmtBytes(session.bytes);
     const title = owner ? ` title="In use by ${esc(owner)}. Wait for that job to finish."` : "";
@@ -206,6 +215,7 @@ export function createStorageController({
                 </div>
               </div>
               <div class="active-upload-actions">
+                <button class="btn btn-ghost btn-sm active-upload-resume" type="button" data-action="resume-active-upload" data-session-id="${esc(session.session_id)}" ${owner ? "hidden" : ""} ${resumeDisabled ? "disabled" : ""}${resumeTitle}>${icon("upload")}Resume</button>
                 <button class="btn btn-ghost btn-sm active-upload-cancel" type="button" data-action="cancel-active-upload" data-session-id="${esc(session.session_id)}" data-upload-cancel-label="${esc(cancelLabel)}" ${owner && !inBatch ? "" : "hidden"} ${cancelDisabled ? "disabled" : ""}>${cancelHtml}</button>
                 <button class="btn btn-ghost btn-sm active-upload-remove" type="button" data-action="remove-active-upload" data-session-id="${esc(session.session_id)}" data-upload-action-label="${esc(action.label)}"${title} ${action.disabled ? "disabled" : ""}>${action.html}</button>
               </div>
@@ -224,7 +234,7 @@ export function createStorageController({
     const batchIds = new Set(batchEntries.length >= 2 ? batchEntries.map((entry) => entry.sessionId) : []);
     return `<div class="active-uploads" id="active-uploads">
         <div class="active-uploads-head"><h3>Active uploads</h3><span class="tag">${activeUploads.length}</span></div>
-        <p class="hint">Upload sessions still in use. MacRunner removes them automatically when they expire. Remove one now to delete its files.</p>
+        <p class="hint">Upload sessions still in use or waiting to finish. Resume an incomplete upload, or remove one now to delete its files. MacRunner removes old sessions automatically when they expire.</p>
         <div class="active-upload-batch-host" id="active-upload-batch-host"${batchEntries.length >= 2 ? ` data-batch-sig="${esc(batchEntries.map((entry) => entry.sessionId).join(","))}"` : ""}>${activeUploadBatchHtml(batchEntries)}</div>
         <ul class="backup-list active-upload-list">${activeUploads.map((session) => activeUploadRowHtml(session, owners, batchIds)).join("")}</ul>
         <p class="sr-only" id="active-uploads-live" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -469,6 +479,14 @@ export function createStorageController({
           cancelButton.dataset.uploadCancelLabel = cancelLabel;
           cancelButton.innerHTML = cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`;
         }
+      }
+      const resumeButton = row.querySelector('button[data-action="resume-active-upload"]');
+      if (resumeButton) {
+        const installRunning = Boolean(state.install?.running);
+        resumeButton.hidden = Boolean(owner);
+        resumeButton.disabled = Boolean(state.storageBusy || state.storageLoading || state.storageUploadBusy || state.storageCancelBusy || owner || installRunning);
+        if (installRunning) resumeButton.title = "Wait for the current install to finish.";
+        else if (resumeButton.hasAttribute("title")) resumeButton.removeAttribute("title");
       }
       const action = uploadActionState(session, owner);
       const button = row.querySelector('button[data-action="remove-active-upload"]');
@@ -735,6 +753,21 @@ export function createStorageController({
     return false;
   }
 
+  async function resumeActiveUpload(sessionId) {
+    if (!sessionId || state.storageBusy || state.storageLoading || state.storageUploadBusy || state.storageCancelBusy) return;
+    const session = (state.storage?.active_uploads || []).find((item) => item.session_id === sessionId);
+    if (!session || ownerFor(session, activeUploadOwners())) return;
+    if (state.install?.running) {
+      toast("Wait for the current install to finish before you resume another upload.", "warn", 4000);
+      return;
+    }
+    try {
+      await resumeUpload(session);
+    } catch (error) {
+      showError(error, "MacRunner could not resume the upload.");
+    }
+  }
+
   async function cancelAllInstallJobs() {
     if (state.storageCancelBusy) return;
     const activeUploads = Array.isArray(state.storage?.active_uploads) ? state.storage.active_uploads : [];
@@ -745,29 +778,28 @@ export function createStorageController({
       refreshStorageDom();
       return;
     }
-    const sessionIds = entries.map((entry) => entry.sessionId);
+    const fallbackIds = entries.map((entry) => entry.sessionId);
     state.storageCancelBusy = "__all__";
     state.storageError = "";
     refreshStorageDom();
     let firstError = null;
     try {
-      let canceled = 0;
-      for (const sessionId of sessionIds) {
-        try {
-          const result = await requestCancelJob(sessionId);
-          if (!result || result.canceled !== false) canceled += 1;
-        } catch (error) {
-          if (!firstError) firstError = error;
-        }
+      let result = null;
+      try {
+        result = await cancelAllJobs();
+      } catch (error) {
+        firstError = error;
       }
+      const canceled = Math.max(0, Number(result?.canceled) || 0);
       if (canceled === 0) {
         if (firstError) {
           state.storageError = firstError.message || "MacRunner could not cancel the install jobs.";
           showError(firstError, "MacRunner could not cancel the install jobs.");
         } else {
-          toast("MacRunner could not cancel the install jobs.", "warn", 5000);
+          toast(result?.message || "MacRunner could not cancel the install jobs.", "warn", 5000);
         }
       } else {
+        const sessionIds = Array.isArray(result?.session_ids) && result.session_ids.length ? result.session_ids : fallbackIds;
         const freed = await waitForUploadSessionsFree(sessionIds);
         if (freed) {
           toast(`Canceled ${canceled} job${canceled === 1 ? "" : "s"}. The upload sessions are free.`, "info", 4000);
@@ -806,5 +838,6 @@ export function createStorageController({
     refreshActiveUploadTimes,
     refreshStorageDom,
     removeActiveUpload,
+    resumeActiveUpload,
   };
 }

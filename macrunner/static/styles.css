@@ -756,7 +756,7 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .pkg-guide-status .icon { flex: none; margin-top: 2px; }
 .pkg-guide-status.is-ok { background: #eefaf4; color: #0a7056; border: 1px solid #c7ebd9; }
 .pkg-guide-status.is-error { background: var(--coral-50); color: #a53722; border: 1px solid #f2c9c0; }
-.job-log-link { display: flex; justify-content: flex-start; }
+.job-log-link { display: flex; justify-content: flex-start; gap: 8px; flex-wrap: wrap; align-items: center; }
 .install-logs { display: flex; flex-direction: column; gap: 8px; padding-top: 2px; }
 .install-logs-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .install-logs-head strong { font-family: var(--font-display); font-size: 0.98rem; font-weight: 720; }
@@ -1112,6 +1112,7 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .queue-status.is-running { background: var(--blue-50); color: var(--blue-700); }
 .queue-status.is-done { background: var(--mint-50); color: #0a6c51; }
 .queue-status.is-failed { background: #fff0e8; color: #943f1a; }
+.queue-status.is-canceled { background: #eef2f7; color: #556579; }
 
 /* ---------- Animation and responsive rules ---------- */
 
@@ -1283,7 +1284,7 @@ textarea.input { height: auto; min-height: 84px; padding: 10px 12px; resize: ver
 .active-upload-row .backup-main { min-width: 0; }
 .active-upload-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .active-upload-actions { flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
-.active-upload-remove, .active-upload-cancel { flex: none; white-space: nowrap; }
+.active-upload-remove, .active-upload-cancel, .active-upload-resume { flex: none; white-space: nowrap; }
 .active-upload-in-use { border-color: #e3c276; background: #fff7df; color: #77520a; }
 .active-upload-job { margin-top: 7px; }
 .active-upload-progress { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }

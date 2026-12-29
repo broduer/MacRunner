@@ -114,6 +114,7 @@ export function createAppActionsController({
       installing: "Installing on the Mac",
       launching: "Opening the app",
       done: "Launched",
+      canceled: "Launch canceled",
       error: "Launch failed",
     };
     return labels[phase] || "Launching";
@@ -136,6 +137,7 @@ export function createAppActionsController({
   function launchModalTitle(entry) {
     const name = entry?.appName || "the app";
     if (entry?.error) return `Could not launch ${name}`;
+    if (entry?.job?.status === "canceled") return `Canceled launching ${name}`;
     if (entry?.job?.status === "done") return `Launched ${name}`;
     return `Launching ${name}`;
   }
@@ -187,7 +189,9 @@ export function createAppActionsController({
     if (entry.job?.status === "done") {
       return `<button class="btn btn-primary" type="button" data-action="close-modal">Close</button>`;
     }
-    return `<button class="btn btn-ghost" type="button" data-action="close-modal">Hide</button>`;
+    const canceling = Boolean(entry.canceling || entry.job?.cancel_requested);
+    const cancelButton = `<button class="btn btn-ghost" type="button" data-action="cancel-launch" ${canceling ? "disabled" : ""}>${canceling ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel launch`}</button>`;
+    return `${cancelButton}<button class="btn btn-ghost" type="button" data-action="close-modal">Hide</button>`;
   }
 
   function launchModalHtml(entry) {
@@ -218,12 +222,71 @@ export function createAppActionsController({
     if (foot) foot.innerHTML = launchFooterHtml(state.launch);
   }
 
+  async function watchLaunchJob(token, appId, appName, jobId, initialJob) {
+    const isActive = () => state.launch?.token === token;
+    let job = initialJob;
+    let pollFailures = 0;
+    while (job && job.status === "running") {
+      await sleep(300);
+      try {
+        const data = await api(`/api/launch/jobs/${encodeURIComponent(jobId)}`);
+        job = data.job;
+        pollFailures = 0;
+      } catch (error) {
+        pollFailures += 1;
+        if (pollFailures >= 4 || error.status === 404) throw error;
+        continue;
+      }
+      if (isActive()) {
+        state.launch.job = job;
+        state.launch.canceling = Boolean(job?.cancel_requested);
+        updateLaunchModal();
+      }
+    }
+    if (job && job.status === "canceled") {
+      if (isActive()) {
+        if (state.modal?.type === "launch") closeModal({ force: true });
+        state.launch = null;
+      }
+      toast(`Canceled launching ${appName}.`, "info", 4000);
+      return "canceled";
+    }
+    if (!job || job.status !== "done") {
+      const failure = job?.error || {};
+      const error = new Error(failure.message || "The app could not be launched.");
+      error.code = failure.code || "launch_failed";
+      throw error;
+    }
+    const result = job.result || {};
+    if (isActive()) {
+      if (state.modal?.type === "launch") closeModal({ force: true });
+      state.launch = null;
+    }
+    let message = `Launched ${appName}.`;
+    if (result.started_vm && result.installed_now) {
+      message = `Started the macOS VM, copied ${appName} to the Mac, and launched it.`;
+    } else if (result.started_vm) {
+      message = `Started the macOS VM and launched ${appName}.`;
+    } else if (result.installed_now) {
+      message = `Copied ${appName} to the Mac and launched it.`;
+    }
+    toast(message, "success", 5000);
+    if (result.compatibility?.level === "warn" && result.compatibility.message) toast(result.compatibility.message, "warn", 6000);
+    await refreshOverview({ silent: true });
+    syncLive();
+    window.setTimeout(async () => {
+      await refreshOverview({ silent: true });
+      syncLive();
+    }, 1800);
+    return "done";
+  }
+
   async function launchApp(appId) {
     const app = findApp(appId);
     if (!app || isBusy(`launch:${appId}`) || isBusy(`quit:${appId}`)) return;
     if (state.modal?.type === "detail" && state.modal.appId === appId) closeModal({ force: true });
     const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    state.launch = { token, appId, appName: app.name, job: null, error: "" };
+    state.launch = { token, appId, appName: app.name, job: null, error: "", canceling: false };
     setBusy(`launch:${appId}`, true);
     syncAppCards();
     refreshRuntimeCard();
@@ -234,60 +297,18 @@ export function createAppActionsController({
         method: "POST",
         json: { background: true },
       });
-      let job = started.job;
+      const job = started.job;
       const jobId = job?.id;
       if (!jobId) throw new Error("MacRunner did not start the launch job.");
       if (isActive()) {
         state.launch.job = job;
         updateLaunchModal();
       }
-      let pollFailures = 0;
-      while (job && job.status === "running") {
-        await sleep(300);
-        try {
-          const data = await api(`/api/launch/jobs/${encodeURIComponent(jobId)}`);
-          job = data.job;
-          pollFailures = 0;
-        } catch (error) {
-          pollFailures += 1;
-          if (pollFailures >= 4 || error.status === 404) throw error;
-          continue;
-        }
-        if (isActive()) {
-          state.launch.job = job;
-          updateLaunchModal();
-        }
-      }
-      if (!job || job.status !== "done") {
-        const failure = job?.error || {};
-        const error = new Error(failure.message || "The app could not be launched.");
-        error.code = failure.code || "launch_failed";
-        throw error;
-      }
-      const result = job.result || {};
-      if (isActive()) {
-        if (state.modal?.type === "launch") closeModal({ force: true });
-        state.launch = null;
-      }
-      let message = `Launched ${app.name}.`;
-      if (result.started_vm && result.installed_now) {
-        message = `Started the macOS VM, copied ${app.name} to the Mac, and launched it.`;
-      } else if (result.started_vm) {
-        message = `Started the macOS VM and launched ${app.name}.`;
-      } else if (result.installed_now) {
-        message = `Copied ${app.name} to the Mac and launched it.`;
-      }
-      toast(message, "success", 5000);
-      if (result.compatibility?.level === "warn" && result.compatibility.message) toast(result.compatibility.message, "warn", 6000);
-      await refreshOverview({ silent: true });
-      syncLive();
-      window.setTimeout(async () => {
-        await refreshOverview({ silent: true });
-        syncLive();
-      }, 1800);
+      await watchLaunchJob(token, appId, app.name, jobId, job);
     } catch (error) {
       if (isActive()) {
         state.launch.error = error.message || "The app could not be launched.";
+        state.launch.canceling = false;
         if (state.modal?.type === "launch") updateLaunchModal();
         else if (!state.modal) openLaunchModal();
       }
@@ -297,6 +318,81 @@ export function createAppActionsController({
       syncAppCards();
       refreshRuntimeCard();
       refreshRuntimeLivePanel(true);
+    }
+  }
+
+  async function cancelLaunch() {
+    const launch = state.launch;
+    const jobId = launch?.job?.id;
+    if (!launch || !jobId || launch.canceling || launch.job?.status !== "running") return;
+    launch.canceling = true;
+    updateLaunchModal();
+    try {
+      const data = await api(`/api/launch/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", json: {} });
+      if (data?.job && state.launch === launch) launch.job = data.job;
+      if (data?.canceled === false) {
+        if (state.launch === launch) launch.canceling = false;
+        if (state.modal?.type === "launch") updateLaunchModal();
+        toast(data?.message || "This launch is not running.", "warn", 3500);
+        return;
+      }
+      if (state.modal?.type === "launch") updateLaunchModal();
+    } catch (error) {
+      if (state.launch === launch) launch.canceling = false;
+      if (state.modal?.type === "launch") updateLaunchModal();
+      showError(error, "MacRunner could not cancel the launch.");
+    }
+  }
+
+  async function resumeActiveLaunch() {
+    if (state.launch) return;
+    try {
+      const data = await api("/api/launch/jobs");
+      const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+      const running = jobs.find((item) => item && item.status === "running");
+      const interrupted = jobs.find(
+        (item) => item && item.status === "error" && item.error?.code === "launch_interrupted"
+      );
+      const job = running || interrupted;
+      if (!job || state.launch) return;
+      const app = findApp(job.app_id);
+      const appName = app?.name || job.app_id || "the app";
+      const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      if (!running) {
+        state.launch = {
+          token,
+          appId: job.app_id,
+          appName,
+          job,
+          error: job.error?.message || "MacRunner restarted while this launch was running. Try again.",
+          canceling: false,
+        };
+        openLaunchModal();
+        return;
+      }
+      state.launch = { token, appId: job.app_id, appName, job, error: "", canceling: Boolean(job.cancel_requested) };
+      setBusy(`launch:${job.app_id}`, true);
+      syncAppCards();
+      refreshRuntimeCard();
+      openLaunchModal();
+      try {
+        await watchLaunchJob(token, job.app_id, appName, job.id, job);
+      } catch (error) {
+        if (state.launch?.token === token) {
+          state.launch.error = error.message || "The app could not be launched.";
+          state.launch.canceling = false;
+          if (state.modal?.type === "launch") updateLaunchModal();
+          else if (!state.modal) openLaunchModal();
+        }
+        showError(error, "The app could not be launched.");
+      } finally {
+        setBusy(`launch:${job.app_id}`, false);
+        syncAppCards();
+        refreshRuntimeCard();
+        refreshRuntimeLivePanel(true);
+      }
+    } catch {
+      // Keep the page quiet when the launch list is unavailable.
     }
   }
 
@@ -355,10 +451,12 @@ export function createAppActionsController({
   }
 
   return {
+    cancelLaunch,
     confirmRemoveApp,
     launchApp,
     openAppDetail,
     openRemoveDialog,
     quitApp,
+    resumeActiveLaunch,
   };
 }

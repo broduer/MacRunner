@@ -61,7 +61,7 @@ export function createUploadTransport({ api, sleep }) {
     });
   }
 
-  async function uploadResumable(sessionId, relativePath, file, { fileKey, total = file.size, chunkSize = 2 * 1024 * 1024, signal = null, lease = false, onProgress = () => {} } = {}) {
+  async function uploadResumable(sessionId, relativePath, file, { fileKey, total = file.size, chunkSize = 2 * 1024 * 1024, signal = null, lease = false, resume = false, onProgress = () => {} } = {}) {
     const size = Math.max(0, Number(total) || 0);
     const chunkBytes = Math.max(64 * 1024, Number(chunkSize) || 2 * 1024 * 1024);
     const canceled = () => uploadError("The upload was canceled.", "upload_canceled");
@@ -85,6 +85,36 @@ export function createUploadTransport({ api, sleep }) {
         } catch { /* The upload still works when the lease endpoint is unavailable. */ }
       }
       if (isCanceled()) throw canceled();
+      let resumeComplete = false;
+      if (resume) {
+        try {
+          const query = relativePath ? `?path=${encodeURIComponent(relativePath)}` : "";
+          const data = await api(`/api/install/upload/${sessionId}${query}`);
+          if (isCanceled()) throw canceled();
+          const info = data.files?.[fileKey];
+          if (info) {
+            const knownTotal = info.total;
+            if (knownTotal !== null && knownTotal !== undefined && Number.isFinite(Number(knownTotal)) && Number(knownTotal) !== size) {
+              throw uploadError("This file is different from the saved upload. Choose the same file, then try again.", "upload_size_mismatch");
+            }
+            if (info.complete) {
+              resumeComplete = true;
+              offset = size;
+            } else {
+              const serverOffset = Number(info.uploaded);
+              if (Number.isFinite(serverOffset) && serverOffset >= 0 && serverOffset <= size) offset = serverOffset;
+            }
+          }
+        } catch (error) {
+          if (["upload_not_found", "upload_canceled", "upload_size_mismatch"].includes(error.code)) throw error;
+          // If the status check fails, keep the saved server offset from the next chunk request.
+        }
+      }
+      if (resumeComplete) {
+        onProgress(size);
+        return { ok: true, uploaded: size, complete: true };
+      }
+      if (offset > 0) onProgress(offset);
       if (size === 0) {
         await sendUploadChunk(sessionId, relativePath, file, 0, 0, 0, () => {}, signal);
         onProgress(0);

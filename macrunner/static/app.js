@@ -179,6 +179,8 @@ const storage = createStorageController({
   openModal,
   closeModal,
   cancelUploadJob: (sessionId) => cancelUploadJob(sessionId),
+  cancelAllJobs: () => api("/api/install/jobs/cancel-all", { method: "POST", json: {} }),
+  resumeUpload: (session) => resumeUploadSession(session),
 });
 
 const {
@@ -192,6 +194,7 @@ const {
   openCleanStorageDialog,
   refreshStorageDom,
   removeActiveUpload,
+  resumeActiveUpload,
 } = storage;
 
 const {
@@ -364,6 +367,7 @@ const {
 const { uploadError, uploadResumable } = createUploadTransport({ api, sleep });
 
 const {
+  cancelInstallJob,
   cancelInstallUpload,
   clearInstallJobs,
   handleDragEnter,
@@ -374,7 +378,10 @@ const {
   handleFolderInputChange,
   openInstallModal,
   restoreInstallModal,
+  resumeUploadSession,
+  retryInstallJob,
   sendPkgToMac,
+  syncServerInstallJobs,
 } = createInstallFlowController({
   state,
   api,
@@ -425,11 +432,13 @@ const {
 });
 
 const {
+  cancelLaunch,
   confirmRemoveApp,
   launchApp,
   openAppDetail,
   openRemoveDialog,
   quitApp,
+  resumeActiveLaunch,
 } = createAppActionsController({
   state,
   api,
@@ -989,8 +998,7 @@ async function cancelUploadJob(sessionId) {
     transferAbortController.abort();
     return { handled: true };
   }
-  if (state.install.currentSessionId === sessionId && state.install.cancellable) {
-    await cancelInstallUpload();
+  if (cancelInstallJob(sessionId)) {
     return { handled: true };
   }
   return { handled: false };
@@ -1187,7 +1195,7 @@ async function loadBundlePreview({ silent = false } = {}) {
 }
 
 function queueStatusLabel(status) {
-  return { waiting: "Waiting", running: "Running", done: "Done", failed: "Failed" }[status] || titleCase(status);
+  return { waiting: "Waiting", running: "Running", done: "Done", failed: "Failed", canceled: "Canceled" }[status] || titleCase(status);
 }
 
 function installQueueHtml() {
@@ -1199,6 +1207,10 @@ function installQueueHtml() {
         const status = item.status || "waiting";
         const removable = status !== "running";
         const busy = isBusy(`queue-remove:${item.id}`);
+        const cancelBusy = isBusy(`queue-cancel:${item.id}`);
+        const cancelButton = status === "running"
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-action="cancel-queue-item" data-item-id="${esc(item.id)}" ${cancelBusy ? "disabled" : ""}>${cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`}</button>`
+          : "";
         return `
           <li class="backup-row queue-row is-${esc(status)}" data-queue-id="${esc(item.id)}" data-queue-status="${esc(status)}">
             <span class="queue-order" aria-hidden="true">${index + 1}</span>
@@ -1207,6 +1219,7 @@ function installQueueHtml() {
               <span class="queue-reason">${esc(item.reason || "")}</span>
             </div>
             <div class="backup-actions">
+              ${cancelButton}
               ${removable ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="remove-queue-item" data-item-id="${esc(item.id)}" aria-label="Remove ${esc(item.app_name || "app")} from the queue" title="Remove from queue" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>` : icon("x")}</button>` : ""}
             </div>
           </li>`;
@@ -1216,7 +1229,7 @@ function installQueueHtml() {
       <div class="backup-card-head">
         <div>
           <h2>Mac install queue</h2>
-          <p>Apps install on the Mac one at a time. Each item shows waiting, running, done, or failed with its reason. The queue stays after MacRunner restarts.</p>
+          <p>Apps install on the Mac one at a time. Each item shows waiting, running, canceled, done, or failed with its reason. Cancel a running install at a safe point. The queue stays after MacRunner restarts.</p>
         </div>
         <div class="backup-card-actions">
           <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-queue" aria-label="Refresh the Mac install queue" title="Refresh queue">${icon("refresh")}</button>
@@ -1306,6 +1319,33 @@ async function removeQueueItem(itemId) {
     showError(error, "MacRunner could not remove the queue item.");
   } finally {
     setBusy(`queue-remove:${itemId}`, false);
+    refreshInstallQueueDom(true);
+  }
+}
+
+async function cancelQueueItem(itemId) {
+  if (!itemId || isBusy(`queue-cancel:${itemId}`)) return;
+  setBusy(`queue-cancel:${itemId}`, true);
+  refreshInstallQueueDom(true);
+  try {
+    const data = await api(`/api/install/queue/${encodeURIComponent(itemId)}/cancel`, { method: "POST", json: {} });
+    if (Array.isArray(data.items)) {
+      state.installQueue.items = data.items;
+      state.installQueue.active = Boolean(data.active);
+      refreshInstallQueueDom(true);
+      syncAppCards(document);
+    } else {
+      await loadInstallQueue({ silent: true });
+    }
+    if (data.canceled === false) {
+      toast(data.message || "This Mac install queue item is not running.", "warn", 4000);
+    } else {
+      toast("Cancel requested. The Mac install stops at the next safe point.", "info", 4000);
+    }
+  } catch (error) {
+    showError(error, "MacRunner could not cancel the Mac install queue item.");
+  } finally {
+    setBusy(`queue-cancel:${itemId}`, false);
     refreshInstallQueueDom(true);
   }
 }
@@ -2199,6 +2239,9 @@ async function handleDocumentClick(event) {
     case "remove-queue-item":
       removeQueueItem(actionEl.dataset.itemId);
       break;
+    case "cancel-queue-item":
+      cancelQueueItem(actionEl.dataset.itemId);
+      break;
     case "create-ssh-key":
       createSshKey();
       break;
@@ -2228,6 +2271,9 @@ async function handleDocumentClick(event) {
       break;
     case "cancel-install":
       cancelInstallUpload();
+      break;
+    case "retry-install":
+      retryInstallJob(actionEl.dataset.jobId);
       break;
     case "pkg-send-to-mac":
       sendPkgToMac(actionEl.dataset.jobId);
@@ -2287,6 +2333,9 @@ async function handleDocumentClick(event) {
     case "remove-active-upload":
       removeActiveUpload(actionEl.dataset.sessionId);
       break;
+    case "resume-active-upload":
+      resumeActiveUpload(actionEl.dataset.sessionId);
+      break;
     case "cancel-active-upload":
       openCancelUploadDialog(actionEl.dataset.sessionId);
       break;
@@ -2304,6 +2353,9 @@ async function handleDocumentClick(event) {
       break;
     case "launch":
       launchApp(appId);
+      break;
+    case "cancel-launch":
+      cancelLaunch();
       break;
     case "quit":
       quitApp(appId);
@@ -2466,6 +2518,7 @@ function handleHashChange() {
 
 async function pollQueue() {
   if (document.hidden) return;
+  await syncServerInstallJobs();
   if (state.route === "runtime" || state.route === "library" || state.installQueue.active) {
     await loadInstallQueue({ silent: true });
   }
@@ -2508,6 +2561,8 @@ async function boot() {
   state.loading = false;
   renderRoute();
   await loadInstallQueue({ silent: true });
+  await resumeActiveLaunch();
+  await syncServerInstallJobs({ includeFinished: true, autoOpen: true });
   await maybeAutoConnectDisplay();
   window.setInterval(poll, 6000);
   window.setInterval(pollQueue, 1200);
