@@ -17,6 +17,7 @@ from typing import Any, Callable
 from .archive import make_app_archive, validate_bundle_basename
 from .clipboard import validate_clipboard_result, validate_clipboard_text
 from .library import Library
+from .process import creation_flags, run_captured, stop_process
 from .util import HOST_RE, SSH_USER_RE, AppError, RemoteError, is_valid_app_id, safe_relative_path, sanitize_upload_filename, shell_quote, truncate
 
 PROBE_MARKER = "MACRUNNER_PROBE_V1"
@@ -75,10 +76,8 @@ def find_ssh_tool(name: str) -> str | None:
     return None
 
 
-def _creation_flags() -> int:
-    if os.name == "nt":
-        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return 0
+class _SshCanceled(Exception):
+    pass
 
 
 def friendly_ssh_error(stderr: str, host: str, port: int) -> str:
@@ -257,17 +256,6 @@ class MacHost:
             opts.extend(["-i", str(Path(self.key_path).expanduser())])
         return opts
 
-    @staticmethod
-    def _stop_process(proc: Any) -> None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-
     def _run_ssh(
         self,
         script: str,
@@ -276,59 +264,26 @@ class MacHost:
     ) -> tuple[int, bytes, bytes]:
         self.validate()
         args = [self.ssh_path or "ssh", "-T", "-p", str(self.port), *self._common_opts(), self.destination, "sh -s"]
-        if cancel_event is None:
-            try:
-                proc = subprocess.run(
-                    args,
-                    input=script.encode("utf-8"),
-                    capture_output=True,
-                    timeout=timeout,
-                    creationflags=_creation_flags(),
-                )
-            except subprocess.TimeoutExpired:
-                return 124, b"", b"The command on the Mac timed out."
-            except OSError as exc:
-                raise RemoteError(f"Could not start SSH: {exc}") from None
-            return proc.returncode, proc.stdout, proc.stderr
-        if cancel_event.is_set():
-            return 499, b"", b""
+
+        def cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _SshCanceled()
+
         try:
-            proc = subprocess.Popen(
+            outcome = run_captured(
                 args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=_creation_flags(),
+                input_bytes=script.encode("utf-8"),
+                timeout=timeout,
+                cancel=cancel,
+                creationflags=creation_flags(),
             )
+        except _SshCanceled:
+            return 499, b"", b""
         except OSError as exc:
             raise RemoteError(f"Could not start SSH: {exc}") from None
-        done = threading.Event()
-        result: dict[str, Any] = {}
-
-        def communicate() -> None:
-            try:
-                result["value"] = proc.communicate(input=script.encode("utf-8"))
-            except Exception as exc:  # noqa: BLE001 - keep the wait error for the caller
-                result["error"] = exc
-            finally:
-                done.set()
-
-        threading.Thread(target=communicate, name="macrunner-ssh-run", daemon=True).start()
-        deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
-        while not done.is_set():
-            if cancel_event.is_set():
-                self._stop_process(proc)
-                done.wait(5)
-                return 499, b"", b""
-            if deadline is not None and time.monotonic() >= deadline:
-                self._stop_process(proc)
-                done.wait(5)
-                return 124, b"", b"The command on the Mac timed out."
-            done.wait(0.05)
-        if result.get("error") is not None:
-            return 1, b"", str(result["error"]).encode("utf-8", "replace")
-        stdout, stderr = result.get("value", (b"", b""))
-        return proc.returncode, stdout, stderr
+        if outcome.timed_out:
+            return 124, b"", b"The command on the Mac timed out."
+        return outcome.returncode, outcome.stdout, outcome.stderr
 
     def run(self, script: str, timeout: int = 120, cancel_event: Any = None) -> CommandResult:
         code, stdout, stderr = self._run_ssh(script, timeout, cancel_event=cancel_event)
@@ -423,15 +378,8 @@ class MacHost:
             except Exception:
                 pass
 
-        def stop_process() -> None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        def stop_upload() -> None:
+            stop_process(proc)
 
         check_cancel()
         report(0)
@@ -441,7 +389,7 @@ class MacHost:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                creationflags=_creation_flags(),
+                creationflags=creation_flags(),
             )
         except OSError as exc:
             raise RemoteError(f"Could not start SSH: {exc}") from None
@@ -472,7 +420,7 @@ class MacHost:
             except OSError:
                 pass
             if timed_out:
-                stop_process()
+                stop_upload()
                 raise RemoteError("Uploading the app to the Mac timed out.")
             finished = threading.Event()
             wait_result: dict[str, Any] = {}
@@ -489,13 +437,17 @@ class MacHost:
 
             threading.Thread(target=wait_for_exit, name="macrunner-upload-wait", daemon=True).start()
             while not finished.is_set():
-                check_cancel()
+                try:
+                    check_cancel()
+                except RemoteError:
+                    stop_upload()
+                    raise
                 if deadline is not None and time.monotonic() >= deadline:
-                    stop_process()
+                    stop_upload()
                     raise RemoteError("Uploading the app to the Mac timed out.")
                 finished.wait(0.1)
             if wait_result.get("timeout"):
-                stop_process()
+                stop_upload()
                 raise RemoteError("Uploading the app to the Mac timed out.")
             if wait_result.get("error") is not None:
                 raise wait_result["error"]
@@ -504,10 +456,10 @@ class MacHost:
                 raise RemoteError(friendly_ssh_error(stderr, self.host, self.port))
         except RemoteError as exc:
             if exc.code == "transfer_canceled":
-                stop_process()
+                stop_upload()
             raise
         except OSError as exc:
-            stop_process()
+            stop_upload()
             raise RemoteError(f"Could not upload the app to the Mac: {exc}") from None
         finally:
             for stream in (proc.stdin, proc.stderr):
@@ -609,18 +561,34 @@ ps -axo pid=,command= 2>/dev/null || true
             lines.append(f"APP=\"$APP_DIR/\"{shell_quote(bundle_name)}")
         return "\n".join(lines) + "\n"
 
+    def _discard_incoming(self, remote_rel: str) -> None:
+        if not REMOTE_REL_RE.fullmatch(remote_rel) or ".." in remote_rel:
+            return
+        try:
+            self.run(f'rm -f "$HOME"/{shell_quote(remote_rel)}', timeout=20)
+        except Exception:
+            pass
+
     def ensure_installed(
         self,
         app: dict[str, Any],
         library: Library,
         progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: Any = None,
     ) -> bool:
         """Make sure the app is on the Mac. Return True if it was uploaded now."""
+
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RemoteError("Copying the app to the Mac was canceled.", code="operation_canceled", status=409)
+
+        check_cancel()
         app_id, bundle_name, executable, fingerprint = self._validated_app(app)
         app_name = str(app.get("name") or bundle_name or "the app")
         _emit_install_progress(progress, "checking", f"Checking {app_name} on the Mac…")
         check_script = self._marker_script(app_id) + f'cat "$HOME/.macrunner/installed/{app_id}.fingerprint" 2>/dev/null || true\n'
-        check = self.run(check_script, timeout=60)
+        check = self.run(check_script, timeout=60, cancel_event=cancel_event)
+        check_cancel()
         if not check.ok:
             raise RemoteError(friendly_ssh_error(check.stderr, self.host, self.port))
         if check.stdout.strip() == fingerprint:
@@ -635,13 +603,20 @@ ps -axo pid=,command= 2>/dev/null || true
             size = local_source.stat().st_size if local_source.is_file() else 0
             message = f"Copying {app_name} to the Mac…"
             _emit_install_progress(progress, "copying", message, bytes_done=0, bytes_total=size)
-            self.upload(
-                local_source,
-                remote_rel,
-                progress=lambda done, total: _emit_install_progress(
-                    progress, "copying", message, bytes_done=done, bytes_total=total
-                ),
-            )
+            try:
+                self.upload(
+                    local_source,
+                    remote_rel,
+                    progress=lambda done, total: _emit_install_progress(
+                        progress, "copying", message, bytes_done=done, bytes_total=total
+                    ),
+                    cancel_event=cancel_event,
+                )
+                check_cancel()
+            except RemoteError:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._discard_incoming(remote_rel)
+                raise
             _emit_install_progress(progress, "installing", f"Installing {app_name} on the Mac…")
             quoted_bundle = shell_quote(bundle_name)
             quoted_fp = shell_quote(fingerprint)
@@ -670,26 +645,35 @@ xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 printf '%s' {quoted_fp} > "$HOME/.macrunner/installed/{app_id}.fingerprint"
 echo "{INSTALLED_MARKER}"
 """
-            result = self.run(script, timeout=600)
+            result = self.run(script, timeout=600, cancel_event=cancel_event)
+            check_cancel()
         else:
             local_bundle = library.bundle_path(app)
             if local_bundle is None:
                 raise RemoteError("The app files are missing from the MacRunner library. Reinstall the app.")
             tar_path = self.tmp_dir / f"upload-{app_id}-{uuid.uuid4().hex[:8]}.tar.gz"
+            remote_rel = f".macrunner/incoming/{app_id}.tar.gz"
             _emit_install_progress(progress, "packing", f"Packing {app_name} for copy…")
             try:
-                make_app_archive(local_bundle, bundle_name, tar_path)
-                remote_rel = f".macrunner/incoming/{app_id}.tar.gz"
+                make_app_archive(local_bundle, bundle_name, tar_path, cancel=check_cancel)
+                check_cancel()
                 size = tar_path.stat().st_size if tar_path.is_file() else 0
                 message = f"Copying {app_name} to the Mac…"
                 _emit_install_progress(progress, "copying", message, bytes_done=0, bytes_total=size)
-                self.upload(
-                    tar_path,
-                    remote_rel,
-                    progress=lambda done, total: _emit_install_progress(
-                        progress, "copying", message, bytes_done=done, bytes_total=total
-                    ),
-                )
+                try:
+                    self.upload(
+                        tar_path,
+                        remote_rel,
+                        progress=lambda done, total: _emit_install_progress(
+                            progress, "copying", message, bytes_done=done, bytes_total=total
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                    check_cancel()
+                except RemoteError:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._discard_incoming(remote_rel)
+                    raise
                 _emit_install_progress(progress, "installing", f"Installing {app_name} on the Mac…")
             finally:
                 try:
@@ -719,7 +703,8 @@ ditto "$SRC" "$DEST"
 printf '%s' {quoted_fp} > "$HOME/.macrunner/installed/{app_id}.fingerprint"
 echo "{INSTALLED_MARKER}"
 """
-            result = self.run(script, timeout=600)
+            result = self.run(script, timeout=600, cancel_event=cancel_event)
+            check_cancel()
 
         if not result.ok:
             raise RemoteError(parse_remote_error(result))
@@ -940,16 +925,12 @@ COPYFILE_DISABLE=1 tar -C "$PARENT" -czf - -- "$NAME"
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.PIPE,
-                    creationflags=_creation_flags(),
+                    creationflags=creation_flags(),
                 )
                 _stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if proc is not None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                stop_process(proc)
             try:
                 target.unlink(missing_ok=True)
             except OSError:
@@ -1011,16 +992,12 @@ COPYFILE_DISABLE=1 tar -C "$PARENT" -czf - -- "$NAME"
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.PIPE,
-                    creationflags=_creation_flags(),
+                    creationflags=creation_flags(),
                 )
                 _stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             if proc is not None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                stop_process(proc)
             try:
                 target.unlink(missing_ok=True)
             except OSError:

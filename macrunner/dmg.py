@@ -9,8 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,6 +16,7 @@ from .archive import bundle_names_from_paths, choose_bundle_name, find_app_bundl
 from .bundle import BundleError, BundleInfo, inspect_bundle, make_bundle_info_from_parts, parse_plist, plist_fields
 from .icns import icon_bytes
 from .macho import analyze_macho_file
+from .process import run_captured
 from .util import AppError, default_data_dir, sha256_file, truncate
 
 SEPARATOR_RE = re.compile(r"^-{5,}$")
@@ -113,68 +112,21 @@ def _check_cancel(cancel: Callable[[], None] | None) -> None:
         cancel()
 
 
-def _stop_process(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        proc.kill()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-
-
 def _run(
     cmd: list[str],
     timeout: int = 600,
     cancel: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess:
-    if cancel is None:
-        try:
-            return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        except FileNotFoundError:
-            raise DmgError("The DMG reader could not be started because its program file is missing.") from None
-        except subprocess.TimeoutExpired:
-            raise DmgError("Reading the DMG took too long and was stopped.", status=504) from None
-        except OSError as exc:
-            raise DmgError(f"The DMG reader could not be started: {exc}") from None
-    _check_cancel(cancel)
     args = list(cmd)
     try:
-        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        outcome = run_captured(args, timeout=timeout, cancel=cancel)
     except FileNotFoundError:
         raise DmgError("The DMG reader could not be started because its program file is missing.") from None
     except OSError as exc:
         raise DmgError(f"The DMG reader could not be started: {exc}") from None
-    done = threading.Event()
-    result: dict[str, Any] = {}
-
-    def communicate() -> None:
-        try:
-            result["value"] = proc.communicate()
-        except Exception as exc:  # noqa: BLE001 - keep the wait error for the caller
-            result["error"] = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=communicate, name="macrunner-dmg-reader", daemon=True).start()
-    deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
-    while not done.is_set():
-        try:
-            _check_cancel(cancel)
-        except Exception:
-            _stop_process(proc)
-            done.wait(5)
-            raise
-        if deadline is not None and time.monotonic() >= deadline:
-            _stop_process(proc)
-            done.wait(5)
-            raise DmgError("Reading the DMG took too long and was stopped.", status=504)
-        done.wait(0.05)
-    if result.get("error") is not None:
-        raise DmgError(f"The DMG reader failed: {result['error']}")
-    stdout, stderr = result.get("value", (b"", b""))
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    if outcome.timed_out:
+        raise DmgError("Reading the DMG took too long and was stopped.", status=504)
+    return subprocess.CompletedProcess(args, outcome.returncode, outcome.stdout, outcome.stderr)
 
 
 def parse_7z_slt(output: str) -> list[dict[str, Any]]:

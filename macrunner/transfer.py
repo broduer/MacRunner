@@ -77,6 +77,18 @@ class TransferManager:
             raise
         return {"ok": True, **result}
 
+    def active_jobs(self) -> list[dict[str, Any]]:
+        with self._sends_lock:
+            return [
+                {
+                    "session_id": session_id,
+                    "kind": "transfer",
+                    "status": "running",
+                    "cancel_requested": bool(event.is_set()),
+                }
+                for session_id, event in self._sends.items()
+            ]
+
     def cancel_send(self, session_id: str) -> bool:
         """Ask an active SSH send for this upload session to stop. Returns True when found."""
         if not isinstance(session_id, str) or not TOKEN_RE.fullmatch(session_id):

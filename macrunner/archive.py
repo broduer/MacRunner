@@ -684,14 +684,22 @@ def _mark_macho_and_scripts(source: Path, tarinfo: tarfile.TarInfo) -> tarfile.T
     return info
 
 
-def make_app_archive(app_dir: Path, bundle_name: str, tar_path: Path) -> Path:
+def make_app_archive(
+    app_dir: Path,
+    bundle_name: str,
+    tar_path: Path,
+    cancel: Callable[[], None] | None = None,
+) -> Path:
+    # The cancel callback may raise when stopping an archive job.
     """Create a tar.gz of an app bundle for upload to a Mac, keeping modes and symlinks."""
     app_dir = Path(app_dir)
     tar_path = Path(tar_path)
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     try:
+        _check_cancel(cancel)
         with tarfile.open(tar_path, "w:gz", compresslevel=6) as archive:
             for root, dirs, files in os.walk(app_dir, followlinks=False):
+                _check_cancel(cancel)
                 dirs.sort()
                 files.sort()
                 root_path = Path(root)
@@ -702,9 +710,11 @@ def make_app_archive(app_dir: Path, bundle_name: str, tar_path: Path) -> Path:
                     arc_root = f"{bundle_name}/{rel_root.as_posix()}"
                 archive.add(root_path, arcname=arc_root, recursive=False, filter=_archive_filter)
                 for name in files:
+                    _check_cancel(cancel)
                     source = root_path / name
                     arcname = f"{bundle_name}/{rel_root.as_posix()}/{name}" if rel_root != Path(".") else f"{bundle_name}/{name}"
                     archive.add(source, arcname=arcname, recursive=False, filter=lambda ti, src=source: _mark_macho_and_scripts(src, ti))
+                    _check_cancel(cancel)
                 # Symbolic links to directories appear in dirs with os.walk when followlinks=False.
                 for name in list(dirs):
                     source = root_path / name
@@ -718,6 +728,13 @@ def make_app_archive(app_dir: Path, bundle_name: str, tar_path: Path) -> Path:
                         info.mtime = int(source.lstat().st_mtime)
                         archive.addfile(info)
                         dirs.remove(name)
+        _check_cancel(cancel)
+    except AppError:
+        try:
+            tar_path.unlink()
+        except OSError:
+            pass
+        raise
     except OSError as exc:
         try:
             tar_path.unlink()

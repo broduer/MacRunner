@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import platform
@@ -29,6 +30,34 @@ class RuntimeOffline(AppError):
 
 
 MACOS_VERSION_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def _check_launch_cancel(cancel_event: Any) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+
+
+def _ensure_installed(
+    host: Any,
+    record: dict[str, Any],
+    library: Library,
+    progress: Callable[[dict[str, Any]], None] | None,
+    cancel_event: Any,
+) -> bool:
+    kwargs: dict[str, Any] = {}
+    if progress is not None:
+        kwargs["progress"] = progress
+    try:
+        params = inspect.signature(host.ensure_installed).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "cancel_event" in params:
+        kwargs["cancel_event"] = cancel_event
+        return host.ensure_installed(record, library, **kwargs)
+    _check_launch_cancel(cancel_event)
+    result = host.ensure_installed(record, library, **kwargs)
+    _check_launch_cancel(cancel_event)
+    return result
 
 
 def parse_macos_version(value: Any) -> tuple[int, int, int] | None:
@@ -472,13 +501,16 @@ class RuntimeManager:
         self,
         cfg: dict[str, Any],
         progress: Callable[[dict[str, Any]], None] | None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
         timeout_value = float(self.LAUNCH_SSH_TIMEOUT)
         interval = max(0.01, float(self.LAUNCH_SSH_POLL_INTERVAL))
         deadline = time.monotonic() + max(0.0, timeout_value)
         self._emit_launch_progress(progress, "waiting_ssh", "Waiting for macOS SSH to answer…")
         while True:
+            _check_launch_cancel(cancel_event)
             status = self.status(refresh=True, cfg=cfg)
+            _check_launch_cancel(cancel_event)
             if status.get("online"):
                 return status
             reason = str(status.get("reason") or "")
@@ -501,6 +533,7 @@ class RuntimeManager:
                     status=504,
                 )
             time.sleep(min(interval, remaining))
+            _check_launch_cancel(cancel_event)
 
     def _write_launch_log(self, message: str) -> None:
         text = str(message or "").strip()
@@ -593,7 +626,9 @@ class RuntimeManager:
         app_id: str,
         *,
         progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
+        _check_launch_cancel(cancel_event)
         record = self._require_app(app_id)
         cfg = self.config_store.load()
         app_name = str(record.get("name") or app_id)
@@ -610,11 +645,14 @@ class RuntimeManager:
                     pass
 
         try:
-            result = self._launch_on_target(record, cfg, report)
+            result = self._launch_on_target(record, cfg, report, cancel_event=cancel_event)
         except AppError as exc:
-            self._write_launch_log(
-                f"Launch failed for {app_name} ({app_id_text}): {exc.code}: {exc.message}"
-            )
+            if exc.code in ("launch_canceled", "operation_canceled"):
+                self._write_launch_log(f"Launch canceled for {app_name} ({app_id_text}).")
+            else:
+                self._write_launch_log(
+                    f"Launch failed for {app_name} ({app_id_text}): {exc.code}: {exc.message}"
+                )
             raise
         except Exception as exc:
             self._write_launch_log(
@@ -635,7 +673,9 @@ class RuntimeManager:
         record: dict[str, Any],
         cfg: dict[str, Any],
         progress: Callable[[dict[str, Any]], None] | None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
+        _check_launch_cancel(cancel_event)
         app_id = str(record.get("id") or "")
         started_vm = False
         if cfg["runtime"]["mode"] == "qemu":
@@ -645,10 +685,11 @@ class RuntimeManager:
                 self._emit_launch_progress(progress, "starting_vm", "Starting the macOS VM…")
                 started = self.start_vm()
                 started_vm = not bool(started.get("already_running"))
-            status = self._wait_for_local_ssh(cfg, progress)
+            status = self._wait_for_local_ssh(cfg, progress, cancel_event=cancel_event)
         else:
             self._emit_launch_progress(progress, "checking", "Checking the Mac connection…")
             status = self.require_online(cfg)
+        _check_launch_cancel(cancel_event)
         mac_arch = (status.get("macos") or {}).get("arch")
         compatibility = app_arch_compatibility(record.get("architectures") or [], mac_arch)
         if not compatibility["compatible"]:
@@ -661,10 +702,8 @@ class RuntimeManager:
             raise AppError(macos_compatibility["message"], code="macos_incompatible", status=409)
         host = self.get_host(cfg)
         try:
-            if progress is None:
-                installed_now = host.ensure_installed(record, self.library)
-            else:
-                installed_now = host.ensure_installed(record, self.library, progress=progress)
+            installed_now = _ensure_installed(host, record, self.library, progress, cancel_event)
+            _check_launch_cancel(cancel_event)
             self._emit_launch_progress(progress, "launching", f"Opening {record.get('name') or 'the app'} on the Mac…")
             host.launch(record)
         except RemoteError:
