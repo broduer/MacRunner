@@ -1043,6 +1043,17 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     payload["message"] = "This Mac install queue item is not running."
                 self._send_json(200, payload)
                 return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/retry", path)
+            if match:
+                item = app.install_queue.retry(match.group(1))
+                self._send_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/move", path)
+            if match:
+                body = self._read_json()
+                payload = app.install_queue.move(match.group(1), body.get("direction"))
+                self._send_json(200, {"ok": True, **payload})
+                return
             if path == "/api/install/commit":
                 self._handle_install_commit()
                 return
@@ -1088,6 +1099,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "apps": _preflight_app_options(app.library),
                     },
                 )
+                return
+            if path == "/api/install/queue/pause":
+                body = self._read_json()
+                paused = body.get("paused")
+                if not isinstance(paused, bool):
+                    raise AppError("paused must be true or false.", code="bad_request")
+                app.install_queue.set_paused(paused)
+                self._send_json(200, {"ok": True, **app.install_queue.snapshot()})
                 return
             if path == "/api/install/queue":
                 body = self._read_json()

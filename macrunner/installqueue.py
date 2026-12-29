@@ -44,11 +44,15 @@ class InstallQueueManager:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._paused = False
         self._items: list[dict[str, Any]] = self._load()
 
     def _load(self) -> list[dict[str, Any]]:
         raw = read_json(self.path, None)
-        entries: Any = raw.get("items") if isinstance(raw, dict) else raw
+        entries: Any = raw
+        if isinstance(raw, dict):
+            self._paused = bool(raw.get("paused"))
+            entries = raw.get("items")
         if not isinstance(entries, list):
             return []
         items: list[dict[str, Any]] = []
@@ -90,7 +94,11 @@ class InstallQueueManager:
         for item in self._items:
             if item["status"] == "running":
                 item["status"] = "waiting"
-                item["reason"] = "Waiting to continue after MacRunner restarted."
+                item["reason"] = (
+                    "Queue is paused. Resume it to continue."
+                    if self._paused
+                    else "Waiting to continue after MacRunner restarted."
+                )
                 item["started_at"] = ""
                 item["updated_at"] = now
                 changed = True
@@ -113,10 +121,15 @@ class InstallQueueManager:
         try:
             atomic_write_json(
                 self.path,
-                {"version": 1, "updated_at": now_iso(), "items": self._items},
+                {"version": 1, "paused": self._paused, "updated_at": now_iso(), "items": self._items},
             )
         except OSError:
             LOG.warning("MacRunner could not save the install queue.", exc_info=True)
+
+    def _waiting_reason_locked(self, active: bool = False) -> str:
+        if self._paused:
+            return "Queue is paused. Resume it to continue."
+        return "Waiting for an earlier install." if active else "Waiting to start."
 
     @staticmethod
     def _public(item: dict[str, Any], position: int = 0) -> dict[str, Any]:
@@ -145,6 +158,7 @@ class InstallQueueManager:
             return {
                 "items": items,
                 "active": any(item.get("status") in ("waiting", "running") for item in items),
+                "paused": bool(self._paused),
             }
 
     def start(self) -> None:
@@ -186,13 +200,14 @@ class InstallQueueManager:
                 )
             now = now_iso()
             has_active = any(entry.get("status") in ("waiting", "running") for entry in self._items)
+            reason = self._waiting_reason_locked(active=has_active)
             item: dict[str, Any] = {
                 "id": secrets.token_hex(8),
                 "app_id": canonical_id,
                 "app_name": str(record.get("name") or record.get("bundle_name") or "App"),
                 "bundle_name": str(record.get("bundle_name") or ""),
                 "status": "waiting",
-                "reason": "Waiting for an earlier install." if has_active else "Waiting to start.",
+                "reason": reason,
                 "created_at": now,
                 "started_at": "",
                 "finished_at": "",
@@ -239,12 +254,130 @@ class InstallQueueManager:
             self._persist_locked()
             return True
 
+    def set_paused(self, paused: bool) -> dict[str, Any]:
+        """Stop new waiting items from starting, or resume the queue in order."""
+        with self._lock:
+            self._recover_if_idle_locked()
+            paused = bool(paused)
+            if paused == self._paused:
+                return self.snapshot()
+            self._paused = paused
+            now = now_iso()
+            waiting = [entry for entry in self._items if entry.get("status") == "waiting"]
+            if paused:
+                for entry in waiting:
+                    entry["reason"] = self._waiting_reason_locked()
+                    entry["updated_at"] = now
+            else:
+                has_running = any(entry.get("status") == "running" for entry in self._items)
+                for index, entry in enumerate(waiting):
+                    entry["reason"] = self._waiting_reason_locked(active=has_running or index > 0)
+                    entry["updated_at"] = now
+            self._persist_locked()
+            self._ensure_worker_locked()
+            return self.snapshot()
+
+    def retry(self, item_id: str) -> dict[str, Any]:
+        """Put a failed or canceled item back into the waiting queue."""
+        with self._lock:
+            self._recover_if_idle_locked()
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                raise AppError(
+                    "This queue item was not found. It may have been removed.",
+                    code="queue_item_not_found",
+                    status=404,
+                )
+            if item.get("status") not in ("failed", "canceled"):
+                raise AppError(
+                    "Only a failed or canceled install can be retried.",
+                    code="queue_item_not_retryable",
+                    status=409,
+                )
+            record = self.library.get_app(item["app_id"]) if self.library is not None else None
+            if record is None and self.library is not None and hasattr(self.library, "find_app"):
+                record = self.library.find_app(item["app_id"])
+            if self.library is not None and record is None:
+                raise AppError("The app is no longer in the library.", code="app_not_found", status=404)
+            duplicate = next(
+                (
+                    entry
+                    for entry in self._items
+                    if entry is not item
+                    and entry.get("app_id") == item["app_id"]
+                    and entry.get("status") in ("waiting", "running")
+                ),
+                None,
+            )
+            if duplicate is not None:
+                raise AppError(
+                    "This app is already in the Mac install queue.",
+                    code="already_queued",
+                    status=409,
+                    data={"item": self._public(duplicate, self._items.index(duplicate) + 1)},
+                )
+            now = now_iso()
+            if record is not None:
+                item["app_name"] = str(record.get("name") or record.get("bundle_name") or item.get("app_name") or "App")
+                item["bundle_name"] = str(record.get("bundle_name") or item.get("bundle_name") or "")
+            has_active = any(
+                entry is not item and entry.get("status") in ("waiting", "running") for entry in self._items
+            )
+            self._items = [entry for entry in self._items if entry is not item]
+            self._items.append(item)
+            item["status"] = "waiting"
+            item["reason"] = self._waiting_reason_locked(active=has_active)
+            item["started_at"] = ""
+            item["finished_at"] = ""
+            item["updated_at"] = now
+            self._persist_locked()
+            self._ensure_worker_locked()
+            return self._public(item, len(self._items))
+
+    def move(self, item_id: str, direction: str) -> dict[str, Any]:
+        """Move a waiting item up or down among the waiting items."""
+        if direction not in ("up", "down"):
+            raise AppError("direction must be up or down.", code="bad_request", status=400)
+        with self._lock:
+            self._recover_if_idle_locked()
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                raise AppError(
+                    "This queue item was not found. It may have been removed.",
+                    code="queue_item_not_found",
+                    status=404,
+                )
+            if item.get("status") != "waiting":
+                raise AppError(
+                    "Only a waiting install can be moved.",
+                    code="queue_item_not_waiting",
+                    status=409,
+                )
+            waiting = [entry for entry in self._items if entry.get("status") == "waiting"]
+            waiting_index = waiting.index(item)
+            target = waiting_index - 1 if direction == "up" else waiting_index + 1
+            moved = False
+            if 0 <= target < len(waiting):
+                other = waiting[target]
+                item_index = self._items.index(item)
+                other_index = self._items.index(other)
+                self._items[item_index], self._items[other_index] = other, item
+                now = now_iso()
+                item["updated_at"] = now
+                other["updated_at"] = now
+                self._persist_locked()
+                moved = True
+            return {"moved": moved, **self.snapshot()}
+
     def wait(self, timeout: float = 30.0) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             with self._lock:
                 thread = self._thread
-                active = any(item.get("status") in ("waiting", "running") for item in self._items)
+                running = any(item.get("status") == "running" for item in self._items)
+                active = running or (
+                    not self._paused and any(item.get("status") == "waiting" for item in self._items)
+                )
             if not active and (thread is None or not thread.is_alive()):
                 return self.snapshot()
             if time.monotonic() >= deadline:
@@ -252,6 +385,8 @@ class InstallQueueManager:
             time.sleep(0.02)
 
     def _ensure_worker_locked(self) -> None:
+        if self._paused:
+            return
         if self._thread is not None and self._thread.is_alive():
             return
         thread = threading.Thread(target=self._worker_loop, name="macrunner-install-queue", daemon=True)
@@ -262,7 +397,7 @@ class InstallQueueManager:
         try:
             while True:
                 with self._lock:
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self._paused:
                         self._thread = None
                         return
                     item = next((entry for entry in self._items if entry.get("status") == "waiting"), None)
