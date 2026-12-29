@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import uuid
@@ -21,7 +22,7 @@ from .bundle import BundleError, BundleInfo, inspect_bundle
 from .dmg import DmgError, inspect_dmg
 from .installlogs import InstallLogStore
 from .library import Library
-from .util import AppError, now_iso
+from .util import MIN_FREE_SPACE_RESERVE_BYTES, AppError, disk_free_bytes, format_bytes, now_iso
 
 LogFn = Callable[[str], None] | None
 ProgressFn = Callable[[float, str], None] | None
@@ -37,12 +38,72 @@ def _check_cancel(cancel: Callable[[], None] | None) -> None:
 
 
 class Installer:
-    def __init__(self, library: Library, data_dir: Path, log_store: InstallLogStore | None = None):
+    def __init__(
+        self,
+        library: Library,
+        data_dir: Path,
+        log_store: InstallLogStore | None = None,
+        free_space_reserve: int | None = None,
+    ):
         self.library = library
         self.data_dir = Path(data_dir)
         self.tmp_root = self.data_dir / "tmp"
         self.tmp_root.mkdir(parents=True, exist_ok=True)
         self.logs = log_store if log_store is not None else InstallLogStore(self.data_dir)
+        self.free_space_reserve = (
+            MIN_FREE_SPACE_RESERVE_BYTES if free_space_reserve is None else max(0, int(free_space_reserve))
+        )
+
+    def _check_free_space(self, extra_bytes: int = 0) -> None:
+        free = disk_free_bytes(self.data_dir)
+        if free is None:
+            return
+        needed = max(0, int(extra_bytes)) + self.free_space_reserve
+        if free < needed:
+            raise InstallError(
+                f"There is not enough free disk space to install this app. {format_bytes(free)} is free. "
+                f"MacRunner needs about {format_bytes(needed)} free, including a small safety margin.",
+                code="insufficient_space",
+                status=507,
+            )
+
+    def _install_space_needed(
+        self,
+        path: Path,
+        move_source: bool = False,
+        cancel: Callable[[], None] | None = None,
+    ) -> int:
+        _check_cancel(cancel)
+        try:
+            if path.is_dir():
+                total = 0
+                for root, _dirs, names in os.walk(path, followlinks=False):
+                    _check_cancel(cancel)
+                    for name in names:
+                        candidate = Path(root) / name
+                        try:
+                            if not candidate.is_symlink() and candidate.is_file():
+                                total += candidate.stat().st_size
+                        except OSError:
+                            continue
+                return total
+            suffix = path.suffix.lower()
+            if suffix == ".zip":
+                try:
+                    with zipfile.ZipFile(path) as archive:
+                        unpacked = sum(
+                            max(0, int(info.file_size))
+                            for info in archive.infolist()
+                            if not info.is_dir()
+                        )
+                except (OSError, zipfile.BadZipFile):
+                    unpacked = path.stat().st_size
+                return unpacked * 2
+            if suffix == ".dmg":
+                return 0 if move_source else path.stat().st_size
+        except OSError:
+            return 0
+        return 0
 
     def install_path(
         self,
@@ -90,6 +151,9 @@ class Installer:
         _check_cancel(cancel)
         if not path.exists():
             raise InstallError("The selected file or folder does not exist.")
+        needed = self._install_space_needed(path, move_source, cancel)
+        if needed > 0:
+            self._check_free_space(needed)
         self._progress(progress, 0.05, "Checking the uploaded app…")
         if path.is_dir():
             return self._install_app_directory(path, log=log, progress=progress, cancel=cancel)

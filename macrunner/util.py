@@ -353,6 +353,9 @@ def format_bytes(size: int | float | None) -> str:
     return f"{value:.1f} TB"
 
 
+MIN_FREE_SPACE_RESERVE_BYTES = 64 * 1024 * 1024
+
+
 def disk_free_bytes(path: Path | str) -> int | None:
     """Return the free bytes on the drive that holds path, or None."""
     candidate = Path(path)

@@ -194,8 +194,8 @@ class AppContext:
         self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
         self.storage = StorageManager(self.data_dir, gate=self.vm_gate, upload_max_age_hours=self.uploads.max_age_hours, uploads=self.uploads)
         self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
-        self.install_jobs = InstallJobManager(self.uploads, self.installer)
-        self.launch_jobs = LaunchJobManager(self.runtime)
+        self.install_jobs = InstallJobManager(self.uploads, self.installer, self.data_dir)
+        self.launch_jobs = LaunchJobManager(self.runtime, self.data_dir)
         self.preflight = PreflightManager(self.data_dir, self.runtime, self.library)
         self.install_queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
         try:
@@ -224,6 +224,16 @@ class AppContext:
 
     def storage_payload(self) -> dict[str, Any]:
         return self.storage.snapshot(setup_active=self.provisioner.is_running())
+
+    def jobs_snapshot(self) -> dict[str, Any]:
+        return {
+            "generated_at": now_iso(),
+            "install": self.install_jobs.list(),
+            "launch": self.launch_jobs.list(),
+            "install_queue": self.install_queue.snapshot(),
+            "transfers": self.transfers.active_jobs(),
+            "active_uploads": self.uploads.active_sessions(),
+        }
 
     def clean_storage(self, ids: list[str] | None = None) -> dict[str, Any]:
         return self.storage.clean(ids, setup_active=self.provisioner.is_running())
@@ -292,6 +302,7 @@ class AppContext:
             "qemu_log": self.qemu.logs(120),
             "backups": backup_items,
             "ssh_key": key_info,
+            "jobs": self.jobs_snapshot(),
         }
 
     def support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[bytes, str]:
@@ -331,6 +342,7 @@ class AppContext:
             all_apps_history=all_apps_history,
             all_apps_comparison=all_apps_comparison,
             clipboard_status=clipboard_status_for_bundle(self.data_dir),
+            jobs=self.jobs_snapshot(),
             config=cfg,
             extra_secrets=tuple(secrets),
         )
@@ -850,12 +862,20 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
                 self._send_json(200, {"ok": True, **item})
                 return
+            if path == "/api/install/jobs":
+                active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
+                self._send_json(200, {"ok": True, "jobs": app.install_jobs.list(active_only=active_only)})
+                return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
                 if job is None:
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 self._send_json(200, {"ok": True, "job": job})
+                return
+            if path == "/api/launch/jobs":
+                active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
+                self._send_json(200, {"ok": True, "jobs": app.launch_jobs.list(active_only=active_only)})
                 return
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})", path)
             if match:
@@ -971,6 +991,57 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     )
                     return
                 self._send_json(200, {"ok": True, "canceled": True, "snapshot": app.storage_payload()})
+                return
+            if path == "/api/install/jobs/cancel-all":
+                result = app.install_jobs.cancel_all()
+                payload: dict[str, Any] = {"ok": True, **result, "snapshot": app.storage_payload()}
+                if not result.get("canceled"):
+                    payload["message"] = "MacRunner has no running install jobs to cancel."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/cancel", path)
+            if match:
+                job_id = match.group(1)
+                if app.install_jobs.status(job_id) is None:
+                    raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
+                canceled = app.install_jobs.cancel(job_id)
+                payload = {
+                    "ok": True,
+                    "canceled": canceled,
+                    "job": app.install_jobs.status(job_id),
+                    "snapshot": app.storage_payload(),
+                }
+                if not canceled:
+                    payload["message"] = "This install job is not running."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/retry", path)
+            if match:
+                job = app.install_jobs.retry(match.group(1))
+                self._send_json(202, {"ok": True, "job": job, "snapshot": app.storage_payload()})
+                return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/cancel", path)
+            if match:
+                job_id = match.group(1)
+                if app.launch_jobs.status(job_id) is None:
+                    raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
+                canceled = app.launch_jobs.cancel(job_id)
+                payload = {
+                    "ok": True,
+                    "canceled": canceled,
+                    "job": app.launch_jobs.status(job_id),
+                }
+                if not canceled:
+                    payload["message"] = "This launch job is not running."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/cancel", path)
+            if match:
+                canceled = app.install_queue.cancel(match.group(1))
+                payload = {"ok": True, "canceled": canceled, **app.install_queue.snapshot()}
+                if not canceled:
+                    payload["message"] = "This Mac install queue item is not running."
+                self._send_json(200, payload)
                 return
             if path == "/api/install/commit":
                 self._handle_install_commit()

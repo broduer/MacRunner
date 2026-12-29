@@ -12,7 +12,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .util import AppError, atomic_write_json, now_iso, read_json, safe_relative_path, sanitize_upload_filename
+from .util import (
+    MIN_FREE_SPACE_RESERVE_BYTES,
+    AppError,
+    atomic_write_json,
+    disk_free_bytes,
+    format_bytes,
+    now_iso,
+    read_json,
+    safe_relative_path,
+    sanitize_upload_filename,
+)
 
 SESSION_RE = re.compile(r"^[a-f0-9]{24}$")
 CHUNK = 1024 * 1024
@@ -96,12 +106,16 @@ class UploadStore:
         max_bytes: int | None = None,
         max_age_hours: float | None = None,
         lease_seconds: float | None = None,
+        free_space_reserve: int | None = None,
     ):
         self.root = Path(data_dir) / "tmp" / "uploads"
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
         self.max_age_hours = upload_max_age_hours() if max_age_hours is None else max(0.0, float(max_age_hours))
         self.lease_seconds = UPLOAD_LEASE_SECONDS if lease_seconds is None else max(0.0, float(lease_seconds))
+        self.free_space_reserve = (
+            MIN_FREE_SPACE_RESERVE_BYTES if free_space_reserve is None else max(0, int(free_space_reserve))
+        )
         self.chunk_size = CHUNK_SIZE
         self._lock = threading.RLock()
         self._owners: dict[str, str] = {}
@@ -150,6 +164,13 @@ class UploadStore:
             return
         name = str(job_name or "").strip() or "Upload job"
         with self._lock:
+            owner = self._owners.get(session_id, "")
+            if owner:
+                raise AppError(
+                    f"This upload session is in use by {owner}. Wait for that job to finish.",
+                    code="upload_in_use",
+                    status=409,
+                )
             self._owners[session_id] = name[:200]
             self._owner_kinds[session_id] = str(kind or "job").strip()[:40] or "job"
             self._leases.pop(session_id, None)
@@ -319,6 +340,44 @@ class UploadStore:
             self._touch(directory)
             return directory, meta
 
+    def _check_free_space(self, extra_bytes: int = 0) -> None:
+        free = disk_free_bytes(self.root)
+        if free is None:
+            return
+        needed = max(0, int(extra_bytes)) + self.free_space_reserve
+        if free < needed:
+            raise AppError(
+                f"There is not enough free disk space to save this upload. {format_bytes(free)} is free. "
+                f"MacRunner needs about {format_bytes(needed)} free, including a small safety margin.",
+                code="insufficient_space",
+                status=507,
+            )
+
+    def session_exists(self, session_id: str) -> bool:
+        """Return True when a saved upload session and its payload are still present and not expired."""
+        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+            return False
+        with self._lock:
+            directory = self.root / session_id
+            try:
+                if directory.is_symlink() or not directory.is_dir():
+                    return False
+                meta = read_json(directory / "meta.json", None)
+                if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
+                    return False
+                filename = meta.get("filename")
+                if not isinstance(filename, str) or not filename or sanitize_upload_filename(filename) != filename:
+                    return False
+                files_root = directory / "files"
+                if meta.get("kind") == "file":
+                    if not (files_root / filename).is_file():
+                        return False
+                elif not files_root.is_dir() or not any(path.is_file() for path in files_root.rglob("*")):
+                    return False
+                return not self._is_expired(directory)
+            except OSError:
+                return False
+
     def create(self, kind: str, filename: str) -> dict[str, Any]:
         if kind not in ("file", "folder"):
             raise AppError("Upload kind must be “file” or “folder”.", code="invalid_upload")
@@ -326,6 +385,7 @@ class UploadStore:
         session_id = secrets.token_hex(12)
         directory = self.root / session_id
         with self._lock:
+            self._check_free_space(0)
             (directory / "files").mkdir(parents=True, exist_ok=False)
             meta = {"kind": kind, "filename": cleaned, "created_at": now_iso(), "updated_at": now_iso()}
             atomic_write_json(directory / "meta.json", meta)
@@ -516,6 +576,13 @@ class UploadStore:
 
         with self._lock:
             directory, meta = self._meta(session_id)
+            owner = self._owners.get(session_id, "")
+            if owner:
+                raise AppError(
+                    f"This upload session is in use by {owner}. Wait for that job to finish.",
+                    code="upload_in_use",
+                    status=409,
+                )
             target, key = self._resolve_target(directory, meta, relative, required=True)
             part = _part_path(target)
             old_part_size = part.stat().st_size if part.is_file() else 0
@@ -534,6 +601,7 @@ class UploadStore:
                     code="upload_too_large",
                     status=413,
                 )
+            self._check_free_space(max(0, new_end - old_part_size))
             state = self._load_state(directory)
             state_files = state["files"]
             previous_state = state_files.get(key) if isinstance(state_files.get(key), dict) else {}

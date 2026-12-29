@@ -190,6 +190,7 @@ def build_support_bundle(
     all_apps_history: list[dict[str, Any]] | None = None,
     all_apps_comparison: dict[str, Any] | None = None,
     clipboard_status: dict[str, Any] | None = None,
+    jobs: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
     generated_at: str | None = None,
@@ -244,6 +245,20 @@ def build_support_bundle(
     )
     safe_clipboard = _redact_json_value(clipboard_payload, config=config, secrets=secrets)
     clipboard_text = json.dumps(safe_clipboard, indent=2, ensure_ascii=False) + "\n"
+    jobs_payload = (
+        jobs
+        if isinstance(jobs, dict)
+        else {
+            "generated_at": created,
+            "install": [],
+            "launch": [],
+            "install_queue": {"items": [], "active": False},
+            "transfers": [],
+            "active_uploads": [],
+        }
+    )
+    safe_jobs = _redact_json_value(jobs_payload, config=config, secrets=secrets)
+    jobs_text = json.dumps(safe_jobs, indent=2, ensure_ascii=False) + "\n"
     setup_text = clean(setup_log) or EMPTY_LOG_TEXT
     vm_text = clean(vm_log) or EMPTY_LOG_TEXT
     launch_text = clean(launch_log) or EMPTY_LOG_TEXT
@@ -261,6 +276,7 @@ def build_support_bundle(
         "  all_apps_history.json - recent All apps runs, newest first (up to 3; [] when none yet), with a label on each run\n"
         "  all_apps_comparison.json - new failures and fixed apps compared with the previous All apps run\n"
         "  clipboard_status.json - every clipboard panel state and change time, with the panel line at bundle time\n"
+        "  jobs.json - active and recent install, launch, transfer, and Mac install queue jobs\n"
         "  logs/setup.log - VM setup log\n"
         "  logs/vm.log - QEMU VM log\n"
         "  logs/launch.log - app launch log\n"
@@ -281,6 +297,7 @@ def build_support_bundle(
         ("all_apps_history.json", all_apps_text),
         ("all_apps_comparison.json", comparison_text),
         ("clipboard_status.json", clipboard_text),
+        ("jobs.json", jobs_text),
         ("logs/setup.log", setup_text),
         ("logs/vm.log", vm_text),
         ("logs/launch.log", launch_text),
@@ -300,6 +317,12 @@ def build_support_bundle(
                 item["has_previous"] = bool(safe_comparison.get("has_previous"))
                 item["new_failure_count"] = len(safe_comparison.get("new_failures") or [])
                 item["fixed_count"] = len(safe_comparison.get("fixed") or [])
+            if entry == "jobs.json":
+                queue = safe_jobs.get("install_queue") if isinstance(safe_jobs.get("install_queue"), dict) else {}
+                item["install_count"] = len(safe_jobs.get("install") or [])
+                item["launch_count"] = len(safe_jobs.get("launch") or [])
+                item["queue_count"] = len(queue.get("items") or [])
+                item["transfer_count"] = len(safe_jobs.get("transfers") or [])
             entries.append(item)
         payload = {
             "generated_at": created,

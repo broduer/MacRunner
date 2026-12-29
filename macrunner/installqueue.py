@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import secrets
@@ -15,7 +16,7 @@ from .util import AppError, atomic_write_json, now_iso, read_json
 LOG = logging.getLogger("macrunner.installqueue")
 ITEM_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 MAX_FINISHED_ITEMS = 50
-STATUSES = ("waiting", "running", "done", "failed")
+STATUSES = ("waiting", "running", "done", "failed", "canceled")
 
 
 def _default_reason(status: str) -> str:
@@ -25,6 +26,8 @@ def _default_reason(status: str) -> str:
         return "Installing on the Mac…"
     if status == "done":
         return "Installed on the Mac."
+    if status == "canceled":
+        return "Canceled."
     return "Install failed."
 
 
@@ -40,6 +43,7 @@ class InstallQueueManager:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._cancel_events: dict[str, threading.Event] = {}
         self._items: list[dict[str, Any]] = self._load()
 
     def _load(self) -> list[dict[str, Any]]:
@@ -98,7 +102,7 @@ class InstallQueueManager:
         return changed
 
     def _prune_finished_locked(self) -> None:
-        finished = [item for item in self._items if item["status"] in ("done", "failed")]
+        finished = [item for item in self._items if item["status"] in ("done", "failed", "canceled")]
         if len(finished) <= MAX_FINISHED_ITEMS:
             return
         excess = len(finished) - MAX_FINISHED_ITEMS
@@ -215,6 +219,26 @@ class InstallQueueManager:
             self._persist_locked()
             return self._public(item)
 
+    def cancel(self, item_id: str) -> bool:
+        """Ask the running queue item to stop. Returns True when a stop request was sent."""
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                raise AppError(
+                    "This queue item was not found. It may have been removed.",
+                    code="queue_item_not_found",
+                    status=404,
+                )
+            if item.get("status") != "running":
+                return False
+            event = self._cancel_events.get(item_id)
+            if event is not None:
+                event.set()
+            item["reason"] = "Canceling…"
+            item["updated_at"] = now_iso()
+            self._persist_locked()
+            return True
+
     def wait(self, timeout: float = 30.0) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
@@ -250,22 +274,30 @@ class InstallQueueManager:
                     item["started_at"] = now_iso()
                     item["finished_at"] = ""
                     item["updated_at"] = now_iso()
+                    item_id = str(item["id"])
+                    app_id = str(item["app_id"])
+                    cancel_event = threading.Event()
+                    self._cancel_events[item_id] = cancel_event
                     for waiting in self._items:
                         if waiting is not item and waiting.get("status") == "waiting":
                             waiting["reason"] = "Waiting for an earlier install."
                             waiting["updated_at"] = item["updated_at"]
-                    item_id = str(item["id"])
-                    app_id = str(item["app_id"])
                     self._persist_locked()
                 try:
-                    self._run_item(item_id, app_id)
+                    self._run_item(item_id, app_id, cancel_event)
                 except Exception:
-                    LOG.error("MacRunner install queue item %s failed with an error.", item_id, exc_info=True)
-                    self._finish(
-                        item_id,
-                        "failed",
-                        "MacRunner could not install the app on the Mac. Check the server console for details.",
-                    )
+                    if cancel_event.is_set():
+                        self._finish(item_id, "canceled", "Canceled.")
+                    else:
+                        LOG.error("MacRunner install queue item %s failed with an error.", item_id, exc_info=True)
+                        self._finish(
+                            item_id,
+                            "failed",
+                            "MacRunner could not install the app on the Mac. Check the server console for details.",
+                        )
+                finally:
+                    with self._lock:
+                        self._cancel_events.pop(item_id, None)
         except Exception:
             LOG.error("The Mac install queue worker stopped with an error.", exc_info=True)
         finally:
@@ -278,6 +310,9 @@ class InstallQueueManager:
         if not text:
             return
         with self._lock:
+            event = self._cancel_events.get(item_id)
+            if event is not None and event.is_set():
+                return
             item = next((entry for entry in self._items if entry.get("id") == item_id), None)
             if item is None:
                 return
@@ -299,7 +334,12 @@ class InstallQueueManager:
             self._prune_finished_locked()
             self._persist_locked()
 
-    def _run_item(self, item_id: str, app_id: str) -> None:
+    def _run_item(self, item_id: str, app_id: str, cancel_event: threading.Event | None = None) -> None:
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AppError("The install was canceled.", code="operation_canceled", status=409)
+
+        check_cancel()
         record = self.library.get_app(app_id) if self.library is not None else None
         if record is None:
             self._finish(item_id, "failed", "The app is no longer in the library.")
@@ -329,10 +369,14 @@ class InstallQueueManager:
             self._finish(item_id, "failed", reason)
             return
 
+        check_cancel()
         self._set_reason(item_id, "Preflight passed. Checking the app on the Mac…")
         try:
             host = self.runtime.get_host()
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                self._finish(item_id, "canceled", "Canceled.")
+                return
             message = exc.message if isinstance(exc, AppError) else str(exc)
             self._finish(item_id, "failed", message or "Could not connect to the Mac.")
             return
@@ -367,12 +411,26 @@ class InstallQueueManager:
             last.update(phase=phase, bucket=bucket, text=text)
             self._set_reason(item_id, text)
 
+        kwargs: dict[str, Any] = {"progress": progress}
         try:
-            installed_now = host.ensure_installed(record, self.library, progress=progress)
+            params = inspect.signature(host.ensure_installed).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "cancel_event" in params:
+            kwargs["cancel_event"] = cancel_event
+        try:
+            check_cancel()
+            installed_now = host.ensure_installed(record, self.library, **kwargs)
         except AppError as exc:
-            self._finish(item_id, "failed", exc.message)
+            if (cancel_event is not None and cancel_event.is_set()) or exc.code in ("operation_canceled", "transfer_canceled"):
+                self._finish(item_id, "canceled", "Canceled.")
+            else:
+                self._finish(item_id, "failed", exc.message)
             return
         except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                self._finish(item_id, "canceled", "Canceled.")
+                return
             LOG.error("MacRunner install queue item %s failed.", item_id, exc_info=True)
             self._finish(
                 item_id,
