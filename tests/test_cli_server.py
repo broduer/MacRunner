@@ -670,12 +670,12 @@ class CliServerTests(unittest.TestCase):
         self.assertIn("use the running server", help_text)
         for command in (
             "install", "logs", "list", "launch", "quit", "remove", "preflight", "doctor", "diagnostics",
-            "support-bundle", "runtime", "vm", "send", "receive", "cleanup", "mac-apps", "return-app", "queue",
+            "support-bundle", "runtime", "vm", "send", "receive", "jobs", "cleanup", "mac-apps", "return-app", "queue",
         ):
             self.assertIn(command, help_text)
         for command in (
             "install", "logs", "list", "launch", "quit", "remove", "preflight", "doctor", "diagnostics",
-            "support-bundle", "runtime", "vm", "send", "receive", "cleanup", "mac-apps", "return-app",
+            "support-bundle", "runtime", "vm", "send", "receive", "jobs", "cleanup", "mac-apps", "return-app",
         ):
             help_out = io.StringIO()
             with redirect_stdout(help_out), self.assertRaises(SystemExit) as caught:
@@ -1383,6 +1383,127 @@ class CliServerTests(unittest.TestCase):
             self.assertEqual(payload["removed_backup"]["id"], "20261230-130000-bbbbbb")
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["dir"], str(self.data_dir / "vm" / "backups"))
+
+    def test_jobs_list_and_clear_use_server(self):
+        install_jobs = [
+            {
+                "id": "1111111111111111",
+                "kind": "install",
+                "name": "First.dmg",
+                "status": "done",
+                "started_at": "2026-12-30T01:00:00Z",
+                "message": "Installed",
+                "app": {"name": "First App"},
+                "error": None,
+            },
+            {
+                "id": "2222222222222222",
+                "kind": "install",
+                "name": "Second.zip",
+                "status": "error",
+                "started_at": "2026-12-30T03:00:00Z",
+                "message": "Failed",
+                "error": {"message": "Broken archive"},
+            },
+        ]
+        launch_jobs = [
+            {
+                "id": "3333333333333333",
+                "kind": "launch",
+                "app_id": "aaaaaaaaaaaa",
+                "status": "running",
+                "started_at": "2026-12-30T02:00:00Z",
+                "message": "Copying to Mac",
+                "result": None,
+                "error": None,
+            },
+            {
+                "id": "4444444444444444",
+                "kind": "launch",
+                "app_id": "bbbbbbbbbbbb",
+                "status": "done",
+                "started_at": "2026-12-30T00:30:00Z",
+                "message": "Opened",
+                "result": {"app": {"name": "App Two"}},
+                "error": None,
+            },
+        ]
+        with mock.patch.object(
+            self.app.install_jobs, "list", return_value=[dict(job) for job in install_jobs]
+        ) as install_list, mock.patch.object(
+            self.app.launch_jobs, "list", return_value=[dict(job) for job in launch_jobs]
+        ) as launch_list, mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
+            code, out, err = self._run(["jobs", "list"])
+            self.assertEqual(code, 0, err)
+            install_list.assert_called_with(active_only=False)
+            launch_list.assert_called_with(active_only=False)
+            for marker in ("Second.zip", "Broken archive", "App One", "First.dmg", "App Two", "install", "launch"):
+                self.assertIn(marker, out)
+            self.assertLess(out.index("Second.zip"), out.index("App One"))
+            self.assertLess(out.index("App One"), out.index("First.dmg"))
+            self.assertLess(out.index("First.dmg"), out.index("App Two"))
+
+            code, out, err = self._run(["jobs", "list", "--kind", "install", "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            self.assertEqual([job["id"] for job in payload["jobs"]], ["2222222222222222", "1111111111111111"])
+            self.assertTrue(all(job["kind"] == "install" for job in payload["jobs"]))
+
+            launch_list.reset_mock()
+            code, out, err = self._run(["jobs", "list", "--kind", "launch", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(
+                [job["id"] for job in json.loads(out)["jobs"]], ["3333333333333333", "4444444444444444"]
+            )
+            launch_list.assert_called_with(active_only=False)
+
+        running_job = {
+            "id": "2222222222222222",
+            "kind": "install",
+            "name": "Running.zip",
+            "status": "running",
+            "started_at": "2026-12-30T03:00:00Z",
+        }
+        with mock.patch.object(
+            self.app.install_jobs, "clear_history", return_value={"cleared": 1, "kept": 1}
+        ) as install_clear, mock.patch.object(
+            self.app.launch_jobs, "clear_history", return_value={"cleared": 2, "kept": 0}
+        ) as launch_clear, mock.patch.object(
+            self.app.install_jobs, "list", return_value=[dict(running_job)]
+        ), mock.patch.object(self.app.launch_jobs, "list", return_value=[]), mock.patch(
+            "macrunner.cli._context", side_effect=AssertionError("local context must not open")
+        ):
+            code, _out, err = self._run(["jobs", "clear"])
+            self.assertEqual(code, 1)
+            self.assertIn("Use --yes", err)
+            install_clear.assert_not_called()
+            launch_clear.assert_not_called()
+
+            code, out, err = self._run(["jobs", "clear", "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "confirmation_required")
+            install_clear.assert_not_called()
+            launch_clear.assert_not_called()
+
+            code, out, err = self._run(["jobs", "clear", "--yes"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Cleared 3 finished jobs.", out)
+            self.assertIn("Kept 1 running job.", out)
+            self.assertEqual(install_clear.call_count, 1)
+            self.assertEqual(launch_clear.call_count, 1)
+
+            code, out, err = self._run(["jobs", "clear", "--yes", "--kind", "install", "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["cleared"], 1)
+            self.assertEqual(payload["kept"], 1)
+            self.assertEqual([job["id"] for job in payload["jobs"]], ["2222222222222222"])
+            self.assertEqual(install_clear.call_count, 2)
+            self.assertEqual(launch_clear.call_count, 1)
 
     def test_send_and_receive_use_server(self):
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):

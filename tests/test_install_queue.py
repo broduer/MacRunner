@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
@@ -782,6 +783,11 @@ class CliQueueTests(unittest.TestCase):
         self.assertEqual((retry_args.queue_command, retry_args.item), ("retry", "0123456789abcdef"))
         cancel_args = parser.parse_args(["queue", "cancel", "0123456789abcdef"])
         self.assertEqual((cancel_args.queue_command, cancel_args.item), ("cancel", "0123456789abcdef"))
+        remove_args = parser.parse_args(["queue", "remove", "0123456789abcdef", "--yes", "--json"])
+        self.assertEqual(
+            (remove_args.queue_command, remove_args.item, remove_args.yes, remove_args.json),
+            ("remove", "0123456789abcdef", True, True),
+        )
         self.assertFalse(parser.parse_args(["queue", "pause"]).off)
         self.assertTrue(parser.parse_args(["queue", "pause", "--off"]).off)
         self.assertTrue(parser.parse_args(["queue", "pause", "--resume"]).off)
@@ -793,7 +799,7 @@ class CliQueueTests(unittest.TestCase):
             parser.parse_args(["queue", "--help"])
         self.assertEqual(caught.exception.code, 0)
         help_text = help_out.getvalue()
-        for marker in ("list", "add", "retry", "cancel", "pause", "move", "--off"):
+        for marker in ("list", "add", "retry", "cancel", "remove", "pause", "move", "--off"):
             self.assertIn(marker, help_text)
         pause_help = io.StringIO()
         with redirect_stdout(pause_help), self.assertRaises(SystemExit) as caught:
@@ -921,6 +927,135 @@ class CliQueueTests(unittest.TestCase):
             code = cli.main(["queue", "cancel", one_id])
         self.assertEqual(code, 1)
         self.assertIn("not running", err.getvalue())
+
+    def test_cli_queue_remove_requires_yes_and_only_removes_waiting_items(self):
+        self._run(["queue", "pause", "--json"])
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        waiting_id = payload["item"]["id"]
+        snapshot_before = self.queue.snapshot()
+
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(["queue", "remove", waiting_id])
+        self.assertEqual(code, 1)
+        self.assertIn("Use --yes", err.getvalue())
+        code, out = self._run(["queue", "remove", waiting_id, "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "confirmation_required")
+        self.assertEqual(
+            [item["id"] for item in self.queue.snapshot()["items"]],
+            [item["id"] for item in snapshot_before["items"]],
+        )
+
+        code, out = self._run(["queue", "remove", waiting_id, "--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("Removed App One from the Mac install queue.", out)
+        self.assertEqual(self.queue.snapshot()["items"], [])
+
+        payload = json.loads(self._run(["queue", "add", "App Two", "--json"])[1])
+        second_id = payload["item"]["id"]
+        code, out = self._run(["queue", "remove", second_id, "--yes", "--json"])
+        self.assertEqual(code, 0)
+        removed = json.loads(out)
+        self.assertTrue(removed["ok"])
+        self.assertEqual(removed["removed"], second_id)
+        self.assertNotIn(second_id, [item["id"] for item in removed["items"]])
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        payload = json.loads(self._run(["queue", "add", "App Three", "--json"])[1])
+        running_id = payload["item"]["id"]
+        self._run(["queue", "pause", "--resume", "--json"])
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in self.queue.items() if item["id"] == running_id)["status"] == "running",
+            label="queue item running before remove",
+        )
+        code, out = self._run(["queue", "remove", running_id, "--yes", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["code"], "queue_item_running")
+        self.assertIn("installing now", payload["error"]["message"])
+        self.assertTrue(
+            any(item["id"] == running_id and item["status"] == "running" for item in self.queue.snapshot()["items"])
+        )
+        gate.set()
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == running_id)["status"], "done")
+
+        code, out = self._run(["queue", "remove", running_id, "--yes", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_waiting")
+        code, out = self._run(["queue", "remove", "0000000000000000", "--yes", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_found")
+
+    def test_cli_queue_remove_local_fallback_uses_local_queue(self):
+        self._run(["queue", "pause", "--json"])
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        waiting_id = payload["item"]["id"]
+        local_context = SimpleNamespace(install_queue=self.queue, closed=False)
+
+        def close():
+            local_context.closed = True
+
+        local_context.close = close
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}), mock.patch(
+            "macrunner.cli._context", return_value=local_context
+        ):
+            code, out = self._run(["queue", "remove", waiting_id, "--yes", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["removed"], waiting_id)
+        self.assertNotIn(waiting_id, [item["id"] for item in self.queue.snapshot()["items"]])
+        self.assertTrue(local_context.closed)
+
+    def test_cli_queue_remove_local_fallback_refuses_running_done_and_missing(self):
+        local_context = SimpleNamespace(install_queue=self.queue, closed=False)
+
+        def close():
+            local_context.closed = True
+
+        local_context.close = close
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        payload = json.loads(self._run(["queue", "add", "App Three", "--json"])[1])
+        item_id = payload["item"]["id"]
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in self.queue.items() if item["id"] == item_id)["status"] == "running",
+            label="queue item running before local remove",
+        )
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}), mock.patch(
+            "macrunner.cli._context", return_value=local_context
+        ):
+            code, out = self._run(["queue", "remove", item_id, "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "queue_item_running")
+            self.assertTrue(local_context.closed)
+            self.assertTrue(any(item["id"] == item_id and item["status"] == "running" for item in self.queue.snapshot()["items"]))
+
+            local_context.closed = False
+            gate.set()
+            finished = self.queue.wait(10)
+            self.assertEqual(next(item for item in finished["items"] if item["id"] == item_id)["status"], "done")
+            code, out = self._run(["queue", "remove", item_id, "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_waiting")
+            self.assertTrue(local_context.closed)
+
+            local_context.closed = False
+            code, out = self._run(["queue", "remove", "0000000000000000", "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_found")
+            self.assertTrue(local_context.closed)
 
     def test_queue_commands_need_a_running_server(self):
         with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}):
