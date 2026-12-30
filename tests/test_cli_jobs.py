@@ -14,7 +14,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
+from macrunner.installjobs import InstallJobManager
 from macrunner.launchjobs import LaunchJobManager
+from macrunner.uploads import UploadStore
+from macrunner.util import AppError
 
 
 def make_job(job_id: str, kind: str, status: str, started: str, **overrides) -> dict:
@@ -39,10 +42,15 @@ class FakeJobs:
         self.jobs = [dict(job) for job in jobs]
         self.clear_calls = 0
         self.list_calls = 0
+        self.cancel_calls = 0
+        self.retry_calls = 0
 
     def list(self, active_only: bool = False) -> list[dict]:
         self.list_calls += 1
         return [dict(job) for job in self.jobs if not active_only or job.get("status") == "running"]
+
+    def status(self, job_id: str) -> dict | None:
+        return next((dict(job) for job in self.jobs if job.get("id") == job_id), None)
 
     def clear_history(self) -> dict:
         self.clear_calls += 1
@@ -50,6 +58,24 @@ class FakeJobs:
         cleared = len(self.jobs) - len(kept)
         self.jobs = kept
         return {"cleared": cleared, "kept": len(kept)}
+
+    def cancel(self, job_id: str) -> bool:
+        self.cancel_calls += 1
+        for job in self.jobs:
+            if job.get("id") == job_id and job.get("status") == "running":
+                job.update({"status": "canceled", "message": "Canceled", "cancel_requested": True})
+                return True
+        return False
+
+    def retry(self, job_id: str) -> dict:
+        self.retry_calls += 1
+        job = next((entry for entry in self.jobs if entry.get("id") == job_id), None)
+        if job is None or job.get("status") != "error":
+            raise AppError("Only a failed install can be retried.", code="job_not_retryable", status=409)
+        retried = dict(job)
+        retried.update({"id": "fedcba9876543210", "status": "running", "message": "Starting the install…"})
+        self.jobs.append(retried)
+        return dict(retried)
 
 
 class FakeContext:
@@ -300,6 +326,218 @@ class CliJobsLocalTests(unittest.TestCase):
         self.assertEqual(finished["status"], "done")
         self.assertEqual([job["id"] for job in launch_jobs.list()], [running["id"]])
 
+    def test_jobs_cancel_local_requires_yes_refuses_finished_and_cancels_running(self):
+        install = FakeJobs(
+            [
+                make_job("1111111111111111", "install", "done", "2026-12-30T01:00:00Z", name="Finished.dmg"),
+                make_job("3333333333333333", "install", "running", "2026-12-30T02:00:00Z", name="Running.dmg"),
+            ]
+        )
+        launch = FakeJobs(
+            [
+                make_job(
+                    "4444444444444444",
+                    "launch",
+                    "done",
+                    "2026-12-30T03:00:00Z",
+                    result={"app": {"name": "Finished App"}},
+                ),
+                make_job("5555555555555555", "launch", "running", "2026-12-30T04:00:00Z"),
+            ]
+        )
+        context = FakeContext(install, launch)
+
+        with self._patched(context):
+            code, _out, err = self._run(["jobs", "cancel", "3333333333333333"])
+            self.assertEqual(code, 1)
+            self.assertIn("Use --yes", err)
+            self.assertEqual(install.cancel_calls, 0)
+            code, out, err = self._run(["jobs", "cancel", "3333333333333333", "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out)
+            self.assertEqual(payload["error"]["code"], "confirmation_required")
+            self.assertEqual(install.cancel_calls, 0)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "cancel", "1111111111111111", "--yes", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_not_running")
+        self.assertEqual(install.cancel_calls, 0)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, _out, err = self._run(["jobs", "cancel", "4444444444444444", "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("Only a running job can be canceled", err)
+        self.assertEqual(launch.cancel_calls, 0)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "cancel", "3333333333333333", "--yes"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Cancel requested for Running.dmg.", out)
+        self.assertEqual(install.cancel_calls, 1)
+        self.assertEqual(install.status("3333333333333333")["status"], "canceled")
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "cancel", "5555555555555555", "--yes", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["canceled"])
+        self.assertEqual(payload["job"]["id"], "5555555555555555")
+        self.assertEqual(payload["job"]["kind"], "launch")
+        self.assertEqual(payload["job"]["status"], "canceled")
+        self.assertEqual(launch.cancel_calls, 1)
+        self.assertEqual(install.cancel_calls, 1)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "cancel", "0000000000000000", "--yes", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+        self.assertTrue(context.closed)
+
+    def test_jobs_retry_local_handles_failed_running_launch_and_missing(self):
+        install = FakeJobs(
+            [
+                make_job("2222222222222222", "install", "error", "2026-12-30T01:00:00Z", name="Failed.dmg", error={"message": "Broken"}),
+                make_job("3333333333333333", "install", "running", "2026-12-30T02:00:00Z", name="Running.dmg"),
+                make_job("4444444444444444", "install", "done", "2026-12-30T03:00:00Z", name="Done.dmg"),
+                make_job("6666666666666666", "install", "error", "2026-12-30T04:00:00Z", name="Failed Two.dmg"),
+            ]
+        )
+        launch = FakeJobs(
+            [
+                make_job(
+                    "5555555555555555",
+                    "launch",
+                    "error",
+                    "2026-12-30T05:00:00Z",
+                    error={"message": "Launch failed"},
+                )
+            ]
+        )
+        context = FakeContext(install, launch)
+
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "2222222222222222", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["job"]["id"], "fedcba9876543210")
+        self.assertEqual(payload["job"]["status"], "running")
+        self.assertEqual(install.retry_calls, 1)
+        self.assertEqual(launch.retry_calls, 0)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "6666666666666666"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Retried Failed Two.dmg as job fedcba9876543210.", out)
+        self.assertEqual(install.retry_calls, 2)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "3333333333333333", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["code"], "job_running")
+        self.assertIn("running now", payload["error"]["message"])
+        self.assertEqual(install.retry_calls, 2)
+        self.assertTrue(context.closed)
+
+        for job_id in ("4444444444444444", "5555555555555555"):
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "retry", job_id, "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_retryable")
+            self.assertTrue(context.closed)
+        self.assertEqual(install.retry_calls, 2)
+        self.assertEqual(launch.retry_calls, 0)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "0000000000000000", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+        self.assertTrue(context.closed)
+
+    def test_jobs_retry_local_uses_real_install_manager(self):
+        uploads = UploadStore(self.home)
+        calls: list[Path] = []
+
+        def install_path(path, **kwargs):
+            calls.append(Path(path))
+            if len(calls) == 1:
+                raise AppError("Temporary install error.", code="install_failed", status=500)
+            return {
+                "app": {"id": "abcdef012345", "name": "Demo App", "bundle_name": "Demo.app"},
+                "warnings": [],
+                "log_id": "a" * 16,
+            }
+
+        manager = InstallJobManager(uploads, SimpleNamespace(install_path=install_path), self.home)
+        session = uploads.create("file", "Retry.dmg")
+        session_id = str(session["session_id"])
+        data = b"retry-data"
+        uploads.write_chunk(session_id, None, 0, io.BytesIO(data), len(data), total=len(data))
+        failed = manager.wait(manager.start(session_id)["id"], 5)
+        self.assertEqual(failed["status"], "error")
+        self.assertTrue(failed["retryable"])
+        context = SimpleNamespace(install_jobs=manager, launch_jobs=FakeJobs([]), closed=False)
+
+        def close():
+            context.closed = True
+
+        context.close = close
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", failed["id"], "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertNotEqual(payload["job"]["id"], failed["id"])
+        self.assertEqual(manager.wait(payload["job"]["id"], 5)["status"], "done")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(context.closed)
+
+    def test_jobs_cancel_local_uses_real_launch_manager(self):
+        reached = threading.Event()
+
+        def fake_launch(app_id, *, progress=None, cancel_event=None):
+            reached.set()
+            if cancel_event is not None and cancel_event.wait(3):
+                raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+            return {"app": {"id": app_id, "name": "App One"}, "installed_now": False, "started_vm": False}
+
+        launch_jobs = LaunchJobManager(SimpleNamespace(launch=fake_launch), self.home)
+        started = launch_jobs.start("aaaaaaaaaaaa")
+        self.assertTrue(reached.wait(2))
+        context = SimpleNamespace(install_jobs=FakeJobs([]), launch_jobs=launch_jobs, closed=False)
+
+        def close():
+            context.closed = True
+
+        context.close = close
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "cancel", started["id"], "--yes", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["canceled"])
+        self.assertTrue(context.closed)
+        finished = launch_jobs.wait(started["id"], 5)
+        self.assertEqual(finished["status"], "canceled")
+
     def test_new_commands_parse_and_help(self):
         parser = cli.build_parser()
         self.assertIn("jobs", cli.COMMANDS)
@@ -311,9 +549,19 @@ class CliJobsLocalTests(unittest.TestCase):
         self.assertEqual((clear_args.jobs_command, clear_args.kind, clear_args.yes), ("clear", "install", True))
         self.assertEqual(clear_args.func, cli.cmd_jobs)
         self.assertTrue(parser.parse_args(["jobs", "clear", "-y"]).yes)
+        retry_args = parser.parse_args(["jobs", "retry", "0123456789abcdef", "--json"])
+        self.assertEqual((retry_args.jobs_command, retry_args.id, retry_args.json), ("retry", "0123456789abcdef", True))
+        self.assertEqual(retry_args.func, cli.cmd_jobs)
+        cancel_args = parser.parse_args(["jobs", "cancel", "0123456789abcdef", "--yes", "--json"])
+        self.assertEqual(
+            (cancel_args.jobs_command, cancel_args.id, cancel_args.yes, cancel_args.json),
+            ("cancel", "0123456789abcdef", True, True),
+        )
+        self.assertEqual(cancel_args.func, cli.cmd_jobs)
         completion_args = parser.parse_args(["completion", "zsh"])
         self.assertEqual(completion_args.shell, "zsh")
         self.assertEqual(completion_args.func, cli.cmd_completion)
+        self.assertEqual(parser.parse_args(["completion", "powershell"]).shell, "powershell")
         remove_args = parser.parse_args(["queue", "remove", "0123456789abcdef", "--yes", "--json"])
         self.assertEqual((remove_args.queue_command, remove_args.item, remove_args.yes, remove_args.json), ("remove", "0123456789abcdef", True, True))
         self.assertEqual(remove_args.func, cli.cmd_queue)
@@ -322,7 +570,7 @@ class CliJobsLocalTests(unittest.TestCase):
         with redirect_stdout(jobs_help), self.assertRaises(SystemExit) as caught:
             parser.parse_args(["jobs", "--help"])
         self.assertEqual(caught.exception.code, 0)
-        for marker in ("list", "clear", "Uses the running MacRunner server when it is up."):
+        for marker in ("list", "clear", "retry", "cancel", "Uses the running MacRunner server when it is up."):
             self.assertIn(marker, jobs_help.getvalue())
         queue_help = io.StringIO()
         with redirect_stdout(queue_help), self.assertRaises(SystemExit) as caught:

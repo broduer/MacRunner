@@ -37,6 +37,65 @@ class CompletionHelperTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def _write_json(self, name: str, payload: dict) -> None:
+        (self.home / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def _write_saved_state(self) -> None:
+        self._write_json(
+            "install_jobs.json",
+            {
+                "jobs": [
+                    {"id": "1111111111111111", "kind": "install", "name": "Done.dmg", "status": "done"},
+                    {
+                        "id": "2222222222222222",
+                        "kind": "install",
+                        "name": "Failed.dmg",
+                        "status": "error",
+                        "error": {"code": "install_failed"},
+                        "session_id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                    },
+                    {
+                        "id": "3333333333333333",
+                        "kind": "install",
+                        "name": "Pkg.dmg",
+                        "status": "error",
+                        "error": {"code": "pkg_only_dmg"},
+                    },
+                    {"id": "4444444444444444", "kind": "install", "name": "Running.dmg", "status": "running"},
+                    {
+                        "id": "7777777777777777",
+                        "kind": "install",
+                        "name": "No Upload.dmg",
+                        "status": "error",
+                        "error": {"code": "install_failed"},
+                        "session_id": "",
+                    },
+                ]
+            },
+        )
+        self._write_json(
+            "launch_jobs.json",
+            {
+                "jobs": [
+                    {"id": "5555555555555555", "kind": "launch", "app_id": "aaaaaaaaaaaa", "status": "running"},
+                    {"id": "6666666666666666", "kind": "launch", "app_id": "bbbbbbbbbbbb", "status": "done"},
+                ]
+            },
+        )
+        self._write_json(
+            "install_queue.json",
+            {
+                "version": 1,
+                "items": [
+                    {"id": "aaaaaaaaaaaaaaaa", "app_name": "App One", "status": "waiting", "position": 1},
+                    {"id": "bbbbbbbbbbbbbbbb", "app_name": "App Two", "status": "failed", "position": 2},
+                    {"id": "cccccccccccccccc", "app_name": "App Three", "status": "running", "position": 3},
+                    {"id": "dddddddddddddddd", "app_name": "App Four", "status": "done", "position": 4},
+                    {"id": "eeeeeeeeeeeeeeee", "app_name": "App Five", "status": "canceled", "position": 5},
+                ],
+            },
+        )
+
     def test_data_dir_matches_util(self):
         self.assertEqual(complete._data_dir(), str(default_data_dir()))
 
@@ -50,7 +109,7 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(set(complete.COMMANDS), set(cli.COMMANDS))
         self.assertEqual(complete.complete(["macrunner", "jo"], 1), ["jobs"])
         self.assertIn("completion", complete.complete(["macrunner", "c"], 1))
-        self.assertEqual(complete.complete(["macrunner", "jobs", ""], 2), ["list", "clear"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", ""], 2), ["list", "clear", "retry", "cancel"])
         self.assertEqual(complete.complete(["macrunner", "jobs", "cl"], 2), ["clear"])
         self.assertIn("remove", complete.complete(["macrunner", "queue", ""], 2))
         self.assertIn("backup", complete.complete(["macrunner", "vm", ""], 2))
@@ -58,7 +117,10 @@ class CompletionHelperTests(unittest.TestCase):
             complete.complete(["macrunner", "vm", "backup", ""], 3),
             ["list", "create", "restore", "remove"],
         )
-        self.assertEqual(complete.complete(["macrunner", "completion", ""], 2), ["bash", "zsh"])
+        self.assertEqual(
+            complete.complete(["macrunner", "completion", ""], 2),
+            ["bash", "zsh", "powershell"],
+        )
         self.assertEqual(
             complete.complete(["macrunner", "runtime", "st"], 2),
             ["status"],
@@ -79,6 +141,69 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(complete.complete(["macrunner", "--"], 1), ["--help", "--version"])
         self.assertEqual(complete.complete(["macrunner", "jobs", "list", ""], 3), [])
 
+    def test_completion_flags_choices_and_saved_ids(self):
+        self._write_saved_state()
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "clear", "--"], 3),
+            ["--kind", "--yes", "--json", "--help"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "clear", "-y"], 3), ["-y"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "clear", "--j"], 3), ["--json"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "clear", "--kind=i"], 3),
+            ["--kind=install"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "list", "--k"], 3), ["--kind"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", "--"], 3), ["--json", "--help"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "cancel", "--y"], 3),
+            ["--yes"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "remove", "--y"], 3), ["--yes"])
+        self.assertEqual(complete.complete(["macrunner", "queue", "remove", "--j"], 3), ["--json"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "clear", "--kind", ""], 4),
+            ["all", "install", "launch"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "clear", "--kind", "i"], 4), ["install"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "list", "--kind", "l"], 4), ["launch"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "list", "--kind", "install", "--"], 5),
+            ["--kind", "--json", "--help"],
+        )
+
+        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 3), ["2222222222222222"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "cancel", ""], 3),
+            ["4444444444444444", "5555555555555555"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "cancel", "55"], 3), ["5555555555555555"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "cancel", "--yes", ""], 4),
+            ["4444444444444444", "5555555555555555"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "remove", ""], 3), ["aaaaaaaaaaaaaaaa"])
+        self.assertEqual(
+            complete.complete(["macrunner", "queue", "cancel", ""], 3),
+            ["aaaaaaaaaaaaaaaa", "cccccccccccccccc"],
+        )
+        self.assertEqual(
+            complete.complete(["macrunner", "queue", "retry", ""], 3),
+            ["bbbbbbbbbbbbbbbb", "eeeeeeeeeeeeeeee"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "move", ""], 3), ["aaaaaaaaaaaaaaaa"])
+        self.assertEqual(
+            complete.complete(["macrunner", "queue", "move", "aaaaaaaaaaaaaaaa", ""], 4),
+            ["up", "down"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "move", "aaaaaaaaaaaaaaaa", "u"], 4), ["up"])
+        self.assertEqual(complete.complete(["macrunner", "completion", ""], 3), ["bash", "zsh", "powershell"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 4), ["2222222222222222"])
+        self.assertEqual(complete.complete(["macrunner", "remove", "--y"], 2), ["--yes"])
+        self.assertEqual(complete.complete(["macrunner", "logs", "--j"], 2), ["--json"])
+        self.assertEqual(complete.complete(["macrunner", "vm", "setup", "--macos", "s"], 4), ["sonoma", "sequoia"])
+        self.assertEqual(complete.complete(["macrunner", "vm", "backup", "list", "--j"], 4), ["--json"])
+
     def test_completion_does_not_use_network_and_handles_bad_library(self):
         self._write_library({"aaaaaaaaaaaa": {"id": "aaaaaaaaaaaa", "name": "App One"}})
         with mock.patch("socket.socket", side_effect=AssertionError("network must not be used")):
@@ -87,6 +212,10 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(complete.complete(["macrunner", "launch", ""], 2), [])
         (self.home / "library.json").unlink()
         self.assertEqual(complete.complete(["macrunner", "launch", ""], 2), [])
+        self._write_saved_state()
+        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 3), ["2222222222222222"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "cancel", "--y"], 3), ["--yes"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "clear", "--kind", "i"], 4), ["install"])
 
     def test_completion_helper_subprocess_is_fast_and_offline(self):
         self._write_library({"aaaaaaaaaaaa": {"id": "aaaaaaaaaaaa", "name": "App One"}})
@@ -116,6 +245,11 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertIn("autoload -Uz compinit && compinit", zsh)
         self.assertIn("-m macrunner.complete", zsh)
         self.assertIn("compadd --", zsh)
+        powershell = complete.completion_script("powershell", sys.executable)
+        self.assertIn("Register-ArgumentCompleter -Native -CommandName macrunner", powershell)
+        self.assertIn("-m macrunner.complete", powershell)
+        self.assertIn("MACRUNNER_PYTHON", powershell)
+        self.assertIn("CompletionResult", powershell)
         with self.assertRaises(ValueError):
             complete.completion_script("fish", sys.executable)
 
@@ -130,6 +264,11 @@ class CompletionHelperTests(unittest.TestCase):
             code = cli.main(["completion", "zsh"])
         self.assertEqual(code, 0)
         self.assertIn("#compdef macrunner", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["completion", "powershell"])
+        self.assertEqual(code, 0)
+        self.assertIn("Register-ArgumentCompleter -Native", out.getvalue())
 
     def test_bash_completion_script_runs_without_server(self):
         self._write_library(
@@ -138,6 +277,7 @@ class CompletionHelperTests(unittest.TestCase):
                 "bbbbbbbbbbbb": {"id": "bbbbbbbbbbbb", "name": "App Two"},
             }
         )
+        self._write_saved_state()
         script = self.home / "macrunner.bash"
         script.write_text(complete.completion_script("bash", sys.executable), encoding="utf-8")
         env = dict(os.environ, MACRUNNER_HOME=str(self.home), MACRUNNER_PYTHON=sys.executable)
@@ -150,6 +290,18 @@ COMP_WORDS=(macrunner launch "")
 COMP_CWORD=2
 _macrunner_complete
 printf 'app:%s\\n' "${{COMPREPLY[@]}}"
+COMP_WORDS=(macrunner jobs clear --)
+COMP_CWORD=3
+_macrunner_complete
+printf 'flag:%s\\n' "${{COMPREPLY[@]}}"
+COMP_WORDS=(macrunner jobs retry "")
+COMP_CWORD=3
+_macrunner_complete
+printf 'job:%s\\n' "${{COMPREPLY[@]}}"
+COMP_WORDS=(macrunner completion "")
+COMP_CWORD=2
+_macrunner_complete
+printf 'shell:%s\\n' "${{COMPREPLY[@]}}"
 """
         result = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True, env=env, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -157,6 +309,10 @@ printf 'app:%s\\n' "${{COMPREPLY[@]}}"
         self.assertIn("cmd:jobs", lines)
         self.assertIn("app:App One", lines)
         self.assertIn("app:App Two", lines)
+        self.assertIn("flag:--yes", lines)
+        self.assertIn("flag:--json", lines)
+        self.assertIn("job:2222222222222222", lines)
+        self.assertIn("shell:powershell", lines)
 
     def test_zsh_completion_script_runs_when_zsh_is_available(self):
         self._write_library({"aaaaaaaaaaaa": {"id": "aaaaaaaaaaaa", "name": "App One"}})
@@ -186,6 +342,47 @@ _macrunner_complete
         )
         self.assertEqual(missing.returncode, 0, missing.stderr)
         self.assertIn("autoload -Uz compinit && compinit", missing.stderr)
+
+    def test_powershell_completion_runs_when_pwsh_is_available(self):
+        self._write_library({"aaaaaaaaaaaa": {"id": "aaaaaaaaaaaa", "name": "App One"}})
+        self._write_saved_state()
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh is not installed")
+        script = self.home / "macrunner.ps1"
+        script.write_text(complete.completion_script("powershell", sys.executable), encoding="utf-8")
+        env = dict(os.environ, MACRUNNER_HOME=str(self.home), MACRUNNER_PYTHON=sys.executable)
+        script_path = str(script).replace("'", "''")
+        command = f""". '{script_path}'
+$lines = @('macrunner jo', 'macrunner jobs clear --', 'macrunner jobs cancel ', 'macrunner completion ', 'macrunner launch Ap')
+foreach ($line in $lines) {{
+    $result = TabExpansion2 $line $line.Length
+    $items = @($result.CompletionMatches | ForEach-Object {{ $_.CompletionText }})
+    Write-Output ('TARGET:' + $line + '=' + ($items -join ','))
+}}
+"""
+        result = subprocess.run(
+            [pwsh, "-NoLogo", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("TARGET:macrunner jo=jobs", lines)
+        clear_line = next(line for line in lines if line.startswith("TARGET:macrunner jobs clear --="))
+        self.assertIn("--yes", clear_line)
+        self.assertIn("--json", clear_line)
+        cancel_line = next(line for line in lines if line.startswith("TARGET:macrunner jobs cancel ="))
+        self.assertIn("4444444444444444", cancel_line)
+        self.assertIn("5555555555555555", cancel_line)
+        completion_line = next(line for line in lines if line.startswith("TARGET:macrunner completion ="))
+        self.assertIn("bash", completion_line)
+        self.assertIn("zsh", completion_line)
+        self.assertIn("powershell", completion_line)
+        launch_line = next(line for line in lines if line.startswith("TARGET:macrunner launch Ap="))
+        self.assertIn("App One", launch_line)
 
     def test_zsh_completion_registers_with_real_compinit(self):
         zsh = shutil.which("zsh")

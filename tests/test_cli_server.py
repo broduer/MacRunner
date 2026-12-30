@@ -664,6 +664,12 @@ class CliServerTests(unittest.TestCase):
     def _get(self, path: str) -> dict:
         return cli._server_api(self._server(), "GET", path)
 
+    def _upload_session(self, name: str, data: bytes = b"payload") -> str:
+        session = self.app.uploads.create("file", name)
+        session_id = str(session["session_id"])
+        self.app.uploads.write_chunk(session_id, None, 0, io.BytesIO(data), len(data), total=len(data))
+        return session_id
+
     def test_help_mentions_the_running_server(self):
         parser = cli.build_parser()
         help_text = parser.format_help()
@@ -1504,6 +1510,144 @@ class CliServerTests(unittest.TestCase):
             self.assertEqual([job["id"] for job in payload["jobs"]], ["2222222222222222"])
             self.assertEqual(install_clear.call_count, 2)
             self.assertEqual(launch_clear.call_count, 1)
+
+    def test_jobs_retry_uses_server_and_refuses_running_install(self):
+        calls: list[Path] = []
+
+        def flaky(path, **kwargs):
+            calls.append(Path(path))
+            if len(calls) == 1:
+                raise InstallError("Temporary install error.", code="install_failed")
+            return {"app": dict(self.installer.record), "warnings": [], "log_id": "a" * 16}
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
+            with mock.patch.object(self.installer, "install_path", side_effect=flaky):
+                session_id = self._upload_session("Retry.dmg", b"retry-data")
+                failed = self.app.install_jobs.wait(self.app.install_jobs.start(session_id)["id"], 5)
+                self.assertEqual(failed["status"], "error")
+                self.assertTrue(failed["retryable"])
+                code, out, err = self._run(["jobs", "retry", failed["id"], "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["job"]["kind"], "install")
+                self.assertNotEqual(payload["job"]["id"], failed["id"])
+                done = self.app.install_jobs.wait(payload["job"]["id"], 5)
+                self.assertEqual(done["status"], "done")
+                self.assertEqual(len(calls), 2)
+
+            gate = threading.Event()
+            reached = threading.Event()
+            blocked_calls: list[Path] = []
+
+            def blocked(path, **kwargs):
+                blocked_calls.append(Path(path))
+                reached.set()
+                gate.wait(5)
+                return {"app": dict(self.installer.record), "warnings": [], "log_id": "b" * 16}
+
+            running_id = ""
+            try:
+                with mock.patch.object(self.installer, "install_path", side_effect=blocked):
+                    session_id = self._upload_session("Running.dmg", b"running-data")
+                    running = self.app.install_jobs.start(session_id)
+                    running_id = running["id"]
+                    self.assertTrue(reached.wait(3))
+                    code, out, err = self._run(["jobs", "retry", running_id, "--json"])
+                    self.assertEqual(code, 1)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["error"]["code"], "job_running")
+                    self.assertIn("running now", payload["error"]["message"])
+                    self.assertEqual(len(blocked_calls), 1)
+                    self.assertEqual(self.app.install_jobs.status(running_id)["status"], "running")
+            finally:
+                gate.set()
+            finished = self.app.install_jobs.wait(running_id, 5)
+            self.assertEqual(finished["status"], "done")
+
+            launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+            self.assertEqual(launch["status"], "done")
+            code, out, err = self._run(["jobs", "retry", launch["id"], "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_retryable")
+            code, out, err = self._run(["jobs", "retry", "0000000000000000", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+
+    def test_jobs_cancel_uses_server_and_refuses_finished_jobs(self):
+        reached = threading.Event()
+        gate = threading.Event()
+
+        def blocked(path, *, cancel=None, **kwargs):
+            reached.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not gate.is_set():
+                if callable(cancel):
+                    cancel()
+                time.sleep(0.01)
+            if callable(cancel):
+                cancel()
+            return {"app": dict(self.installer.record), "warnings": [], "log_id": "c" * 16}
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
+            try:
+                with mock.patch.object(self.installer, "install_path", side_effect=blocked):
+                    session_id = self._upload_session("Running.dmg", b"running-data")
+                    running = self.app.install_jobs.start(session_id)
+                    self.assertTrue(reached.wait(3))
+                    code, _out, err = self._run(["jobs", "cancel", running["id"]])
+                    self.assertEqual(code, 1)
+                    self.assertIn("Use --yes", err)
+                    code, out, err = self._run(["jobs", "cancel", running["id"], "--json"])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(json.loads(out)["error"]["code"], "confirmation_required")
+                    self.assertFalse(self.app.install_jobs.status(running["id"])["cancel_requested"])
+                    code, out, err = self._run(["jobs", "cancel", running["id"], "--yes", "--json"])
+                    self.assertEqual(code, 0, err)
+                    payload = json.loads(out)
+                    self.assertTrue(payload["ok"])
+                    self.assertTrue(payload["canceled"])
+                    self.assertEqual(payload["job"]["id"], running["id"])
+                    finished = self.app.install_jobs.wait(running["id"], 5)
+                    self.assertEqual(finished["status"], "canceled")
+            finally:
+                gate.set()
+
+            session_id = self._upload_session("Finished.dmg", b"done-data")
+            done_install = self.app.install_jobs.wait(self.app.install_jobs.start(session_id)["id"], 5)
+            self.assertEqual(done_install["status"], "done")
+            code, out, err = self._run(["jobs", "cancel", done_install["id"], "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_running")
+            self.assertEqual(self.app.install_jobs.status(done_install["id"])["status"], "done")
+
+            done_launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+            self.assertEqual(done_launch["status"], "done")
+            code, _out, err = self._run(["jobs", "cancel", done_launch["id"], "--yes"])
+            self.assertEqual(code, 1)
+            self.assertIn("Only a running job can be canceled", err)
+            self.assertEqual(self.app.launch_jobs.status(done_launch["id"])["status"], "done")
+
+            launch_reached = threading.Event()
+
+            def blocked_launch(app_id, *, progress=None, cancel_event=None):
+                launch_reached.set()
+                if cancel_event is not None and cancel_event.wait(3):
+                    raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+                return {"app": dict(self.records[1]), "installed_now": False, "started_vm": False}
+
+            with mock.patch.object(self.runtime, "launch", blocked_launch):
+                launch = self.app.launch_jobs.start("bbbbbbbbbbbb")
+                self.assertTrue(launch_reached.wait(3))
+                code, out, err = self._run(["jobs", "cancel", launch["id"], "--yes"])
+                self.assertEqual(code, 0, err)
+                self.assertIn("Cancel requested for", out)
+                finished = self.app.launch_jobs.wait(launch["id"], 5)
+                self.assertEqual(finished["status"], "canceled")
+
+            code, out, err = self._run(["jobs", "cancel", "0000000000000000", "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
 
     def test_send_and_receive_use_server(self):
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
