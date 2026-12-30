@@ -1622,12 +1622,183 @@ def _print_jobs_clear(result: dict[str, Any], kind: str, json_out: bool) -> int:
     return 0
 
 
+def _server_job(server: dict[str, str], job_id: str) -> tuple[str, dict[str, Any]]:
+    quoted = quote(job_id, safe="")
+    try:
+        payload = _server_api(server, "GET", f"/api/install/jobs/{quoted}", timeout=30.0)
+        job = payload.get("job")
+        return "install", job if isinstance(job, dict) else {}
+    except AppError as exc:
+        if exc.status != 404:
+            raise
+    try:
+        payload = _server_api(server, "GET", f"/api/launch/jobs/{quoted}", timeout=30.0)
+        job = payload.get("job")
+        return "launch", job if isinstance(job, dict) else {}
+    except AppError as exc:
+        if exc.status != 404:
+            raise
+    raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+
+
+def _local_job(context: Any, job_id: str) -> tuple[str | None, dict[str, Any] | None]:
+    for kind, manager in (("install", context.install_jobs), ("launch", context.launch_jobs)):
+        status = getattr(manager, "status", None)
+        job = status(job_id) if callable(status) else None
+        if not isinstance(job, dict):
+            list_jobs = getattr(manager, "list", None)
+            entries = list_jobs() if callable(list_jobs) else []
+            job = next(
+                (entry for entry in entries if isinstance(entry, dict) and entry.get("id") == job_id),
+                None,
+            )
+        if isinstance(job, dict):
+            return kind, job
+    return None, None
+
+
+def _retry_job_guard(kind: str, job: dict[str, Any]) -> None:
+    if kind != "install":
+        raise AppError(
+            "Only install jobs can be retried. Use `macrunner launch <app>` to try a launch again.",
+            code="job_not_retryable",
+            status=409,
+        )
+    status = str(job.get("status") or "")
+    if status == "running":
+        raise AppError(
+            "This install is running now. Wait for it to finish before you retry it.",
+            code="job_running",
+            status=409,
+        )
+    if status != "error":
+        raise AppError("Only a failed install can be retried.", code="job_not_retryable", status=409)
+
+
+def _cancel_job_guard(job: dict[str, Any]) -> None:
+    if str(job.get("status") or "") != "running":
+        raise AppError("Only a running job can be canceled. This job is not running.", code="job_not_running", status=409)
+
+
+def _print_jobs_action(
+    action: str,
+    result: dict[str, Any],
+    job: dict[str, Any],
+    json_out: bool,
+    app_names: dict[str, str] | None = None,
+) -> int:
+    if json_out:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    name = _job_name(job, app_names)
+    if action == "retry":
+        print(f"Retried {name} as job {result.get('job', {}).get('id') or ''}.")
+    else:
+        print(f"Cancel requested for {name}. MacRunner stops the job at the next safe point.")
+    return 0
+
+
+def _jobs_retry_via_server(server: dict[str, str], job_id: str, json_out: bool) -> int:
+    kind, job = _server_job(server, job_id)
+    _retry_job_guard(kind, job)
+    payload = _server_api(server, "POST", f"/api/install/jobs/{quote(job_id, safe='')}/retry", {}, timeout=30.0)
+    retried = payload.get("job")
+    retried = retried if isinstance(retried, dict) else {}
+    result = {"ok": True, "job": retried}
+    return _print_jobs_action("retry", result, retried if retried else job, json_out)
+
+
+def _jobs_retry_local(args: argparse.Namespace, json_out: bool) -> int:
+    context = _context()
+    try:
+        job_id = str(args.id)
+        kind, job = _local_job(context, job_id)
+        if kind is None or job is None:
+            raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+        _retry_job_guard(kind, job)
+        retried = context.install_jobs.retry(job_id)
+        retried = retried if isinstance(retried, dict) else {}
+        result = {"ok": True, "job": retried}
+        return _print_jobs_action("retry", result, retried if retried else job, json_out)
+    finally:
+        close = getattr(context, "close", None)
+        if callable(close):
+            close()
+
+
+def _jobs_cancel_via_server(server: dict[str, str], job_id: str, json_out: bool) -> int:
+    kind, job = _server_job(server, job_id)
+    _cancel_job_guard(job)
+    prefix = "/api/install/jobs" if kind == "install" else "/api/launch/jobs"
+    payload = _server_api(server, "POST", f"{prefix}/{quote(job_id, safe='')}/cancel", {}, timeout=30.0)
+    if not payload.get("canceled"):
+        raise AppError("This job is no longer running. It was not canceled.", code="job_not_running", status=409)
+    after = payload.get("job")
+    after = after if isinstance(after, dict) else job
+    result = {"ok": True, "canceled": True, "job": after}
+    app_names: dict[str, str] = {}
+    if not json_out and kind == "launch":
+        try:
+            app_names = {
+                str(app.get("id") or ""): str(app.get("name") or "")
+                for app in _server_apps(server)
+                if app.get("id")
+            }
+        except AppError:
+            app_names = {}
+    return _print_jobs_action("cancel", result, after, json_out, app_names)
+
+
+def _jobs_cancel_local(args: argparse.Namespace, json_out: bool) -> int:
+    context = _context()
+    try:
+        job_id = str(args.id)
+        kind, job = _local_job(context, job_id)
+        if kind is None or job is None:
+            raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+        _cancel_job_guard(job)
+        manager = context.install_jobs if kind == "install" else context.launch_jobs
+        if not manager.cancel(job_id):
+            raise AppError("This job is no longer running. It was not canceled.", code="job_not_running", status=409)
+        status = getattr(manager, "status", None)
+        after = status(job_id) if callable(status) else job
+        after = after if isinstance(after, dict) else job
+        result = {"ok": True, "canceled": True, "job": after}
+        app_names: dict[str, str] = {}
+        if not json_out and kind == "launch":
+            library = getattr(context, "library", None)
+            list_apps = getattr(library, "list_apps", None)
+            if callable(list_apps):
+                app_names = {
+                    str(app.get("id") or ""): str(app.get("name") or "")
+                    for app in list_apps()
+                    if isinstance(app, dict) and app.get("id")
+                }
+        return _print_jobs_action("cancel", result, after, json_out, app_names)
+    finally:
+        close = getattr(context, "close", None)
+        if callable(close):
+            close()
+
+
 def cmd_jobs(args: argparse.Namespace) -> int:
     action = getattr(args, "jobs_command", "")
     kind = str(getattr(args, "kind", "all") or "all")
     json_out = bool(getattr(args, "json", False))
     try:
+        if action == "cancel" and not getattr(args, "yes", False):
+            raise AppError("Use --yes to cancel a running saved job.", code="confirmation_required", status=400)
+        if action == "clear" and not getattr(args, "yes", False):
+            raise AppError("Use --yes to clear finished saved jobs.", code="confirmation_required", status=400)
         server = _live_server()
+        if action == "retry":
+            if server is not None:
+                return _jobs_retry_via_server(server, str(args.id), json_out)
+            return _jobs_retry_local(args, json_out)
+        if action == "cancel":
+            if server is not None:
+                return _jobs_cancel_via_server(server, str(args.id), json_out)
+            return _jobs_cancel_local(args, json_out)
         if action == "list":
             jobs: list[dict[str, Any]] = []
             app_names: dict[str, str] = {}
@@ -1663,8 +1834,6 @@ def cmd_jobs(args: argparse.Namespace) -> int:
                 if callable(close):
                     close()
         if action == "clear":
-            if not getattr(args, "yes", False):
-                raise AppError("Use --yes to clear finished saved jobs.", code="confirmation_required", status=400)
             if server is not None:
                 results: list[dict[str, Any]] = []
                 after_jobs: list[dict[str, Any]] = []
@@ -1706,7 +1875,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
                 close = getattr(context, "close", None)
                 if callable(close):
                     close()
-        raise AppError("Choose a jobs command: list or clear.", code="bad_request", status=400)
+        raise AppError("Choose a jobs command: list, clear, retry, or cancel.", code="bad_request", status=400)
     except AppError as exc:
         if json_out:
             print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, indent=2, ensure_ascii=False))
@@ -1716,8 +1885,8 @@ def cmd_jobs(args: argparse.Namespace) -> int:
 
 def cmd_completion(args: argparse.Namespace) -> int:
     shell = str(getattr(args, "shell", "") or "")
-    if shell not in ("bash", "zsh"):
-        raise AppError("Choose bash or zsh.", code="bad_request", status=400)
+    if shell not in ("bash", "zsh", "powershell"):
+        raise AppError("Choose bash, zsh, or powershell.", code="bad_request", status=400)
     print(completion_script(shell, sys.executable), end="")
     return 0
 
@@ -2821,7 +2990,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     jobs = sub.add_parser(
         "jobs",
-        help="List or clear saved install and launch jobs (uses the running server when it is up)",
+        help="List, clear, retry, or cancel saved install and launch jobs (uses the running server when it is up)",
         epilog=server_note,
     )
     jobs_sub = jobs.add_subparsers(dest="jobs_command", required=True)
@@ -2834,9 +3003,18 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_clear.add_argument("--yes", "-y", action="store_true", help="Confirm removal of finished saved jobs")
     jobs_clear.add_argument("--json", action="store_true", help="Print JSON")
     jobs_clear.set_defaults(func=cmd_jobs)
+    jobs_retry = jobs_sub.add_parser("retry", help="Retry a failed install job with its saved upload")
+    jobs_retry.add_argument("id", help="Job id from `macrunner jobs list`")
+    jobs_retry.add_argument("--json", action="store_true", help="Print JSON")
+    jobs_retry.set_defaults(func=cmd_jobs)
+    jobs_cancel = jobs_sub.add_parser("cancel", help="Cancel a running install or launch job")
+    jobs_cancel.add_argument("id", help="Job id from `macrunner jobs list`")
+    jobs_cancel.add_argument("--yes", "-y", action="store_true", help="Confirm canceling the running job")
+    jobs_cancel.add_argument("--json", action="store_true", help="Print JSON")
+    jobs_cancel.set_defaults(func=cmd_jobs)
 
-    completion = sub.add_parser("completion", help="Print a bash or zsh completion script")
-    completion.add_argument("shell", choices=("bash", "zsh"), help="Shell to print the completion script for")
+    completion = sub.add_parser("completion", help="Print a bash, zsh, or PowerShell completion script")
+    completion.add_argument("shell", choices=("bash", "zsh", "powershell"), help="Shell to print the completion script for")
     completion.set_defaults(func=cmd_completion)
 
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime (uses the running server when it is up)", epilog=server_note)
