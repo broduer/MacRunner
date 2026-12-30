@@ -77,6 +77,7 @@ class LaunchJobManager:
                     "phase": str(entry.get("phase") or status),
                     "progress": float(entry.get("progress") or 0.0),
                     "message": str(entry.get("message") or ""),
+                    "steps": list(entry.get("steps") or [])[:60] if isinstance(entry.get("steps"), list) else [],
                     "bytes_done": max(0, int(entry.get("bytes_done") or 0)),
                     "bytes_total": max(0, int(entry.get("bytes_total") or 0)),
                     "started_at": entry.get("started_at") or now_iso(),
@@ -142,6 +143,7 @@ class LaunchJobManager:
             "phase": job.get("phase", ""),
             "progress": float(job.get("progress") or 0.0),
             "message": job.get("message", ""),
+            "steps": list(job.get("steps") or []),
             "bytes_done": int(job.get("bytes_done") or 0),
             "bytes_total": int(job.get("bytes_total") or 0),
             "started_at": job.get("started_at"),
@@ -197,52 +199,117 @@ class LaunchJobManager:
         jobs.sort(key=lambda job: str(job.get("started_at") or ""), reverse=True)
         return jobs
 
-    def start(self, app_id: str) -> dict[str, Any]:
-        job_id = secrets.token_hex(8)
-        with self._lock:
-            if self._prune_locked():
-                self._save_locked()
-            for existing in self._jobs.values():
-                if existing.get("app_id") == app_id and existing.get("status") == "running":
-                    return self._public(existing)
-            job: dict[str, Any] = {
-                "id": job_id,
-                "app_id": app_id,
-                "status": "running",
-                "phase": "starting",
-                "progress": 0.02,
-                "message": "Starting the launch…",
-                "bytes_done": 0,
-                "bytes_total": 0,
-                "started_at": now_iso(),
-                "updated_at": now_iso(),
-                "finished_at": None,
-                "error": None,
-                "result": None,
-                "_finished_ts": None,
-                "_cancel_requested": False,
-            }
-            self._jobs[job_id] = job
-            cancel_event = threading.Event()
-            self._cancel_events[job_id] = cancel_event
+    def _new_job_locked(self, app_id: str, *, reject_running: bool) -> tuple[dict[str, Any], threading.Thread | None]:
+        if self._prune_locked():
             self._save_locked()
-            thread = threading.Thread(
-                target=self._run,
-                args=(job_id, app_id, cancel_event),
-                name=f"launch-{job_id}",
-                daemon=True,
-            )
-            self._threads[job_id] = thread
+        for existing in self._jobs.values():
+            if existing.get("app_id") == app_id and existing.get("status") == "running":
+                if reject_running:
+                    raise AppError(
+                        "This app is launching now. Wait for it to finish before you retry it.",
+                        code="job_running",
+                        status=409,
+                    )
+                return self._public(existing), None
+        job_id = secrets.token_hex(8)
+        job: dict[str, Any] = {
+            "id": job_id,
+            "app_id": app_id,
+            "status": "running",
+            "phase": "starting",
+            "progress": 0.02,
+            "message": "Starting the launch…",
+            "steps": [],
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "started_at": now_iso(),
+            "updated_at": now_iso(),
+            "finished_at": None,
+            "error": None,
+            "result": None,
+            "_finished_ts": None,
+            "_cancel_requested": False,
+        }
+        self._jobs[job_id] = job
+        cancel_event = threading.Event()
+        self._cancel_events[job_id] = cancel_event
+        self._save_locked()
+        thread = threading.Thread(
+            target=self._run,
+            args=(job_id, app_id, cancel_event),
+            name=f"launch-{job_id}",
+            daemon=True,
+        )
+        self._threads[job_id] = thread
+        return self._public(job), thread
+
+    def _start_thread(self, thread: threading.Thread | None, job: dict[str, Any]) -> None:
+        if thread is None:
+            return
         try:
             thread.start()
         except Exception:
+            job_id = str(job.get("id") or "")
             with self._lock:
                 self._jobs.pop(job_id, None)
                 self._threads.pop(job_id, None)
                 self._cancel_events.pop(job_id, None)
                 self._save_locked()
             raise
-        return self._public(job)
+
+    def start(self, app_id: str) -> dict[str, Any]:
+        with self._lock:
+            job, thread = self._new_job_locked(app_id, reject_running=False)
+        self._start_thread(thread, job)
+        return job
+
+    def _saved_app_exists(self, app_id: str) -> bool:
+        library = getattr(self.runtime, "library", None)
+        if library is None:
+            return True
+        record = None
+        getter = getattr(library, "get_app", None)
+        if callable(getter):
+            record = getter(app_id)
+        if record is None:
+            finder = getattr(library, "find_app", None)
+            if callable(finder):
+                record = finder(app_id)
+        return record is not None
+
+    def retry(self, job_id: str) -> dict[str, Any]:
+        """Start a new launch job for the saved app and its saved settings."""
+        with self._lock:
+            if self._prune_locked():
+                self._save_locked()
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise AppError(
+                    "This launch job was not found. It may have expired.",
+                    code="launch_job_not_found",
+                    status=404,
+                )
+            status = str(job.get("status") or "")
+            if status == "running":
+                raise AppError(
+                    "This launch is running now. Wait for it to finish before you retry it.",
+                    code="job_running",
+                    status=409,
+                )
+            if status not in ("error", "canceled"):
+                raise AppError(
+                    "Only a failed or canceled launch can be retried.",
+                    code="job_not_retryable",
+                    status=409,
+                )
+            app_id = str(job.get("app_id") or "")
+            if not app_id:
+                raise AppError("This launch job has no saved app.", code="job_not_retryable", status=409)
+            if not self._saved_app_exists(app_id):
+                raise AppError("The app is no longer in the library.", code="app_not_found", status=404)
+            retried, thread = self._new_job_locked(app_id, reject_running=True)
+        self._start_thread(thread, retried)
+        return retried
 
     def cancel(self, job_id: str) -> bool:
         with self._lock:
@@ -305,6 +372,11 @@ class LaunchJobManager:
             job["phase"] = phase
             if message and not job.get("_cancel_requested"):
                 job["message"] = message[:300]
+                steps = job.setdefault("steps", [])
+                if not steps or steps[-1] != job["message"]:
+                    steps.append(job["message"])
+                    if len(steps) > 60:
+                        del steps[:-60]
             job["bytes_done"] = done
             job["bytes_total"] = total
             job["progress"] = max(float(job.get("progress") or 0.0), min(0.99, max(0.0, progress)))

@@ -1049,6 +1049,21 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     payload["message"] = "This launch job is not running."
                 self._send_json(200, payload)
                 return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/retry", path)
+            if match:
+                job = app.launch_jobs.retry(match.group(1))
+                self._send_json(202, {"ok": True, "job": job})
+                return
+            if path == "/api/install/queue/prune":
+                body = self._read_optional_json()
+                if not isinstance(body, dict):
+                    raise AppError("Use a JSON object for the prune request.", code="bad_request")
+                finished = body.get("finished", True)
+                if finished is not True:
+                    raise AppError("finished must be true.", code="bad_request")
+                payload = app.install_queue.prune_finished()
+                self._send_json(200, {"ok": True, **payload})
+                return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/cancel", path)
             if match:
                 canceled = app.install_queue.cancel(match.group(1))

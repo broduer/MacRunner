@@ -34,8 +34,8 @@ COMMANDS = (
 
 SUBCOMMANDS = {
     "completion": ("bash", "zsh", "powershell"),
-    "jobs": ("list", "clear", "retry", "cancel"),
-    "queue": ("list", "add", "retry", "cancel", "remove", "pause", "move"),
+    "jobs": ("list", "show", "clear", "retry", "cancel"),
+    "queue": ("list", "add", "retry", "cancel", "remove", "prune", "pause", "move"),
     "runtime": ("test", "status", "ssh-key"),
     "vm": (
         "start",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import time
 import zipfile
@@ -14,7 +15,7 @@ from urllib.parse import quote, quote_plus
 from . import __version__
 from .clipboard import empty_clipboard_status
 from .qemu import OSK_RE
-from .util import now_iso
+from .util import default_data_dir, now_iso
 
 BUNDLE_PREFIX = "macrunner-support"
 RECENT_INSTALL_LOG_LIMIT = 10
@@ -25,6 +26,249 @@ PRIVATE_KEY_RE = re.compile(
     re.DOTALL,
 )
 URL_KEY_RE = re.compile(r"(?i)([?&]key=)[^&\s\"'<>]+")
+URL_SENSITIVE_RE = re.compile(
+    r"(?i)([?&](?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|key|password|passwd|secret|client[_-]?secret|authorization)=)[^&\s\"'<>]+"
+)
+AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+BEARER_RE = re.compile(r"(?i)\b(bearer)\s+(?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9._~+/=-]{4,})")
+BASIC_RE = re.compile(
+    r"(?i)\b(basic)\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9+/=]|[a-z][A-Z]|[A-Z][a-z]+[A-Z]))(?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9._~+/=-]{6,})"
+)
+SENSITIVE_ASSIGN_RE = re.compile(
+    r"(?i)\b(?P<key>(?:[A-Za-z0-9]+[_-])*(?:access[_-]?key|api[_-]?key|apikey|private[_-]?key|session[_-]?id|"
+    r"refresh[_-]?token|access[_-]?token|id[_-]?token|client[_-]?secret|authorization|password|passwd|secret|token|key|osk|pass|pwd|credential))"
+    r"(?P<sep>\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+SENSITIVE_KEY_WORDS = {
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "password",
+    "passwd",
+    "secret",
+    "clientsecret",
+    "authorization",
+    "key",
+    "apikey",
+    "accesskey",
+    "osk",
+    "pass",
+    "pwd",
+    "credential",
+    "credentials",
+    "cookie",
+}
+ENV_SECRET_WORDS = {
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "SECRETS",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "COOKIE",
+    "PASS",
+    "PWD",
+    "OSK",
+    "AUTH",
+}
+REDACTED_LOCAL_PATH = "[local path]"
+PATH_START_RE = re.compile(r"(?<![A-Za-z0-9_:/])(?:[A-Za-z]:[\\/]|\\\\|/)")
+PATH_EXT_RE = re.compile(r"(?i)^[^\s/\\]+\.[A-Za-z0-9]{1,10}$")
+_PATH_STOP_CHARS = "\"'<>|\r\n"
+
+
+def _mask_assignment(match: re.Match[str]) -> str:
+    return f"{match.group('key')}{match.group('sep')}***"
+
+
+def _redact_auth_and_assignments(text: str) -> str:
+    result = AUTH_HEADER_RE.sub(r"\1***", text)
+    result = BEARER_RE.sub(r"\1 ***", result)
+    result = BASIC_RE.sub(r"\1 ***", result)
+    return SENSITIVE_ASSIGN_RE.sub(_mask_assignment, result)
+
+
+def is_sensitive_key(key: Any) -> bool:
+    """Return True when a job field name likely holds a secret."""
+    text = str(key or "")
+    if not text:
+        return False
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", normalized.lower()) if part]
+    if any(part in SENSITIVE_KEY_WORDS for part in parts):
+        return True
+    return "session" in parts and "id" in parts
+
+
+def _env_name_is_sensitive(name: Any) -> bool:
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", str(name or "").upper()) if part]
+    if any(part in ENV_SECRET_WORDS for part in parts):
+        return True
+    pairs = set(zip(parts, parts[1:]))
+    if pairs & {("API", "KEY"), ("ACCESS", "KEY"), ("PRIVATE", "KEY"), ("AUTH", "KEY")}:
+        return True
+    return bool(parts and parts[-1] == "KEY" and not any(part in {"PUBLIC", "SORT", "MAP", "PRIMARY", "FOREIGN"} for part in parts))
+
+
+def env_secret_values() -> tuple[str, ...]:
+    """Collect sensitive environment values for job output redaction."""
+    values = [
+        value
+        for name, value in os.environ.items()
+        if _env_name_is_sensitive(name) and isinstance(value, str) and len(value) >= 4
+    ]
+    unique: list[str] = []
+    seen: set[str] = set()
+    for value in sorted(values, key=len, reverse=True):
+        if value not in seen:
+            seen.add(value)
+            unique.append(value)
+    return tuple(unique)
+
+
+def _is_absolute_path(value: str) -> bool:
+    return bool(
+        value.startswith("/")
+        or value.startswith("\\\\")
+        or re.match(r"^[A-Za-z]:[\\/]", value)
+    )
+
+
+def _path_roots() -> list[str]:
+    candidates: list[Any] = []
+    for candidate in (default_data_dir(), Path.home(), Path.cwd()):
+        try:
+            candidates.append(candidate)
+        except Exception:
+            continue
+    for value in os.environ.values():
+        if not isinstance(value, str):
+            continue
+        raw = value.strip()
+        if len(raw) > 1 and "\n" not in raw and "\r" not in raw and _is_absolute_path(raw):
+            candidates.append(raw)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            raw = str(candidate)
+        except Exception:
+            continue
+        if len(raw) <= 1 or raw in ("/", "\\"):
+            continue
+        if not re.fullmatch(r"[A-Za-z]:[\\/]", raw):
+            stripped = raw.rstrip("/\\")
+            raw = stripped if len(stripped) > 1 else raw
+        variants = {raw}
+        if "\\" in raw:
+            variants.add(raw.replace("\\", "/"))
+        if "/" in raw:
+            variants.add(raw.replace("/", "\\"))
+        for variant in variants:
+            if len(variant) > 1 and variant not in seen:
+                seen.add(variant)
+                roots.append(variant)
+    return sorted(roots, key=len, reverse=True)
+
+
+def _continues_path(accumulated: str, token: str) -> bool:
+    if not token:
+        return False
+    if accumulated.endswith(("/", "\\")):
+        return True
+    if "/" in token or "\\" in token:
+        return True
+    return bool(PATH_EXT_RE.match(token))
+
+
+def redact_local_paths(text: Any) -> str:
+    """Replace absolute local paths, including paths with spaces, with [local path]."""
+    result = str(text or "")
+    for root in _path_roots():
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9_])"
+            + re.escape(root)
+            + r"(?:[\\/][^\s\"'<>|,;]*)?(?![A-Za-z0-9_])"
+        )
+        result = pattern.sub(REDACTED_LOCAL_PATH, result)
+    out: list[str] = []
+    pos = 0
+    n = len(result)
+    while pos < n:
+        match = PATH_START_RE.search(result, pos)
+        if match is None:
+            out.append(result[pos:])
+            break
+        start = match.start()
+        end = start
+        while end < n and result[end] not in " \t" and result[end] not in _PATH_STOP_CHARS:
+            end += 1
+        first = result[start:end]
+        if first in ("/", "\\", "\\\\", "//"):
+            out.append(result[pos:end])
+            pos = end
+            continue
+        accumulated = first
+        while end < n and result[end] in " \t":
+            token_start = end
+            while token_start < n and result[token_start] in " \t":
+                token_start += 1
+            if token_start >= n or result[token_start] in _PATH_STOP_CHARS:
+                break
+            token_end = token_start
+            while token_end < n and result[token_end] not in " \t" and result[token_end] not in _PATH_STOP_CHARS:
+                token_end += 1
+            token = result[token_start:token_end]
+            if not _continues_path(accumulated, token.rstrip(".,;:")):
+                break
+            accumulated += " " + token
+            end = token_end
+        out.append(result[pos:start])
+        out.append(REDACTED_LOCAL_PATH)
+        span_end = end
+        while span_end > start and result[span_end - 1] in ",;":
+            span_end -= 1
+        if span_end < end:
+            out.append(result[span_end:end])
+        pos = end
+    return "".join(out)
+
+
+def redact_job_text(
+    text: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+) -> str:
+    """Redact an arbitrary job text field, including local absolute paths."""
+    return redact_local_paths(redact_text(text, config=config, extra_secrets=extra_secrets))
+
+
+def redact_job_value(
+    value: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+) -> Any:
+    """Redact a job value recursively, masking secrets by field name and content."""
+    if isinstance(value, dict):
+        return {
+            str(key): (
+                "***"
+                if is_sensitive_key(key)
+                else redact_job_value(item, config=config, extra_secrets=extra_secrets)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_job_value(item, config=config, extra_secrets=extra_secrets) for item in value]
+    if isinstance(value, str):
+        return redact_job_text(value, config=config, extra_secrets=extra_secrets)
+    return value
 
 
 def _secret_values(config: dict[str, Any] | None, extra_secrets: Iterable[Any]) -> list[str]:
@@ -65,6 +309,8 @@ def redact_text(
     result = PRIVATE_KEY_RE.sub("[private key hidden]", result)
     result = OSK_RE.sub(r"\1***", result)
     result = URL_KEY_RE.sub(r"\1***", result)
+    result = URL_SENSITIVE_RE.sub(r"\1***", result)
+    result = _redact_auth_and_assignments(result)
     variants: list[str] = []
     seen_variants: set[str] = set()
     for secret in _secret_values(config, extra_secrets):

@@ -234,6 +234,22 @@ class InstallQueueManager:
             self._persist_locked()
             return self._public(item)
 
+    def prune_finished(self) -> dict[str, Any]:
+        """Remove done, failed, and canceled items. Waiting and running items stay."""
+        finished_statuses = ("done", "failed", "canceled")
+        with self._lock:
+            removed_ids = [
+                str(item.get("id") or "")
+                for item in self._items
+                if item.get("status") in finished_statuses
+            ]
+            if removed_ids:
+                self._items = [
+                    item for item in self._items if item.get("status") not in finished_statuses
+                ]
+                self._persist_locked()
+            return {"removed": len(removed_ids), "removed_ids": removed_ids, **self.snapshot()}
+
     def cancel(self, item_id: str) -> bool:
         """Ask the running queue item to stop. Returns True when a stop request was sent."""
         with self._lock:

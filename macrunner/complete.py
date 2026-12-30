@@ -49,6 +49,7 @@ COMMAND_OPTIONS = {
     ("vm", "backup", "remove"): ("--json", "--help"),
     ("completion",): ("--help",),
     ("jobs", "list"): ("--kind", "--json", "--help"),
+    ("jobs", "show"): ("--json", "--help"),
     ("jobs", "clear"): ("--kind", "--yes", "-y", "--json", "--help"),
     ("jobs", "retry"): ("--json", "--help"),
     ("jobs", "cancel"): ("--yes", "-y", "--json", "--help"),
@@ -57,6 +58,7 @@ COMMAND_OPTIONS = {
     ("queue", "retry"): ("--json", "--help"),
     ("queue", "cancel"): ("--json", "--help"),
     ("queue", "remove"): ("--yes", "-y", "--json", "--help"),
+    ("queue", "prune"): ("--finished", "--yes", "-y", "--json", "--help"),
     ("queue", "pause"): ("--off", "--resume", "--json", "--help"),
     ("queue", "move"): ("--json", "--help"),
 }
@@ -145,6 +147,14 @@ def app_names() -> list[str]:
 def job_ids(action: str) -> list[str]:
     """Return saved job ids that the given jobs action can use."""
     install_jobs = _records("install_jobs.json", "jobs")
+    launch_jobs = _records("launch_jobs.json", "jobs")
+    if action == "show":
+        ids = {
+            str(job.get("id") or "").strip()
+            for job in install_jobs + launch_jobs
+            if str(job.get("id") or "").strip()
+        }
+        return sorted(ids)
     if action == "retry":
         ids: set[str] = set()
         for job in install_jobs:
@@ -160,9 +170,15 @@ def job_ids(action: str) -> list[str]:
             job_id = str(job.get("id") or "").strip()
             if job_id:
                 ids.add(job_id)
+        for job in launch_jobs:
+            if str(job.get("status") or "") not in ("error", "canceled"):
+                continue
+            job_id = str(job.get("id") or "").strip()
+            if job_id:
+                ids.add(job_id)
         return sorted(ids)
     ids = set()
-    for job in install_jobs + _records("launch_jobs.json", "jobs"):
+    for job in install_jobs + launch_jobs:
         if str(job.get("status") or "") != "running":
             continue
         job_id = str(job.get("id") or "").strip()
@@ -252,7 +268,7 @@ def complete(words: list[str], cword: int) -> list[str]:
             return _matching(SUBCOMMANDS[command], current)
         sub = positionals[1]
         if len(positionals) == 2:
-            if command == "jobs" and sub in ("retry", "cancel"):
+            if command == "jobs" and sub in ("show", "retry", "cancel"):
                 return _matching(job_ids(sub), current)
             if command == "queue" and sub in QUEUE_ID_STATUSES:
                 return _matching(queue_ids(sub), current)

@@ -19,6 +19,7 @@ from urllib.parse import quote, urlencode
 from . import APP_NAME, __version__, startup
 from .commands import COMMANDS
 from .complete import completion_script
+from .config import ConfigStore
 from .library import match_app_record
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
@@ -32,6 +33,7 @@ from .server import (
     make_server,
 )
 from .sshkey import ensure_ssh_key
+from .support import env_secret_values, redact_job_value
 from .tray import TrayController, create_tray, tray_icon_path, tray_supported
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, default_data_dir, format_bytes, now_iso, read_json
@@ -1657,22 +1659,202 @@ def _local_job(context: Any, job_id: str) -> tuple[str | None, dict[str, Any] | 
     return None, None
 
 
+def _redaction_material(
+    server: dict[str, str] | None = None,
+    context: Any = None,
+) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+    """Collect saved config and environment secrets for jobs show redaction."""
+    config: dict[str, Any] | None = None
+    store = getattr(context, "config_store", None) if context is not None else None
+    if store is None or not callable(getattr(store, "load", None)):
+        store = ConfigStore(default_data_dir())
+    try:
+        loaded = store.load()
+        config = loaded if isinstance(loaded, dict) else None
+    except Exception:
+        config = None
+    if config is None:
+        raw = read_json(default_data_dir() / "config.json", None)
+        if isinstance(raw, dict):
+            config = raw
+    secrets: list[str] = list(env_secret_values())
+    if isinstance(server, dict):
+        key = server.get("access_key")
+        if isinstance(key, str) and key:
+            secrets.append(key)
+    state = read_json(default_data_dir() / "server_state.json", None)
+    if isinstance(state, dict):
+        key = state.get("access_key")
+        if isinstance(key, str) and key:
+            secrets.append(key)
+    unique: list[str] = []
+    seen: set[str] = set()
+    for value in sorted(secrets, key=len, reverse=True):
+        if value and value not in seen:
+            seen.add(value)
+            unique.append(value)
+    return config, tuple(unique)
+
+
+def _job_show_view(
+    job: dict[str, Any],
+    kind: str,
+    *,
+    config: dict[str, Any] | None,
+    extra_secrets: tuple[str, ...],
+) -> dict[str, Any]:
+    clean = redact_job_value(job, config=config, extra_secrets=extra_secrets)
+    if not isinstance(clean, dict):
+        clean = {}
+    clean["kind"] = str(clean.get("kind") or kind or "")
+    steps_raw = clean.get("steps")
+    steps = [str(item) for item in steps_raw if str(item)] if isinstance(steps_raw, list) else []
+    if not steps and clean.get("message"):
+        steps = [str(clean["message"])]
+    clean["steps"] = steps
+    if clean["kind"] == "install":
+        app = clean.get("app")
+        warnings = clean.get("warnings") if isinstance(clean.get("warnings"), list) else []
+        result = clean.get("result")
+        if not isinstance(result, dict):
+            result = {"app": app, "warnings": warnings} if (app is not None or warnings) else None
+        clean["result"] = result
+    else:
+        clean.setdefault("result", None)
+    clean.setdefault("error", None)
+    log_id = str(clean.get("log_id") or "").strip()
+    if clean["kind"] == "install" and log_id and log_id != "***":
+        quoted = quote(log_id, safe="")
+        clean["log_export"] = {
+            "log_id": log_id,
+            "url": f"/api/install/logs/{quoted}/export",
+            "command": f"macrunner logs --export {log_id} -o install.log",
+        }
+    else:
+        clean["log_export"] = None
+    return clean
+
+
+def _print_job_show(job: dict[str, Any], json_out: bool, app_names: dict[str, str] | None = None) -> int:
+    if json_out:
+        print(json.dumps({"ok": True, "job": job}, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Job {job.get('id') or ''}")
+    print(f"  Kind: {job.get('kind') or ''}")
+    print(f"  Name: {_job_name(job, app_names)}")
+    print(f"  Status: {job.get('status') or ''}")
+    print(f"  Phase: {job.get('phase') or ''}")
+    for label, key in (("Started", "started_at"), ("Finished", "finished_at"), ("Updated", "updated_at")):
+        value = job.get(key)
+        if value:
+            print(f"  {label}: {value}")
+    try:
+        progress = float(job.get("progress"))
+    except (TypeError, ValueError):
+        progress = None
+    if progress is not None:
+        print(f"  Progress: {int(round(max(0.0, min(1.0, progress)) * 100))}%")
+    if job.get("message"):
+        print(f"  Message: {job.get('message')}")
+    print("  Steps:")
+    steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+    if steps:
+        for index, step in enumerate(steps, 1):
+            print(f"    {index}. {step}")
+    else:
+        print("    None")
+    print("  Result:")
+    result = job.get("result")
+    if result is None:
+        print("    None")
+    else:
+        for line in json.dumps(result, indent=2, ensure_ascii=False).splitlines():
+            print(f"    {line}")
+    print("  Error:")
+    error = job.get("error")
+    if not error:
+        print("    None")
+    else:
+        for line in json.dumps(error, indent=2, ensure_ascii=False).splitlines():
+            print(f"    {line}")
+    export = job.get("log_export")
+    if isinstance(export, dict) and export.get("command"):
+        print(f"  Log export: {export.get('command')}")
+        if export.get("url"):
+            print(f"  Log export URL: {export.get('url')}")
+    else:
+        print("  Log export: none")
+    return 0
+
+
+def _jobs_show_via_server(server: dict[str, str], job_id: str, json_out: bool) -> int:
+    kind, job = _server_job(server, job_id)
+    job = dict(job)
+    job.setdefault("kind", kind)
+    config, secrets = _redaction_material(server=server)
+    safe = _job_show_view(job, kind, config=config, extra_secrets=secrets)
+    app_names: dict[str, str] = {}
+    if not json_out and kind == "launch":
+        try:
+            app_names = {
+                str(app.get("id") or ""): str(app.get("name") or "")
+                for app in _server_apps(server)
+                if app.get("id")
+            }
+        except AppError:
+            app_names = {}
+    return _print_job_show(safe, json_out, app_names)
+
+
+def _jobs_show_local(args: argparse.Namespace, json_out: bool) -> int:
+    context = _context()
+    try:
+        job_id = str(args.id)
+        kind, job = _local_job(context, job_id)
+        if kind is None or job is None:
+            raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+        job = dict(job)
+        job.setdefault("kind", kind)
+        config, secrets = _redaction_material(context=context)
+        safe = _job_show_view(job, kind, config=config, extra_secrets=secrets)
+        app_names: dict[str, str] = {}
+        if not json_out and kind == "launch":
+            library = getattr(context, "library", None)
+            list_apps = getattr(library, "list_apps", None)
+            if callable(list_apps):
+                app_names = {
+                    str(app.get("id") or ""): str(app.get("name") or "")
+                    for app in list_apps()
+                    if isinstance(app, dict) and app.get("id")
+                }
+        return _print_job_show(safe, json_out, app_names)
+    finally:
+        close = getattr(context, "close", None)
+        if callable(close):
+            close()
+
+
 def _retry_job_guard(kind: str, job: dict[str, Any]) -> None:
-    if kind != "install":
-        raise AppError(
-            "Only install jobs can be retried. Use `macrunner launch <app>` to try a launch again.",
-            code="job_not_retryable",
-            status=409,
-        )
     status = str(job.get("status") or "")
     if status == "running":
+        noun = "install" if kind == "install" else "launch"
         raise AppError(
-            "This install is running now. Wait for it to finish before you retry it.",
+            f"This {noun} is running now. Wait for it to finish before you retry it.",
             code="job_running",
             status=409,
         )
-    if status != "error":
-        raise AppError("Only a failed install can be retried.", code="job_not_retryable", status=409)
+    if kind == "install":
+        if status != "error":
+            raise AppError("Only a failed install can be retried.", code="job_not_retryable", status=409)
+    elif kind == "launch":
+        if status not in ("error", "canceled"):
+            raise AppError(
+                "Only a failed or canceled launch can be retried.",
+                code="job_not_retryable",
+                status=409,
+            )
+    else:
+        raise AppError("Only install and launch jobs can be retried.", code="job_not_retryable", status=409)
 
 
 def _cancel_job_guard(job: dict[str, Any]) -> None:
@@ -1701,7 +1883,8 @@ def _print_jobs_action(
 def _jobs_retry_via_server(server: dict[str, str], job_id: str, json_out: bool) -> int:
     kind, job = _server_job(server, job_id)
     _retry_job_guard(kind, job)
-    payload = _server_api(server, "POST", f"/api/install/jobs/{quote(job_id, safe='')}/retry", {}, timeout=30.0)
+    prefix = "/api/install/jobs" if kind == "install" else "/api/launch/jobs"
+    payload = _server_api(server, "POST", f"{prefix}/{quote(job_id, safe='')}/retry", {}, timeout=30.0)
     retried = payload.get("job")
     retried = retried if isinstance(retried, dict) else {}
     result = {"ok": True, "job": retried}
@@ -1716,7 +1899,8 @@ def _jobs_retry_local(args: argparse.Namespace, json_out: bool) -> int:
         if kind is None or job is None:
             raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
         _retry_job_guard(kind, job)
-        retried = context.install_jobs.retry(job_id)
+        manager = context.install_jobs if kind == "install" else context.launch_jobs
+        retried = manager.retry(job_id)
         retried = retried if isinstance(retried, dict) else {}
         result = {"ok": True, "job": retried}
         return _print_jobs_action("retry", result, retried if retried else job, json_out)
@@ -1791,6 +1975,10 @@ def cmd_jobs(args: argparse.Namespace) -> int:
         if action == "clear" and not getattr(args, "yes", False):
             raise AppError("Use --yes to clear finished saved jobs.", code="confirmation_required", status=400)
         server = _live_server()
+        if action == "show":
+            if server is not None:
+                return _jobs_show_via_server(server, str(args.id), json_out)
+            return _jobs_show_local(args, json_out)
         if action == "retry":
             if server is not None:
                 return _jobs_retry_via_server(server, str(args.id), json_out)
@@ -1875,7 +2063,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
                 close = getattr(context, "close", None)
                 if callable(close):
                     close()
-        raise AppError("Choose a jobs command: list, clear, retry, or cancel.", code="bad_request", status=400)
+        raise AppError("Choose a jobs command: list, show, clear, retry, or cancel.", code="bad_request", status=400)
     except AppError as exc:
         if json_out:
             print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, indent=2, ensure_ascii=False))
@@ -1895,17 +2083,53 @@ def cmd_queue(args: argparse.Namespace) -> int:
     action = getattr(args, "queue_command", "")
     json_out = bool(getattr(args, "json", False))
     try:
-        server = _live_server()
-        if action == "remove":
+        if action == "remove" and not getattr(args, "yes", False):
+            raise AppError(
+                "Use --yes to remove a queue item from the Mac install queue.",
+                code="confirmation_required",
+                status=400,
+            )
+        if action == "prune":
             if not getattr(args, "yes", False):
                 raise AppError(
-                    "Use --yes to remove a queue item from the Mac install queue.",
+                    "Use --yes to prune finished queue items from the Mac install queue.",
                     code="confirmation_required",
                     status=400,
                 )
+            if not getattr(args, "finished", False):
+                raise AppError(
+                    "Use --finished to prune done, failed, and canceled queue items.",
+                    code="bad_request",
+                    status=400,
+                )
+        server = _live_server()
+        if action == "remove":
             if server is not None:
                 return _queue_remove_via_server(server, args, json_out)
             return _queue_remove_local(args, json_out)
+        if action == "prune":
+            if server is not None:
+                payload = {
+                    "ok": True,
+                    **_server_api(server, "POST", "/api/install/queue/prune", {"finished": True}, timeout=30.0),
+                }
+            else:
+                context = _context()
+                try:
+                    payload = {"ok": True, **context.install_queue.prune_finished()}
+                finally:
+                    close = getattr(context, "close", None)
+                    if callable(close):
+                        close()
+            if json_out:
+                _print_queue_json(payload)
+                return 0
+            removed = int(payload.get("removed") or 0)
+            print(
+                f"Removed {removed} finished queue item{'' if removed == 1 else 's'} "
+                "from the Mac install queue."
+            )
+            return 0
         if server is None:
             raise AppError(
                 "MacRunner is not running. Start MacRunner, then run the queue command.",
@@ -2034,7 +2258,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 print(f"{name} is already at the {edge} of the waiting queue.")
             return 0
         raise AppError(
-            "Choose a queue command: list, add, retry, cancel, remove, pause, or move.",
+            "Choose a queue command: list, add, retry, cancel, remove, prune, pause, or move.",
             code="bad_request",
             status=400,
         )
@@ -2847,7 +3071,7 @@ def build_parser() -> argparse.ArgumentParser:
             "When MacRunner is running, install, logs, list, launch, quit, remove, preflight, doctor, "
             "diagnostics, support-bundle, runtime, vm, send, receive, jobs, cleanup, mac-apps, and return-app "
             "use the running server. The jobs and VM commands also work from the local data folder. "
-            "Queue commands except `queue remove` need a running server."
+            "Queue commands except `queue remove` and `queue prune` need a running server."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2978,6 +3202,11 @@ def build_parser() -> argparse.ArgumentParser:
     queue_remove.add_argument("--yes", "-y", action="store_true", help="Confirm removal of the waiting queue item")
     queue_remove.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
     queue_remove.set_defaults(func=cmd_queue)
+    queue_prune = queue_sub.add_parser("prune", help="Remove done, failed, and canceled items from the Mac install queue")
+    queue_prune.add_argument("--finished", action="store_true", help="Remove done, failed, and canceled queue items; waiting and running items stay")
+    queue_prune.add_argument("--yes", "-y", action="store_true", help="Confirm removal of finished queue items")
+    queue_prune.add_argument("--json", action="store_true", help="Print the removed count and queue as JSON")
+    queue_prune.set_defaults(func=cmd_queue)
     queue_pause = queue_sub.add_parser("pause", help="Pause new installs from starting, or resume with --off")
     queue_pause.add_argument("--off", "--resume", dest="off", action="store_true", help="Resume the queue instead of pausing it")
     queue_pause.add_argument("--json", action="store_true", help="Print the queue as JSON")
@@ -2990,10 +3219,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     jobs = sub.add_parser(
         "jobs",
-        help="List, clear, retry, or cancel saved install and launch jobs (uses the running server when it is up)",
+        help="List, show, clear, retry, or cancel saved install and launch jobs (uses the running server when it is up)",
         epilog=server_note,
     )
     jobs_sub = jobs.add_subparsers(dest="jobs_command", required=True)
+    jobs_show = jobs_sub.add_parser("show", help="Show one saved job with steps, result, error, and log export")
+    jobs_show.add_argument("id", help="Job id from `macrunner jobs list`")
+    jobs_show.add_argument("--json", action="store_true", help="Print redacted JSON")
+    jobs_show.set_defaults(func=cmd_jobs)
     jobs_list = jobs_sub.add_parser("list", help="List saved install and launch jobs")
     jobs_list.add_argument("--kind", choices=("all", "install", "launch"), default="all", help="Show all jobs, only install jobs, or only launch jobs")
     jobs_list.add_argument("--json", action="store_true", help="Print JSON")
@@ -3003,7 +3236,7 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_clear.add_argument("--yes", "-y", action="store_true", help="Confirm removal of finished saved jobs")
     jobs_clear.add_argument("--json", action="store_true", help="Print JSON")
     jobs_clear.set_defaults(func=cmd_jobs)
-    jobs_retry = jobs_sub.add_parser("retry", help="Retry a failed install job with its saved upload")
+    jobs_retry = jobs_sub.add_parser("retry", help="Retry a failed install job or a failed or canceled launch job")
     jobs_retry.add_argument("id", help="Job id from `macrunner jobs list`")
     jobs_retry.add_argument("--json", action="store_true", help="Print JSON")
     jobs_retry.set_defaults(func=cmd_jobs)
