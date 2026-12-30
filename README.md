@@ -262,7 +262,7 @@ If the vendor offers a ZIP or `.app` build, use that instead; it installs in one
 Every install attempt is saved as a plain-text log under `<data folder>/logs/installs/`. MacRunner keeps the newest 100 logs and limits each log to 512 KB; a cut log ends with a truncation note. A log records the source name, steps, final status, app name, and error code or message. It does not contain uploaded file contents, passwords, or SSH keys.
 
 - In the **Install an app** dialog, **Saved install logs** lists recent attempts. Click **Export install log** to download one, or use the link on a failed job.
-- `macrunner logs [--limit N] [--json]` lists saved logs.
+- `macrunner logs [--limit N] [--json]` lists saved logs. When MacRunner is running, `macrunner logs` reads the logs from the running server.
 - `macrunner logs --export <id|latest> [-o FILE|-]` exports one log. Without `-o`, it writes `<filename>` in the current folder; `-o -` prints it.
 - The API also serves `GET /api/install/logs`, `GET /api/install/logs/<id>`, and `GET /api/install/logs/<id>/export`.
 
@@ -306,6 +306,8 @@ python -m macrunner queue cancel <item-id> [--json]
 python -m macrunner queue pause [--off|--resume] [--json]
 python -m macrunner queue move <item-id> up|down [--json]
 ```
+
+When MacRunner is running (`macrunner serve`, the tray, or the installed app), these commands send their work to the running server: `install`, `logs`, `list`, `launch`, `quit`, `remove`, `preflight`, `doctor`, `diagnostics`, `support-bundle`, `runtime`, `vm`, `send`, `receive`, `cleanup`, `mac-apps`, and `return-app`. Installs and launches become server jobs, so they appear in the web UI **Saved job history** and use the same install and launch state. `macrunner install` uploads the file or `.app` folder to the server with a renewable upload lease, releases the lease before install starts, then follows the install job and prints its steps. A `.pkg`-only DMG error keeps the upload session, so you can continue with the web UI guide. `macrunner preflight` saves the same report and updates the tray badge. The `vm` commands use the server's VM setup, backup, disk, and QEMU state, so progress and status match the web UI. When MacRunner is not running, these commands use the data folder directly. Queue commands always need a running server. `macrunner verify-windows` runs directly; local `vm` commands share the VM operation lock with the server. `macrunner send` uploads the file to the server with a renewable upload lease, then lets the server send it to the Mac through SSH. `macrunner receive` asks the server to download the file from the Mac, then receives the bytes from the server.
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:
 

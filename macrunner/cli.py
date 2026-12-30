@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -13,9 +14,10 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from . import APP_NAME, __version__, startup
+from .library import match_app_record
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
 from .server import (
@@ -93,6 +95,12 @@ def _check_existing_server(port: int, access_key: str | None = None, base_url: s
         with opener.open(request, timeout=1.2) as response:
             data = json.loads(response.read().decode("utf-8"))
         return bool(data.get("ok") and data.get("name") == "MacRunner")
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return False
     except (OSError, ValueError, urllib.error.URLError):
         return False
 
@@ -335,36 +343,554 @@ def _context() -> AppContext:
     return AppContext()
 
 
+def _live_server() -> dict[str, str] | None:
+    """Return the base URL and access key of the running MacRunner server, if any."""
+    state = read_json(default_data_dir() / "server_state.json", None)
+    if not isinstance(state, dict):
+        return None
+    port = state.get("port")
+    pid = state.get("pid")
+    if not isinstance(port, int) or not isinstance(pid, int) or not _is_pid_alive(pid):
+        return None
+    base = str(state.get("url") or _base_browser_url("127.0.0.1", port)).rstrip("/") + "/"
+    access_key = _state_access_key(state)
+    if not _check_existing_server(port, access_key, base):
+        return None
+    return {"base": base, "access_key": access_key or ""}
+
+
+def _server_http_error(exc: urllib.error.HTTPError) -> AppError:
+    try:
+        raw = exc.read()
+    except OSError:
+        raw = b""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    error = error if isinstance(error, dict) else {}
+    message = str(error.get("message") or f"MacRunner returned HTTP {exc.code}.")
+    code = str(error.get("code") or "server_error")
+    detail = str(error.get("detail") or "")
+    data_field = error.get("data")
+    data_dict = dict(data_field) if isinstance(data_field, dict) else {}
+    wrapped = AppError(message, code=code, status=int(exc.code), detail=detail, data=data_dict)
+    log_id = str(error.get("log_id") or data_dict.get("log_id") or "")
+    if log_id:
+        wrapped.log_id = log_id  # type: ignore[attr-defined]
+    return wrapped
+
+
+def _server_open(
+    server: dict[str, str],
+    method: str,
+    path: str,
+    *,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[bytes, dict[str, str]]:
+    url = server["base"] + path.lstrip("/")
+    request_headers: dict[str, str] = {"Accept": "application/json"}
+    if server["access_key"]:
+        request_headers[ACCESS_KEY_HEADER] = server["access_key"]
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            body = response.read()
+            return body, {key.lower(): value for key, value in response.headers.items()}
+    except urllib.error.HTTPError as exc:
+        raise _server_http_error(exc) from None
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise AppError(f"MacRunner did not answer: {reason}", code="server_unreachable", status=503) from None
+
+
+def _server_api(
+    server: dict[str, str],
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else None
+    raw, _headers = _server_open(server, method, path, data=data, headers=headers, timeout=timeout)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise AppError("MacRunner returned an unexpected answer.", code="server_error", status=502) from None
+    if not isinstance(payload, dict):
+        raise AppError("MacRunner returned an unexpected answer.", code="server_error", status=502)
+    return payload
+
+
+def _match_app_record(apps: list[Any], identifier: str) -> dict[str, Any] | None:
+    return match_app_record([record for record in apps if isinstance(record, dict)], identifier)
+
+
+def _server_apps(server: dict[str, str]) -> list[dict[str, Any]]:
+    payload = _server_api(server, "GET", "/api/apps")
+    apps = payload.get("apps")
+    return [item for item in apps if isinstance(item, dict)] if isinstance(apps, list) else []
+
+
+def _resolve_server_app(server: dict[str, str], identifier: str) -> dict[str, Any]:
+    record = _match_app_record(_server_apps(server), identifier)
+    if record is None:
+        raise AppError(
+            f"No installed app matches “{identifier}”. Run `macrunner list` to see installed apps.",
+            code="app_not_found",
+            status=404,
+        )
+    return record
+
+
+def _print_install_result(result: dict[str, Any], library_dir: Path) -> None:
+    app = result.get("app") or {}
+    print(f"Installed {app.get('name')} {app.get('version') or ''}".rstrip())
+    print(f"  ID: {app.get('id')}")
+    print(f"  Bundle: {app.get('bundle_name')}")
+    if app.get("bundle_id"):
+        print(f"  Bundle ID: {app['bundle_id']}")
+    print(f"  Architectures: {', '.join(app.get('architectures') or []) or 'unknown'}")
+    print(f"  Minimum macOS: {app.get('min_macos') or 'not declared'}")
+    print(f"  Size: {format_bytes(app.get('size_bytes'))}")
+    print(f"  Library folder: {library_dir}")
+    log_id = result.get("log_id")
+    if log_id:
+        print(f"  Install log: {log_id} (export: macrunner logs --export {log_id} -o install.log)")
+    warnings = result.get("warnings") or []
+    if warnings:
+        print("Warnings:")
+        for warning in warnings:
+            print(f"  - {warning}")
+
+
+def _print_launch_progress(event: Any, state: dict[str, Any]) -> None:
+    if not isinstance(event, dict):
+        return
+    phase = str(event.get("phase") or "")
+    message = str(event.get("message") or "")
+    if phase == "copying":
+        if state.get("phase") != "copying":
+            state["phase"] = "copying"
+            state["bucket"] = -1
+            print(f"  {message or 'Copying to the Mac…'}", flush=True)
+        try:
+            done = int(event.get("bytes_done") or 0)
+            total = int(event.get("bytes_total") or 0)
+        except (TypeError, ValueError):
+            done = total = 0
+        if total > 0:
+            percent = max(0, min(100, int(done * 100 / total)))
+            bucket = percent // 10
+            if bucket != state.get("bucket"):
+                state["bucket"] = bucket
+                print(f"  Copying to the Mac: {percent}% ({format_bytes(done)} of {format_bytes(total)})", flush=True)
+        return
+    if phase and (phase != state.get("phase") or message != state.get("message")):
+        state["phase"] = phase
+        state["message"] = message
+        if message:
+            print(f"  {message}", flush=True)
+
+
+def _print_launch_result(result: dict[str, Any], name: str) -> None:
+    if result.get("started_vm"):
+        print("  The macOS VM was started first.")
+    if result.get("installed_now"):
+        print("  The app was copied to the Mac first.")
+    compatibility = result.get("compatibility")
+    warning = compatibility.get("message") if isinstance(compatibility, dict) else ""
+    if warning:
+        print(f"  Note: {warning}")
+    print(f"Launch request accepted for {name}.")
+
+
+def _upload_progress_printer(name: str, total: int, *, enabled: bool) -> Any:
+    last_bucket = [-1]
+
+    def report(done: int) -> None:
+        if not enabled:
+            return
+        percent = 100 if total <= 0 else max(0, min(100, int(done * 100 / total)))
+        bucket = percent // 10
+        if bucket != last_bucket[0]:
+            last_bucket[0] = bucket
+            print(f"  Uploading {name}: {percent}% ({format_bytes(done)} of {format_bytes(total)})", file=sys.stderr, flush=True)
+
+    return report
+
+
+def _upload_file_to_session(
+    server: dict[str, str],
+    session_id: str,
+    relative_path: str | None,
+    source: Path,
+    chunk_size: int,
+    on_bytes: Any,
+    *,
+    before_chunk: Any = None,
+) -> int:
+    total = source.stat().st_size
+    base_path = f"/api/install/upload/{quote(session_id, safe='')}"
+    offset = 0
+    with source.open("rb") as handle:
+        if total == 0:
+            if callable(before_chunk):
+                before_chunk()
+            params = {"offset": "0", "total": "0"}
+            if relative_path:
+                params["path"] = relative_path
+            _server_open(
+                server,
+                "PUT",
+                f"{base_path}?{urlencode(params)}",
+                data=b"",
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=60.0,
+            )
+            on_bytes(0)
+            return 0
+        while offset < total:
+            if callable(before_chunk):
+                before_chunk()
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                raise AppError("The file changed while MacRunner uploaded it. Try again.", code="upload_failed", status=409)
+            end = offset + len(chunk)
+            params = {"offset": str(offset), "total": str(total)}
+            if relative_path:
+                params["path"] = relative_path
+            _server_open(
+                server,
+                "PUT",
+                f"{base_path}?{urlencode(params)}",
+                data=chunk,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Range": f"bytes {offset}-{end - 1}/{total}",
+                },
+                timeout=120.0,
+            )
+            offset = end
+            on_bytes(offset)
+    return total
+
+
+def _folder_upload_entries(folder: Path, root_name: str) -> list[tuple[str, Path]]:
+    entries: list[tuple[str, Path]] = []
+    for current, dirs, files in os.walk(folder):
+        dirs.sort()
+        for name in sorted(files):
+            full = Path(current) / name
+            relative = full.relative_to(folder).as_posix()
+            entries.append((f"{root_name}/{relative}", full))
+    return entries
+
+
+def _wait_install_job(server: dict[str, str], job_id: str, *, stream: bool) -> dict[str, Any]:
+    last_message = ""
+    while True:
+        payload = _server_api(server, "GET", f"/api/install/jobs/{quote(job_id, safe='')}")
+        job = payload.get("job") if isinstance(payload.get("job"), dict) else {}
+        status = str(job.get("status") or "")
+        message = str(job.get("message") or "")
+        if stream and message and message != last_message and status == "running":
+            print(f"  {message}", file=sys.stderr, flush=True)
+        last_message = message
+        if status != "running":
+            return job
+        time.sleep(0.2)
+
+
+def _acquire_upload_lease(server: dict[str, str], session_id: str, job_name: str) -> bool:
+    path = f"/api/install/upload/{quote(session_id, safe='')}/lease"
+    try:
+        payload = _server_api(server, "POST", path, {"job_name": job_name}, timeout=10.0)
+    except AppError:
+        return False
+    return bool(payload.get("leased"))
+
+
+def _release_upload_lease(server: dict[str, str], session_id: str) -> None:
+    path = f"/api/install/upload/{quote(session_id, safe='')}/lease"
+    try:
+        _server_api(server, "DELETE", path, timeout=10.0)
+    except Exception:
+        pass
+
+
+def _install_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    source = Path(args.path)
+    if not source.exists():
+        raise AppError("The selected file or folder does not exist.", code="install_failed")
+    resolved_name = source.resolve().name or "Install"
+    is_folder = source.is_dir()
+    stream = not bool(getattr(args, "json", False))
+    begin = _server_api(
+        server,
+        "POST",
+        "/api/install/begin",
+        {"kind": "folder" if is_folder else "file", "filename": resolved_name},
+        timeout=30.0,
+    )
+    session_id = str(begin.get("session_id") or "")
+    if not session_id:
+        raise AppError("MacRunner did not create an upload session.", code="upload_failed", status=502)
+    try:
+        chunk_size = max(64 * 1024, int(begin.get("chunk_size") or 2 * 1024 * 1024))
+    except (TypeError, ValueError):
+        chunk_size = 2 * 1024 * 1024
+    session_path = f"/api/install/upload/{quote(session_id, safe='')}"
+    acquired = _acquire_upload_lease(server, session_id, resolved_name)
+    lease_state = {"acquired": acquired, "held": acquired, "at": time.monotonic()}
+
+    def renew_lease() -> None:
+        if not lease_state["held"]:
+            return
+        now = time.monotonic()
+        if now - float(lease_state["at"]) < 5.0:
+            return
+        lease_state["at"] = now
+        lease_state["held"] = _acquire_upload_lease(server, session_id, resolved_name)
+
+    job_started = False
+    try:
+        if is_folder:
+            root_name = str(begin.get("filename") or resolved_name)
+            entries = _folder_upload_entries(source, root_name)
+            total = sum(entry.stat().st_size for _relative, entry in entries)
+            report = _upload_progress_printer(root_name, total, enabled=stream)
+            done = 0
+            for relative, entry in entries:
+                base = done
+                uploaded = _upload_file_to_session(
+                    server,
+                    session_id,
+                    relative,
+                    entry,
+                    chunk_size,
+                    lambda value, base=base: report(base + value),
+                    before_chunk=renew_lease,
+                )
+                done = base + uploaded
+        else:
+            total = source.stat().st_size
+            report = _upload_progress_printer(resolved_name, total, enabled=stream)
+            _upload_file_to_session(server, session_id, None, source, chunk_size, report, before_chunk=renew_lease)
+        if lease_state["acquired"]:
+            _release_upload_lease(server, session_id)
+            lease_state["acquired"] = False
+            lease_state["held"] = False
+        started = _server_api(
+            server,
+            "POST",
+            "/api/install/commit",
+            {"session_id": session_id, "background": True},
+            timeout=60.0,
+        )
+        job = started.get("job") if isinstance(started.get("job"), dict) else {}
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            raise AppError("MacRunner did not start the install job.", code="install_failed", status=502)
+        job_started = True
+    except BaseException:
+        if lease_state["acquired"]:
+            _release_upload_lease(server, session_id)
+        if not job_started:
+            try:
+                _server_api(server, "DELETE", session_path, timeout=10.0)
+            except Exception:
+                pass
+        raise
+    if lease_state["acquired"]:
+        _release_upload_lease(server, session_id)
+    try:
+        job = _wait_install_job(server, job_id, stream=stream)
+    except KeyboardInterrupt:
+        try:
+            _server_api(server, "POST", f"/api/install/jobs/{quote(job_id, safe='')}/cancel", timeout=10.0)
+        except Exception:
+            pass
+        raise
+    status = str(job.get("status") or "")
+    if status == "done":
+        app = job.get("app") if isinstance(job.get("app"), dict) else {}
+        result = {
+            "app": app,
+            "steps": list(job.get("steps") or []),
+            "warnings": list(job.get("warnings") or []),
+            "log_id": str(job.get("log_id") or ""),
+        }
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        _print_install_result(result, default_data_dir() / "apps" / str(app.get("id") or ""))
+        return 0
+    if status == "canceled":
+        raise AppError("The install was canceled.", code="install_canceled", status=409)
+    error = job.get("error") if isinstance(job.get("error"), dict) else {}
+    error_status = error.get("status")
+    wrapped = AppError(
+        str(error.get("message") or "MacRunner could not install the app."),
+        code=str(error.get("code") or "install_failed"),
+        status=error_status if isinstance(error_status, int) else 500,
+        data=error.get("data") if isinstance(error.get("data"), dict) else None,
+    )
+    log_id = str(error.get("log_id") or job.get("log_id") or "")
+    if log_id:
+        wrapped.log_id = log_id  # type: ignore[attr-defined]
+    raise wrapped
+
+
+def _download_filename(headers: dict[str, str], fallback: str) -> str:
+    match = re.search(r'filename="([^"]+)"', headers.get("content-disposition") or "")
+    return match.group(1) if match else fallback
+
+
+def _print_log_table(logs: list[dict[str, Any]]) -> None:
+    print(f"{'ID':<16}  {'Status':<7}  {'Started':<19}  {'Source':<30}  Details")
+    for item in logs:
+        started = str(item.get("started_at") or "")[:19].replace("T", " ")
+        status_label = str(item.get("status") or "")
+        source_name = str(item.get("source_name") or "")[:30]
+        details = str(item.get("app_name") or item.get("error_message") or "")
+        print(f"{item.get('id', ''):<16}  {status_label:<7}  {started:<19}  {source_name:<30}  {details}")
+    print("Export one: macrunner logs --export <id|latest> [-o FILE]")
+
+
+def _server_log_list(server: dict[str, str], limit: int) -> list[dict[str, Any]]:
+    try:
+        count = max(1, int(limit))
+    except (TypeError, ValueError):
+        count = 20
+    payload = _server_api(server, "GET", f"/api/install/logs?limit={count}")
+    logs = payload.get("logs")
+    if not isinstance(logs, list):
+        return []
+    return [
+        {key: value for key, value in item.items() if key != "export_url"}
+        for item in logs
+        if isinstance(item, dict)
+    ]
+
+
+def _logs_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    if args.export:
+        log_id = str(args.export)
+        if log_id == "latest":
+            logs = _server_log_list(server, 1)
+            if not logs:
+                raise AppError("No install logs are saved yet.", code="install_log_not_found", status=404)
+            log_id = str(logs[0].get("id") or "")
+        raw, headers = _server_open(server, "GET", f"/api/install/logs/{quote(log_id, safe='')}/export", timeout=60.0)
+        if args.output == "-":
+            print(raw.decode("utf-8", errors="replace"), end="")
+            return 0
+        filename = _download_filename(headers, f"{log_id}.log")
+        if filename == f"{log_id}.log" and "filename=" not in (headers.get("content-disposition") or ""):
+            meta = _server_api(server, "GET", f"/api/install/logs/{quote(log_id, safe='')}")
+            log = meta.get("log") if isinstance(meta.get("log"), dict) else {}
+            filename = str(log.get("filename") or filename)
+        target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        except OSError as exc:
+            raise AppError(f"MacRunner could not write the install log: {exc}", code="export_failed") from None
+        print(f"Exported install log to {target}")
+        return 0
+    logs = _server_log_list(server, args.limit)
+    if args.json:
+        print(json.dumps({"logs": logs}, indent=2, ensure_ascii=False))
+        return 0
+    if not logs:
+        print("No install logs yet. Run: macrunner install <file.dmg>")
+        return 0
+    _print_log_table(logs)
+    return 0
+
+
+def _launch_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    record = _resolve_server_app(server, args.app)
+    print(f"Launching {record['name']} on the Mac…")
+    started = _server_api(
+        server,
+        "POST",
+        f"/api/apps/{quote(str(record.get('id') or ''), safe='')}/launch",
+        {"background": True},
+        timeout=30.0,
+    )
+    job = started.get("job") if isinstance(started.get("job"), dict) else {}
+    job_id = str(job.get("id") or "")
+    if not job_id:
+        raise AppError("MacRunner did not start the launch job.", code="launch_failed", status=502)
+    job_path = f"/api/launch/jobs/{quote(job_id, safe='')}"
+    state = {"phase": "", "message": "", "bucket": -1}
+    status = ""
+    try:
+        while True:
+            payload = _server_api(server, "GET", job_path)
+            job = payload.get("job") if isinstance(payload.get("job"), dict) else {}
+            status = str(job.get("status") or "")
+            if status != "running":
+                break
+            _print_launch_progress(job, state)
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        try:
+            _server_api(server, "POST", f"{job_path}/cancel", timeout=10.0)
+        except Exception:
+            pass
+        raise
+    if status == "done":
+        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        _print_launch_result(result, str(record["name"]))
+        return 0
+    if status == "canceled":
+        raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+    error = job.get("error") if isinstance(job.get("error"), dict) else {}
+    error_status = error.get("status")
+    raise AppError(
+        str(error.get("message") or "MacRunner could not launch the app."),
+        code=str(error.get("code") or "launch_failed"),
+        status=error_status if isinstance(error_status, int) else 500,
+    )
+
+
 def cmd_install(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        return _install_via_server(server, args)
     context = _context()
     result = context.installer.install_path(Path(args.path), log=(lambda message: print(f"  {message}", file=sys.stderr)) if not args.json else None)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     app = result["app"]
-    print(f"Installed {app['name']} {app.get('version') or ''}".rstrip())
-    print(f"  ID: {app['id']}")
-    print(f"  Bundle: {app['bundle_name']}")
-    if app.get("bundle_id"):
-        print(f"  Bundle ID: {app['bundle_id']}")
-    print(f"  Architectures: {', '.join(app.get('architectures') or []) or 'unknown'}")
-    print(f"  Minimum macOS: {app.get('min_macos') or 'not declared'}")
-    print(f"  Size: {format_bytes(app.get('size_bytes'))}")
-    print(f"  Library folder: {context.library.app_dir(app['id'])}")
-    log_id = result.get("log_id")
-    if log_id:
-        print(f"  Install log: {log_id} (export: macrunner logs --export {log_id} -o install.log)")
-    if result["warnings"]:
-        print("Warnings:")
-        for warning in result["warnings"]:
-            print(f"  - {warning}")
+    _print_install_result(result, context.library.app_dir(app["id"]))
     return 0
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
-    context = _context()
     if args.output and not args.export:
         raise AppError("Use --output with --export.", code="bad_request")
+    server = _live_server()
+    if server is not None:
+        return _logs_via_server(server, args)
+    context = _context()
     if args.export:
         log_id = args.export
         if log_id == "latest":
@@ -393,20 +919,17 @@ def cmd_logs(args: argparse.Namespace) -> int:
     if not logs:
         print("No install logs yet. Run: macrunner install <file.dmg>")
         return 0
-    print(f"{'ID':<16}  {'Status':<7}  {'Started':<19}  {'Source':<30}  Details")
-    for item in logs:
-        started = str(item.get("started_at") or "")[:19].replace("T", " ")
-        status = str(item.get("status") or "")
-        source = str(item.get("source_name") or "")[:30]
-        details = str(item.get("app_name") or item.get("error_message") or "")
-        print(f"{item.get('id', ''):<16}  {status:<7}  {started:<19}  {source:<30}  {details}")
-    print("Export one: macrunner logs --export <id|latest> [-o FILE]")
+    _print_log_table(logs)
     return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    context = _context()
-    apps = context.library.list_apps()
+    server = _live_server()
+    if server is not None:
+        apps = _server_apps(server)
+    else:
+        context = _context()
+        apps = context.library.list_apps()
     if args.json:
         print(json.dumps({"apps": apps}, indent=2, ensure_ascii=False))
         return 0
@@ -430,56 +953,25 @@ def _resolve_app(context: AppContext, identifier: str) -> dict[str, Any]:
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        return _launch_via_server(server, args)
     context = _context()
     record = _resolve_app(context, args.app)
     print(f"Launching {record['name']} on the Mac…")
-
-    last_phase = ""
-    last_message = ""
-    last_bucket = -1
-
-    def show_progress(event: Any) -> None:
-        nonlocal last_phase, last_message, last_bucket
-        if not isinstance(event, dict):
-            return
-        phase = str(event.get("phase") or "")
-        message = str(event.get("message") or "")
-        if phase == "copying":
-            if last_phase != "copying":
-                last_phase = "copying"
-                last_bucket = -1
-                print(f"  {message or 'Copying to the Mac…'}", flush=True)
-            try:
-                done = int(event.get("bytes_done") or 0)
-                total = int(event.get("bytes_total") or 0)
-            except (TypeError, ValueError):
-                done = total = 0
-            if total > 0:
-                percent = max(0, min(100, int(done * 100 / total)))
-                bucket = percent // 10
-                if bucket != last_bucket:
-                    last_bucket = bucket
-                    print(f"  Copying to the Mac: {percent}% ({format_bytes(done)} of {format_bytes(total)})", flush=True)
-            return
-        if phase and (phase != last_phase or message != last_message):
-            last_phase = phase
-            last_message = message
-            if message:
-                print(f"  {message}", flush=True)
-
-    result = context.runtime.launch(record["id"], progress=show_progress)
-    if result.get("started_vm"):
-        print("  The macOS VM was started first.")
-    if result.get("installed_now"):
-        print("  The app was copied to the Mac first.")
-    warning = (result.get("compatibility") or {}).get("message")
-    if warning:
-        print(f"  Note: {warning}")
-    print(f"Launch request accepted for {record['name']}.")
+    state = {"phase": "", "message": "", "bucket": -1}
+    result = context.runtime.launch(record["id"], progress=lambda event: _print_launch_progress(event, state))
+    _print_launch_result(result, str(record["name"]))
     return 0
 
 
 def cmd_quit(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        record = _resolve_server_app(server, args.app)
+        _server_api(server, "POST", f"/api/apps/{quote(str(record.get('id') or ''), safe='')}/quit")
+        print(f"Quit request sent for {record['name']}.")
+        return 0
     context = _context()
     record = _resolve_app(context, args.app)
     context.runtime.quit(record["id"])
@@ -487,46 +979,79 @@ def cmd_quit(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_remove(args: argparse.Namespace) -> int:
-    context = _context()
-    record = _resolve_app(context, args.app)
-    if not args.yes:
-        if not sys.stdin.isatty():
-            raise AppError("Use --yes to remove an app in a non-interactive session.")
-        answer = input(f"Remove {record['name']} from this PC and the connected Mac? [y/N] ").strip().lower()
-        if answer not in ("y", "yes"):
-            print("Canceled.")
-            return 0
-    context.library.remove_app(record["id"])
-    remote = context.runtime.remove_remote(record["id"])
-    print(f"Removed {record['name']} from the library.")
+def _confirm_remove(record: dict[str, Any], yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise AppError("Use --yes to remove an app in a non-interactive session.")
+    answer = input(f"Remove {record['name']} from this PC and the connected Mac? [y/N] ").strip().lower()
+    if answer not in ("y", "yes"):
+        print("Canceled.")
+        return False
+    return True
+
+
+def _print_remove_note(remote: dict[str, Any]) -> None:
     if remote.get("warning"):
         print(f"  Note: {remote['warning']}")
     elif remote.get("remote_removed"):
         print("  Removed the Mac copy too.")
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        record = _resolve_server_app(server, args.app)
+        if not _confirm_remove(record, args.yes):
+            return 0
+        payload = _server_api(server, "DELETE", f"/api/apps/{quote(str(record.get('id') or ''), safe='')}")
+        print(f"Removed {record['name']} from the library.")
+        _print_remove_note(payload)
+        return 0
+    context = _context()
+    record = _resolve_app(context, args.app)
+    if not _confirm_remove(record, args.yes):
+        return 0
+    context.library.remove_app(record["id"])
+    remote = context.runtime.remove_remote(record["id"])
+    print(f"Removed {record['name']} from the library.")
+    _print_remove_note(remote)
     return 0
 
 
+def _print_doctor_report(report: dict[str, Any], json_out: bool) -> int:
+    if json_out:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        symbols = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]", "info": "[INFO]"}
+        for check in report.get("checks") or []:
+            print(f"{symbols.get(check['status'], '[INFO]')} {check['label']}: {check['detail']}")
+            if check.get("fix") and check["status"] in ("fail", "warn"):
+                print(f"        Fix: {check['fix']}")
+        summary = report.get("summary") or {}
+        print(f"\n{summary.get('ok', 0)} checks passed, {summary.get('warns', 0)} warnings, {summary.get('fails', 0)} failures.")
+    summary = report.get("summary") or {}
+    return 1 if summary.get("fails") else 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        report = _server_api(server, "GET", "/api/doctor?refresh=1", timeout=120.0)
+        return _print_doctor_report(report, bool(args.json))
     context = _context()
     try:
-        report = context.runtime.doctor(refresh=True)
-        if args.json:
-            print(json.dumps(report, indent=2, ensure_ascii=False))
-        else:
-            symbols = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]", "info": "[INFO]"}
-            for check in report["checks"]:
-                print(f"{symbols.get(check['status'], '[INFO]')} {check['label']}: {check['detail']}")
-                if check.get("fix") and check["status"] in ("fail", "warn"):
-                    print(f"        Fix: {check['fix']}")
-            summary = report["summary"]
-            print(f"\n{summary['ok']} checks passed, {summary['warns']} warnings, {summary['fails']} failures.")
-        return 1 if report["summary"]["fails"] else 0
+        return _print_doctor_report(context.runtime.doctor(refresh=True), bool(args.json))
     finally:
         context.close()
 
 
 def cmd_diagnostics(_args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        payload = _server_api(server, "GET", "/api/diagnostics", timeout=120.0)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
     context = _context()
     try:
         print(json.dumps(context.diagnostics(), indent=2, ensure_ascii=False))
@@ -535,20 +1060,57 @@ def cmd_diagnostics(_args: argparse.Namespace) -> int:
         context.close()
 
 
+def _preflight_checks(args: argparse.Namespace) -> tuple[bool, bool, str | None]:
+    check_all = bool(getattr(args, "all", False))
+    check_recheck = bool(getattr(args, "recheck_failed", False))
+    app_name = getattr(args, "app", None)
+    if check_recheck and (check_all or app_name):
+        raise AppError(
+            "Choose one app, --all, or --recheck-failed.",
+            code="bad_request",
+            status=400,
+        )
+    if check_all and app_name:
+        raise AppError("Choose one app or --all, not both.", code="bad_request", status=400)
+    return check_all, check_recheck, app_name
+
+
+def _print_preflight_result(result: dict[str, Any], json_out: bool) -> int:
+    if json_out:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        for line in result.get("lines") or []:
+            print(line)
+        summary = result.get("summary") or {}
+        print(f"{summary.get('passed', 0)} checks passed, {summary.get('failed', 0)} failed.")
+        app_summary = result.get("app_summary")
+        if isinstance(app_summary, dict):
+            print(
+                f"Apps: {app_summary.get('total', 0)} checked, "
+                f"{app_summary.get('passed', 0)} passed, {app_summary.get('failed', 0)} failed."
+            )
+    return 0 if result.get("ok") else 1
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        check_all, check_recheck, app_name = _preflight_checks(args)
+        body: dict[str, Any] = {}
+        if app_name:
+            body["app_id"] = str(_resolve_server_app(server, app_name).get("id") or "")
+        elif check_all:
+            body["all_apps"] = True
+            if check_recheck:
+                body["recheck_failed"] = True
+        elif check_recheck:
+            body["recheck_failed"] = True
+        payload = _server_api(server, "POST", "/api/runtime/preflight", body, timeout=300.0)
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+        return _print_preflight_result(result, bool(args.json))
     context = _context()
     try:
-        check_all = bool(getattr(args, "all", False))
-        check_recheck = bool(getattr(args, "recheck_failed", False))
-        app_name = getattr(args, "app", None)
-        if check_recheck and (check_all or app_name):
-            raise AppError(
-                "Choose one app, --all, or --recheck-failed.",
-                code="bad_request",
-                status=400,
-            )
-        if check_all and app_name:
-            raise AppError("Choose one app or --all, not both.", code="bad_request", status=400)
+        check_all, check_recheck, app_name = _preflight_checks(args)
         app_id = None
         if app_name:
             record = context.library.find_app(app_name)
@@ -560,20 +1122,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 )
             app_id = str(record.get("id") or "")
         result = context.preflight.run(app_id, all_apps=check_all, recheck_failed=check_recheck)
-        if args.json:
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-        else:
-            for line in result.get("lines") or []:
-                print(line)
-            summary = result.get("summary") or {}
-            print(f"{summary.get('passed', 0)} checks passed, {summary.get('failed', 0)} failed.")
-            app_summary = result.get("app_summary")
-            if isinstance(app_summary, dict):
-                print(
-                    f"Apps: {app_summary.get('total', 0)} checked, "
-                    f"{app_summary.get('passed', 0)} passed, {app_summary.get('failed', 0)} failed."
-                )
-        return 0 if result.get("ok") else 1
+        return _print_preflight_result(result, bool(args.json))
     finally:
         context.close()
 
@@ -647,28 +1196,101 @@ def cmd_verify_windows(args: argparse.Namespace) -> int:
         context.close()
 
 
+def _write_support_bundle(data: bytes, filename: str, output: str | None) -> int:
+    if output == "-":
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        return 0
+    target = Path(output).expanduser() if output else Path.cwd() / filename
+    if target.is_dir():
+        target = target / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    print(f"Saved support bundle ({format_bytes(len(data))}) to {target}.")
+    return 0
+
+
 def cmd_support_bundle(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        data, headers = _server_open(server, "GET", "/api/support/bundle", timeout=300.0)
+        filename = _download_filename(headers, "macrunner-support.zip")
+        return _write_support_bundle(data, filename, args.output)
     context = _context()
     try:
         data, filename = context.support_bundle()
-        if args.output == "-":
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            return 0
-        target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
-        if target.is_dir():
-            target = target / filename
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        print(f"Saved support bundle ({format_bytes(len(data))}) to {target}.")
-        return 0
+        return _write_support_bundle(data, filename, args.output)
     finally:
         context.close()
 
 
+def _send_via_server(server: dict[str, str], args: argparse.Namespace) -> dict[str, Any]:
+    source = Path(args.path)
+    if not source.exists():
+        raise AppError("The selected file does not exist.", code="transfer_failed")
+    if source.is_dir():
+        raise AppError("Only one file can be sent at a time. Choose a file.", code="transfer_failed")
+    filename = source.resolve().name or source.name
+    stream = not bool(getattr(args, "json", False))
+    begin = _server_api(server, "POST", "/api/install/begin", {"kind": "file", "filename": filename}, timeout=30.0)
+    session_id = str(begin.get("session_id") or "")
+    if not session_id:
+        raise AppError("MacRunner did not create an upload session.", code="upload_failed", status=502)
+    try:
+        chunk_size = max(64 * 1024, int(begin.get("chunk_size") or 2 * 1024 * 1024))
+    except (TypeError, ValueError):
+        chunk_size = 2 * 1024 * 1024
+    session_path = f"/api/install/upload/{quote(session_id, safe='')}"
+    acquired = _acquire_upload_lease(server, session_id, filename)
+    lease_state = {"acquired": acquired, "held": acquired, "at": time.monotonic()}
+
+    def renew_lease() -> None:
+        if not lease_state["held"]:
+            return
+        now = time.monotonic()
+        if now - float(lease_state["at"]) < 5.0:
+            return
+        lease_state["at"] = now
+        lease_state["held"] = _acquire_upload_lease(server, session_id, filename)
+
+    sent = False
+    try:
+        total = source.stat().st_size
+        report = _upload_progress_printer(filename, total, enabled=stream)
+        _upload_file_to_session(server, session_id, None, source, chunk_size, report, before_chunk=renew_lease)
+        if lease_state["acquired"]:
+            _release_upload_lease(server, session_id)
+            lease_state["acquired"] = False
+            lease_state["held"] = False
+        result = _server_api(
+            server,
+            "POST",
+            "/api/transfer/send",
+            {"session_id": session_id, "folder": args.folder},
+            timeout=1800.0,
+        )
+        sent = True
+    except BaseException:
+        if lease_state["acquired"]:
+            _release_upload_lease(server, session_id)
+        if not sent:
+            try:
+                _server_api(server, "DELETE", session_path, timeout=10.0)
+            except Exception:
+                pass
+        raise
+    if result.get("canceled"):
+        raise AppError("The file transfer was canceled.", code="transfer_canceled", status=409)
+    return result
+
+
 def cmd_send(args: argparse.Namespace) -> int:
-    context = _context()
-    result = context.transfers.send_local(Path(args.path), args.folder)
+    server = _live_server()
+    if server is not None:
+        result = _send_via_server(server, args)
+    else:
+        context = _context()
+        result = context.transfers.send_local(Path(args.path), args.folder)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
@@ -676,13 +1298,68 @@ def cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_receive(args: argparse.Namespace) -> int:
-    context = _context()
+def _receive_via_server(server: dict[str, str], args: argparse.Namespace) -> dict[str, Any]:
     filename = transfer_filename(args.remote_path)
     target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
     if target.is_dir():
         target = target / filename
-    result = context.transfers.download_to(args.remote_path, target)
+    prepared = _server_api(
+        server,
+        "POST",
+        "/api/transfer/prepare-download",
+        {"path": args.remote_path},
+        timeout=1800.0,
+    )
+    token = str(prepared.get("token") or "")
+    if not token:
+        raise AppError("MacRunner did not prepare the download.", code="download_failed", status=502)
+    filename = str(prepared.get("filename") or filename)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f".{target.name}.download-{os.getpid()}-{time.time_ns()}")
+    request = urllib.request.Request(
+        server["base"] + f"api/transfer/download/{quote(token, safe='')}", method="GET"
+    )
+    if server["access_key"]:
+        request.add_header(ACCESS_KEY_HEADER, server["access_key"])
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    total = 0
+    try:
+        try:
+            with opener.open(request, timeout=300.0) as response, part.open("wb") as handle:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    total += len(chunk)
+        except urllib.error.HTTPError as exc:
+            raise _server_http_error(exc) from None
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AppError(f"MacRunner could not download the file: {reason}", code="download_failed", status=503) from None
+        os.replace(part, target)
+    except BaseException:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    size_field = prepared.get("size_bytes")
+    size_bytes = int(size_field) if isinstance(size_field, (int, float)) else total
+    return {"ok": True, "filename": filename, "path": str(target), "size_bytes": size_bytes}
+
+
+def cmd_receive(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        result = _receive_via_server(server, args)
+    else:
+        context = _context()
+        filename = transfer_filename(args.remote_path)
+        target = Path(args.output).expanduser() if args.output else Path.cwd() / filename
+        if target.is_dir():
+            target = target / filename
+        result = context.transfers.download_to(args.remote_path, target)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
@@ -690,10 +1367,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_mac_apps(args: argparse.Namespace) -> int:
-    context = _context()
-    result = context.transfers.list_mac_apps()
-    if args.json:
+def _print_mac_apps(result: dict[str, Any], json_out: bool) -> int:
+    if json_out:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     apps = result.get("apps") or []
@@ -710,6 +1385,16 @@ def cmd_mac_apps(args: argparse.Namespace) -> int:
         print("Showing the 300 newest apps. Use the full .app path with return-app for others.")
     print("Bring one back: macrunner return-app <app-name-or-path>")
     return 0
+
+
+def cmd_mac_apps(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        result = _server_api(server, "GET", "/api/transfer/mac-apps", timeout=120.0)
+        return _print_mac_apps(result, bool(args.json))
+    context = _context()
+    result = context.transfers.list_mac_apps()
+    return _print_mac_apps(result, bool(args.json))
 
 
 def _match_mac_app(apps: list[dict[str, Any]], target: str) -> dict[str, Any]:
@@ -739,17 +1424,8 @@ def _match_mac_app(apps: list[dict[str, Any]], target: str) -> dict[str, Any]:
     return matches[0]
 
 
-def cmd_return_app(args: argparse.Namespace) -> int:
-    context = _context()
-    target = str(args.app or "").strip()
-    if not target:
-        raise AppError("Enter an app name or path in /Applications on the Mac.", code="bad_request")
-    remote_path = target
-    if "/" not in target and not target.startswith("~"):
-        listing = context.transfers.list_mac_apps()
-        remote_path = str(_match_mac_app(listing.get("apps") or [], target).get("path") or "")
-    result = context.transfers.import_mac_app(remote_path)
-    if args.json:
+def _print_return_app_result(result: dict[str, Any], remote_path: str, json_out: bool) -> int:
+    if json_out:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     app = result.get("app") or {}
@@ -767,12 +1443,31 @@ def cmd_return_app(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cleanup(args: argparse.Namespace) -> int:
+def cmd_return_app(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        target = str(args.app or "").strip()
+        if not target:
+            raise AppError("Enter an app name or path in /Applications on the Mac.", code="bad_request")
+        remote_path = target
+        if "/" not in target and not target.startswith("~"):
+            listing = _server_api(server, "GET", "/api/transfer/mac-apps", timeout=120.0)
+            remote_path = str(_match_mac_app(listing.get("apps") or [], target).get("path") or "")
+        result = _server_api(server, "POST", "/api/transfer/mac-app", {"path": remote_path}, timeout=1800.0)
+        return _print_return_app_result(result, remote_path, bool(args.json))
     context = _context()
-    if args.clean:
-        result = context.clean_storage(args.ids if args.ids else None)
-    else:
-        result = context.storage_payload()
+    target = str(args.app or "").strip()
+    if not target:
+        raise AppError("Enter an app name or path in /Applications on the Mac.", code="bad_request")
+    remote_path = target
+    if "/" not in target and not target.startswith("~"):
+        listing = context.transfers.list_mac_apps()
+        remote_path = str(_match_mac_app(listing.get("apps") or [], target).get("path") or "")
+    result = context.transfers.import_mac_app(remote_path)
+    return _print_return_app_result(result, remote_path, bool(args.json))
+
+
+def _print_cleanup_result(result: dict[str, Any], args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if not result.get("failed") else 1
@@ -794,57 +1489,31 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return 0
     print(f"Reclaimable: {format_bytes(result.get('total_reclaimable_bytes'))}")
     for item in items:
-        status = "ready" if item.get("safe_to_remove") else "active"
-        print(f"  {item.get('id'):<18} {format_bytes(item.get('bytes')):>10}  {status:<7}  {item.get('label')}")
+        status_label = "ready" if item.get("safe_to_remove") else "active"
+        print(f"  {item.get('id'):<18} {format_bytes(item.get('bytes')):>10}  {status_label:<7}  {item.get('label')}")
     print("Run `macrunner cleanup --clean` to remove the safe items.")
     return 0
 
 
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        if args.clean:
+            body = {"ids": args.ids} if args.ids else {}
+            result = _server_api(server, "POST", "/api/runtime/storage/clean", body, timeout=600.0)
+        else:
+            result = _server_api(server, "GET", "/api/runtime/storage", timeout=60.0)
+        return _print_cleanup_result(result, args)
+    context = _context()
+    if args.clean:
+        result = context.clean_storage(args.ids if args.ids else None)
+    else:
+        result = context.storage_payload()
+    return _print_cleanup_result(result, args)
+
+
 def _print_queue_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
-
-
-def _live_queue_server() -> dict[str, str] | None:
-    state = read_json(default_data_dir() / "server_state.json", None)
-    if not isinstance(state, dict):
-        return None
-    port = state.get("port")
-    pid = state.get("pid")
-    if not isinstance(port, int) or not isinstance(pid, int) or not _is_pid_alive(pid):
-        return None
-    base = str(state.get("url") or _base_browser_url("127.0.0.1", port)).rstrip("/") + "/"
-    access_key = _state_access_key(state)
-    if not _check_existing_server(port, access_key, base):
-        return None
-    return {"base": base, "access_key": access_key or ""}
-
-
-def _queue_api(server: dict[str, str], method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = server["base"] + path.lstrip("/")
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if server["access_key"]:
-        headers[ACCESS_KEY_HEADER] = server["access_key"]
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(request, timeout=5) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        return payload if isinstance(payload, dict) else {}
-    except urllib.error.HTTPError as exc:
-        try:
-            payload = json.loads(exc.read().decode("utf-8"))
-        except (ValueError, OSError):
-            payload = None
-        error = payload.get("error") if isinstance(payload, dict) else None
-        message = str(error.get("message") or "") if isinstance(error, dict) else ""
-        code = str(error.get("code") or "server_error") if isinstance(error, dict) else "server_error"
-        raise AppError(message or f"MacRunner returned HTTP {exc.code}.", code=code, status=int(exc.code)) from None
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise AppError(f"MacRunner did not answer: {reason}", code="server_unreachable", status=503) from None
 
 
 def _queue_item_name(items: Any, item_id: str, fallback: str = "") -> str:
@@ -859,7 +1528,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
     action = getattr(args, "queue_command", "")
     json_out = bool(getattr(args, "json", False))
     try:
-        server = _live_queue_server()
+        server = _live_server()
         if server is None:
             raise AppError(
                 "MacRunner is not running. Start MacRunner, then run the queue command.",
@@ -867,7 +1536,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 status=503,
             )
         if action == "list":
-            payload = {"ok": True, **_queue_api(server, "GET", "/api/install/queue")}
+            payload = {"ok": True, **_server_api(server, "GET", "/api/install/queue")}
             if json_out:
                 _print_queue_json(payload)
                 return 0
@@ -885,7 +1554,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 )
             return 0
         if action == "add":
-            payload = {"ok": True, **_queue_api(server, "POST", "/api/install/queue", {"app_id": args.app})}
+            payload = {"ok": True, **_server_api(server, "POST", "/api/install/queue", {"app_id": args.app})}
             item = payload.get("item") or {}
             if json_out:
                 _print_queue_json(payload)
@@ -899,7 +1568,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             item_id = str(args.item)
             payload = {
                 "ok": True,
-                **_queue_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/retry", {}),
+                **_server_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/retry", {}),
             }
             item = payload.get("item") or {}
             if json_out:
@@ -909,7 +1578,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             return 0
         if action == "cancel":
             item_id = str(args.item)
-            snapshot = _queue_api(server, "GET", "/api/install/queue")
+            snapshot = _server_api(server, "GET", "/api/install/queue")
             items = snapshot.get("items") or []
             match = next(
                 (entry for entry in items if isinstance(entry, dict) and entry.get("id") == item_id),
@@ -924,7 +1593,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             name = str(match.get("app_name") or item_id)
             status = str(match.get("status") or "")
             if status == "waiting":
-                removed = _queue_api(server, "DELETE", f"/api/install/queue/{quote(item_id, safe='')}")
+                removed = _server_api(server, "DELETE", f"/api/install/queue/{quote(item_id, safe='')}")
                 payload = {"ok": True, **removed, "canceled": True, "removed": removed.get("removed", item_id)}
                 if json_out:
                     _print_queue_json(payload)
@@ -939,7 +1608,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 )
             payload = {
                 "ok": True,
-                **_queue_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/cancel", {}),
+                **_server_api(server, "POST", f"/api/install/queue/{quote(item_id, safe='')}/cancel", {}),
             }
             if not payload.get("canceled"):
                 raise AppError(
@@ -956,7 +1625,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             paused = not bool(getattr(args, "off", False))
             payload = {
                 "ok": True,
-                **_queue_api(server, "POST", "/api/install/queue/pause", {"paused": paused}),
+                **_server_api(server, "POST", "/api/install/queue/pause", {"paused": paused}),
             }
             if json_out:
                 _print_queue_json(payload)
@@ -970,7 +1639,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             item_id = str(args.item)
             payload = {
                 "ok": True,
-                **_queue_api(
+                **_server_api(
                     server,
                     "POST",
                     f"/api/install/queue/{quote(item_id, safe='')}/move",
@@ -999,21 +1668,24 @@ def cmd_queue(args: argparse.Namespace) -> int:
         raise
 
 
+def _print_disk_info(info: dict[str, Any], json_out: bool) -> int:
+    if json_out:
+        print(json.dumps({"ok": True, "disk": info}, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Disk: {info.get('disk_path') or 'not configured'}")
+    print(f"Format: {info.get('disk_format') or 'unknown'}")
+    print(f"Virtual size: {format_bytes(info.get('virtual_size_bytes'))}")
+    print(f"File size on disk: {format_bytes(info.get('actual_size_bytes'))}")
+    print(f"VM running: {'yes' if info.get('vm_running') else 'no'}")
+    if info.get("reason"):
+        print(f"Note: {info['reason']}")
+    return 0
+
+
 def _cmd_vm_disk(context: AppContext, args: argparse.Namespace) -> int:
     action = args.vm_command
     if action == "disk-info":
-        info = context.disk.info()
-        if args.json:
-            print(json.dumps({"ok": True, "disk": info}, indent=2, ensure_ascii=False))
-            return 0
-        print(f"Disk: {info.get('disk_path') or 'not configured'}")
-        print(f"Format: {info.get('disk_format') or 'unknown'}")
-        print(f"Virtual size: {format_bytes(info.get('virtual_size_bytes'))}")
-        print(f"File size on disk: {format_bytes(info.get('actual_size_bytes'))}")
-        print(f"VM running: {'yes' if info.get('vm_running') else 'no'}")
-        if info.get("reason"):
-            print(f"Note: {info['reason']}")
-        return 0
+        return _print_disk_info(context.disk.info(), bool(args.json))
     if action == "disk-check":
         result = context.disk.check()
         if args.json:
@@ -1051,7 +1723,42 @@ def _cmd_vm_disk(context: AppContext, args: argparse.Namespace) -> int:
     return 2
 
 
+def _run_runtime_command_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    if args.runtime_command == "ssh-key":
+        payload = _server_api(server, "POST", "/api/runtime/ssh-key", timeout=30.0)
+        result = {key: value for key, value in payload.items() if key != "ok"}
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        verb = "Created" if result.get("created") else "Using existing"
+        print(f"{verb} SSH key: {result.get('key_path')}")
+        print("Public key (add this line to ~/.ssh/authorized_keys in macOS):")
+        print(result.get("public_key") or "")
+        print("Saved this private key path in Runtime settings.")
+        return 0
+    if args.runtime_command == "test":
+        payload = _server_api(server, "POST", "/api/runtime/test", timeout=120.0)
+        status = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+        if status.get("online"):
+            mac = status.get("macos") if isinstance(status.get("macos"), dict) else {}
+            print(f"Connected to macOS {mac.get('version')} ({mac.get('arch')}) on {mac.get('hostname')}.")
+            ssh = status.get("ssh") if isinstance(status.get("ssh"), dict) else {}
+            print(f"SSH: {ssh.get('user')}@{ssh.get('host')}:{ssh.get('port')}")
+            return 0
+        print(f"Not connected: {status.get('reason')}")
+        return 1
+    if args.runtime_command == "status":
+        payload = _server_api(server, "GET", "/api/runtime/status?refresh=1", timeout=120.0)
+        status = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+        print(json.dumps(status, indent=2, ensure_ascii=False))
+        return 0 if status.get("online") else 1
+    return 2
+
+
 def cmd_runtime(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        return _run_runtime_command_via_server(server, args)
     context = _context()
     try:
         return _run_runtime_command(context, args)
@@ -1174,17 +1881,20 @@ def _cmd_vm_import(context: AppContext, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_vm_setup_status(context: AppContext, args: argparse.Namespace) -> int:
-    state = context.provisioner.status()
-    if args.json:
+def _print_vm_setup_status(state: dict[str, Any], json_out: bool) -> int:
+    if json_out:
         print(json.dumps(state, indent=2, ensure_ascii=False))
-        return 0 if state["ready"] else 1
+        return 0 if state.get("ready") else 1
     symbols = {"done": "OK", "error": "FAIL", "canceled": "CANCELED", "active": "WORK", "pending": "WAIT"}
-    print(f"VM setup: {state['status']} — {state.get('message') or ('The VM is ready.' if state['ready'] else 'Not set up yet.')}")
-    for step in state["steps"]:
-        _print_setup_step(step, symbols.get(step["status"], "INFO"))
-    print(f"Ready to start: {'yes' if state['ready'] else 'no'}")
-    return 0 if state["ready"] else 1
+    print(f"VM setup: {state.get('status')} — {state.get('message') or ('The VM is ready.' if state.get('ready') else 'Not set up yet.')}")
+    for step in state.get("steps") or []:
+        _print_setup_step(step, symbols.get(str(step.get("status")), "INFO"))
+    print(f"Ready to start: {'yes' if state.get('ready') else 'no'}")
+    return 0 if state.get("ready") else 1
+
+
+def _cmd_vm_setup_status(context: AppContext, args: argparse.Namespace) -> int:
+    return _print_vm_setup_status(context.provisioner.status(), bool(args.json))
 
 
 def _vm_backup_progress_line(state: dict[str, Any]) -> str:
@@ -1276,29 +1986,32 @@ def _print_backup_cleanup(cleanup: dict[str, Any] | None) -> None:
         print(f"Warning: {cleanup['warning']}")
 
 
-def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
-    action = args.backup_command
-    if action == "list":
-        payload = context.backups_payload()
-        if args.json:
-            print(json.dumps({"ok": True, **payload}, indent=2, ensure_ascii=False))
-            return 0
-        items = payload["backups"]
-        if not items:
-            print("No VM disk backups yet. Run: macrunner vm backup create")
-            for line in _backup_storage_lines(payload):
-                print(line)
-            return 0
-        print(f"{'ID':<21}  {'Name':<32}  {'Size':>10}  {'Checksum':<9}  Created")
-        for item in items:
-            checksum = "SHA-256" if item.get("sha256") else "missing"
-            print(
-                f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  "
-                f"{checksum:<9}  {item.get('created_at') or ''}"
-            )
+def _print_vm_backup_list(payload: dict[str, Any], json_out: bool) -> int:
+    if json_out:
+        print(json.dumps({"ok": True, **payload}, indent=2, ensure_ascii=False))
+        return 0
+    items = payload.get("backups") or []
+    if not items:
+        print("No VM disk backups yet. Run: macrunner vm backup create")
         for line in _backup_storage_lines(payload):
             print(line)
         return 0
+    print(f"{'ID':<21}  {'Name':<32}  {'Size':>10}  {'Checksum':<9}  Created")
+    for item in items:
+        checksum = "SHA-256" if item.get("sha256") else "missing"
+        print(
+            f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  "
+            f"{checksum:<9}  {item.get('created_at') or ''}"
+        )
+    for line in _backup_storage_lines(payload):
+        print(line)
+    return 0
+
+
+def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
+    action = args.backup_command
+    if action == "list":
+        return _print_vm_backup_list(context.backups_payload(), bool(args.json))
     if action == "create":
         state = context.backups.start_create(getattr(args, "label", None))
         status, state = _wait_vm_backup(context, state, quiet=args.json)
@@ -1350,7 +2063,367 @@ def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
     return 2
 
 
+def _print_vm_stop_result(result: dict[str, Any]) -> int:
+    if not result.get("was_running"):
+        print("The VM was not running.")
+    elif result.get("forced"):
+        waited = result.get("timeout_seconds", DEFAULT_SHUTDOWN_TIMEOUT)
+        print(f"macOS did not shut down within {waited:g} seconds. Forced the macOS VM to stop.")
+    elif result.get("shutdown") == "exited":
+        print("The macOS VM exited before the shutdown request was delivered.")
+    else:
+        print("The macOS VM shut down cleanly.")
+    return 0
+
+
+def _run_vm_disk_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    action = args.vm_command
+    if action == "disk-info":
+        payload = _server_api(server, "GET", "/api/runtime/vm/disk", timeout=60.0)
+        disk = payload.get("disk") if isinstance(payload.get("disk"), dict) else {}
+        return _print_disk_info(disk, bool(args.json))
+    if action == "disk-check":
+        payload = _server_api(server, "POST", "/api/runtime/vm/disk/check", {}, timeout=1800.0)
+        result = payload.get("check") if isinstance(payload.get("check"), dict) else {}
+        disk = payload.get("disk") if isinstance(payload.get("disk"), dict) else {}
+        if args.json:
+            print(json.dumps({"ok": result.get("ok"), **result, "disk": disk}, indent=2, ensure_ascii=False))
+        elif result.get("ok"):
+            print("Disk check passed. No errors were found.")
+            if result.get("output"):
+                print(result["output"])
+        else:
+            print("Disk check found errors:")
+            print(result.get("output") or "(no details)")
+        return 0 if result.get("ok") else 1
+    if action == "disk-compact":
+        payload = _server_api(server, "POST", "/api/runtime/vm/disk/compact", {}, timeout=1800.0)
+        result = payload.get("compact") if isinstance(payload.get("compact"), dict) else {}
+        disk = payload.get("disk") if isinstance(payload.get("disk"), dict) else {}
+        if args.json:
+            print(json.dumps({"ok": True, "compact": result, "disk": disk}, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Disk compacted: {format_bytes(result.get('before_bytes'))} -> {format_bytes(result.get('after_bytes'))} "
+            f"({format_bytes(result.get('reclaimed_bytes'))} reclaimed)."
+        )
+        return 0
+    if action == "disk-resize":
+        payload = _server_api(server, "POST", "/api/runtime/vm/disk/resize", {"size_gb": args.size_gb}, timeout=120.0)
+        result = payload.get("resize") if isinstance(payload.get("resize"), dict) else {}
+        disk = payload.get("disk") if isinstance(payload.get("disk"), dict) else {}
+        if args.json:
+            print(json.dumps({"ok": True, "resize": result, "disk": disk}, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Disk virtual size changed from {format_bytes(result.get('old_virtual_size_bytes'))} "
+            f"to {format_bytes(result.get('new_virtual_size_bytes'))}."
+        )
+        if result.get("note"):
+            print(result["note"])
+        return 0
+    return 2
+
+
+def _run_vm_setup_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    body: dict[str, Any] = {}
+    if getattr(args, "macos", None):
+        body["macos_version"] = args.macos
+    if getattr(args, "disk_gb", None) is not None:
+        body["disk_gb"] = args.disk_gb
+    if getattr(args, "force", False):
+        body["force"] = True
+    payload = _server_api(server, "POST", "/api/runtime/vm/setup", body, timeout=60.0)
+    state = payload.get("setup") if isinstance(payload.get("setup"), dict) else {}
+    if args.json:
+        try:
+            while state.get("running"):
+                time.sleep(0.25)
+                state = _server_api(server, "GET", "/api/runtime/vm/setup", timeout=60.0)
+        except KeyboardInterrupt:
+            try:
+                _server_api(server, "POST", "/api/runtime/vm/setup/cancel", {}, timeout=30.0)
+            except Exception:
+                pass
+            raise
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        return 0 if state.get("status") == "done" else 1
+    print(f"Preparing the local macOS VM ({state.get('macos_label')}, {state.get('disk_gb')} GB disk)…", flush=True)
+    seen: set[str] = set()
+    last_progress: tuple[Any, ...] | None = None
+    try:
+        while True:
+            state = _server_api(server, "GET", "/api/runtime/vm/setup", timeout=60.0)
+            for step in state.get("steps") or []:
+                if step["id"] not in seen and step.get("status") in ("done", "error", "canceled"):
+                    seen.add(str(step["id"]))
+                    symbol = {"done": "OK", "error": "FAIL", "canceled": "CANCELED"}[str(step.get("status"))]
+                    _print_setup_step(step, symbol)
+            if not state.get("running"):
+                break
+            active = next((step for step in state.get("steps") or [] if step.get("status") == "active"), None)
+            if active is not None:
+                progress = active.get("progress") or {}
+                total = int(progress.get("total") or 0)
+                done = int(progress.get("done") or 0)
+                percent = int(done * 100 / total) if total > 0 else None
+                key = (active["id"], percent // 10 if percent is not None else None)
+                if key != last_progress:
+                    last_progress = key
+                    suffix = f" ({percent}%)" if percent is not None else ""
+                    print(f"  ... {active.get('message') or active['label']}{suffix}", flush=True)
+            time.sleep(0.4)
+    except KeyboardInterrupt:
+        print("\nStopping the VM setup…", flush=True)
+        try:
+            _server_api(server, "POST", "/api/runtime/vm/setup/cancel", {}, timeout=30.0)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                state = _server_api(server, "GET", "/api/runtime/vm/setup", timeout=30.0)
+            except AppError:
+                break
+            if not state.get("running"):
+                break
+            time.sleep(0.4)
+        print("VM setup was canceled. Finished downloads are reused next time.")
+        return 130
+    if state.get("status") == "done":
+        print(f"\n{state.get('message')}")
+        print("Next: run `macrunner vm start`, then open the MacRunner web app and click Connect display.")
+        return 0
+    for step in state.get("steps") or []:
+        if step["id"] not in seen and step.get("status") != "pending":
+            symbol = {"done": "OK", "error": "FAIL", "canceled": "CANCELED"}.get(str(step.get("status")), "INFO")
+            _print_setup_step(step, symbol)
+    print(f"\nError: {state.get('message') or 'VM setup did not finish.'}", file=sys.stderr)
+    return 1
+
+
+def _run_vm_import_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    body: dict[str, Any] = {"path": args.folder}
+    if getattr(args, "macos", None):
+        body["macos_version"] = args.macos
+    try:
+        payload = _server_api(server, "POST", "/api/runtime/vm/import", body, timeout=1800.0)
+    except AppError as exc:
+        if not args.json:
+            raise
+        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, indent=2, ensure_ascii=False))
+        return 1
+    state = payload.get("setup") if isinstance(payload.get("setup"), dict) else {}
+    if args.json:
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        return 0
+    settings = _server_api(server, "GET", "/api/settings", timeout=60.0)
+    runtime = settings.get("runtime") if isinstance(settings.get("runtime"), dict) else {}
+    qemu = runtime.get("qemu") if isinstance(runtime.get("qemu"), dict) else {}
+    print(f"Imported VM files: {state.get('macos_label')} ({state.get('disk_gb')} GB disk).")
+    print(f"  Disk: {qemu.get('disk_image')}")
+    print(f"  QEMU: {qemu.get('qemu_dir')}")
+    print(f"\n{state.get('message')}")
+    print("Next: run `macrunner vm start`, then open the MacRunner web app and click Connect display.")
+    return 0
+
+
+def _wait_server_vm_backup(
+    server: dict[str, str], initial_payload: dict[str, Any], *, quiet: bool
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    payload = initial_payload
+    state = payload.get("operation") if isinstance(payload.get("operation"), dict) else {}
+    last_bucket: Any = None
+    try:
+        while True:
+            status = str(state.get("status") or "")
+            if status not in ("running", "canceling"):
+                return status or "error", state, payload
+            if not quiet:
+                percent = int(round(float(state.get("progress") or 0) * 100))
+                bucket = (state.get("phase"), status, percent // 10)
+                if bucket != last_bucket:
+                    last_bucket = bucket
+                    print(f"  {_vm_backup_progress_line(state)}", flush=True)
+            time.sleep(0.25)
+            payload = _server_api(server, "GET", "/api/runtime/vm/backups", timeout=60.0)
+            state = payload.get("operation") if isinstance(payload.get("operation"), dict) else state
+    except KeyboardInterrupt:
+        action_kind = state.get("action") or "backup"
+        action_label = "backup" if action_kind == "backup" else "restore"
+        if not quiet:
+            print(f"\nStopping the VM disk {action_label}...", flush=True)
+        try:
+            canceled_payload = _server_api(server, "POST", "/api/runtime/vm/backups/cancel", {}, timeout=30.0)
+            if isinstance(canceled_payload.get("operation"), dict):
+                payload = canceled_payload
+                state = canceled_payload["operation"]
+        except Exception:
+            pass
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                payload = _server_api(server, "GET", "/api/runtime/vm/backups", timeout=30.0)
+            except AppError:
+                break
+            current = payload.get("operation")
+            if isinstance(current, dict):
+                state = current
+            if str(state.get("status") or "") not in ("running", "canceling"):
+                break
+            time.sleep(0.25)
+        status = str(state.get("status") or "")
+        if status == "done":
+            return "done", state, payload
+        if quiet:
+            print(json.dumps({"ok": False, "canceled": True, "operation": state}, indent=2, ensure_ascii=False))
+        else:
+            print(state.get("message") or f"VM disk {action_label} canceled.", flush=True)
+        return "interrupted", state, payload
+
+
+def _run_vm_backup_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    action = args.backup_command
+    if action == "list":
+        payload = _server_api(server, "GET", "/api/runtime/vm/backups", timeout=60.0)
+        return _print_vm_backup_list(payload, bool(args.json))
+    if action == "create":
+        payload = _server_api(
+            server,
+            "POST",
+            "/api/runtime/vm/backups",
+            {"background": True, "label": getattr(args, "label", None)},
+            timeout=120.0,
+        )
+        status, state, final_payload = _wait_server_vm_backup(server, payload, quiet=bool(args.json))
+        if status == "interrupted":
+            return 130
+        if status != "done":
+            return _vm_backup_failure(state, as_json=bool(args.json), action="create")
+        backup = state.get("backup") or {}
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": True, "backup": backup, **{k: v for k, v in final_payload.items() if k != "ok"}},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"Created VM disk backup {backup.get('id')}: {backup.get('label')} ({format_bytes(backup.get('bytes'))}).")
+        if backup.get("sha256"):
+            print(f"Recorded SHA-256 checksum: {backup['sha256']}")
+        folder = Path(str(final_payload.get("dir") or default_data_dir() / "vm" / "backups")) / str(backup.get("id") or "")
+        print(f"Folder: {folder}")
+        _print_backup_cleanup(state.get("cleanup"))
+        return 0
+    if action == "restore":
+        backup_id = quote(str(args.id), safe="")
+        payload = _server_api(
+            server,
+            "POST",
+            f"/api/runtime/vm/backups/{backup_id}/restore",
+            {"background": True},
+            timeout=120.0,
+        )
+        status, state, final_payload = _wait_server_vm_backup(server, payload, quiet=bool(args.json))
+        if status == "interrupted":
+            return 130
+        if status != "done":
+            return _vm_backup_failure(state, as_json=bool(args.json), action="restore")
+        result = {
+            "restored": state.get("restored"),
+            "safety_backup": state.get("safety_backup"),
+            "checksum": state.get("checksum"),
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": True, **result, **{k: v for k, v in final_payload.items() if k != "ok"}},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        restored = result.get("restored") or {}
+        if (result.get("checksum") or {}).get("verified"):
+            print("Verified the backup checksum (SHA-256).")
+        print(f"Restored the macOS disk from backup {restored.get('id')} ({restored.get('label')}).")
+        safety = result.get("safety_backup")
+        if safety:
+            print(f"Saved the previous disk as safety backup {safety.get('id')}.")
+        _print_backup_cleanup(state.get("cleanup"))
+        return 0
+    if action == "remove":
+        backup_id = quote(str(args.id), safe="")
+        payload = _server_api(server, "DELETE", f"/api/runtime/vm/backups/{backup_id}", timeout=600.0)
+        removed = payload.get("removed_backup") or {}
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": True, "removed_backup": removed, **{k: v for k, v in payload.items() if k != "ok"}},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"Removed VM disk backup {removed.get('id')} ({removed.get('label')}).")
+        return 0
+    return 2
+
+
+def _run_vm_command_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
+    action = args.vm_command
+    if action == "backup":
+        return _run_vm_backup_via_server(server, args)
+    if action in ("disk-info", "disk-check", "disk-compact", "disk-resize"):
+        return _run_vm_disk_via_server(server, args)
+    if action == "setup":
+        return _run_vm_setup_via_server(server, args)
+    if action == "import":
+        return _run_vm_import_via_server(server, args)
+    if action == "setup-status":
+        payload = _server_api(server, "GET", "/api/runtime/vm/setup", timeout=120.0)
+        state = payload.get("setup") if isinstance(payload.get("setup"), dict) else payload
+        return _print_vm_setup_status(state, bool(args.json))
+    if action == "start":
+        payload = _server_api(server, "POST", "/api/runtime/qemu/start", {}, timeout=120.0)
+        if payload.get("already_running"):
+            print(f"The VM is already running (process {payload.get('pid')}).")
+        else:
+            print(f"Started the macOS VM (process {payload.get('pid')}). Log: {payload.get('log_path')}")
+        return 0
+    if action == "stop":
+        timeout_value = getattr(args, "timeout", None)
+        body = {"timeout_seconds": timeout_value} if timeout_value is not None else {}
+        wait = float(timeout_value if timeout_value is not None else DEFAULT_SHUTDOWN_TIMEOUT) + 30.0
+        payload = _server_api(server, "POST", "/api/runtime/qemu/stop", body, timeout=max(30.0, wait))
+        return _print_vm_stop_result(payload)
+    if action == "status":
+        payload = _server_api(server, "GET", "/api/runtime/status?refresh=1", timeout=120.0)
+        runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
+        vm = runtime.get("vm") if isinstance(runtime.get("vm"), dict) else {}
+        print("running" if vm.get("running") else "stopped")
+        if vm.get("running"):
+            print(f"pid: {vm.get('pid')}")
+            print(f"started: {vm.get('started_at')}")
+        print(f"log: {default_data_dir() / 'logs' / 'qemu.log'}")
+        return 0
+    if action == "logs":
+        payload = _server_api(server, "GET", f"/api/runtime/qemu/logs?lines={int(args.lines)}", timeout=60.0)
+        print(payload.get("logs") or "(no VM log output yet)")
+        return 0
+    if action == "command":
+        payload = _server_api(server, "GET", "/api/runtime/qemu/command", timeout=60.0)
+        print(payload.get("command") or "")
+        return 0
+    return 2
+
+
 def cmd_vm(args: argparse.Namespace) -> int:
+    server = _live_server()
+    if server is not None:
+        return _run_vm_command_via_server(server, args)
     context = _context()
     action = args.vm_command
     if action == "backup":
@@ -1371,17 +2444,7 @@ def cmd_vm(args: argparse.Namespace) -> int:
             print(f"Started the macOS VM (process {result.get('pid')}). Log: {result.get('log_path')}")
         return 0
     if action == "stop":
-        result = context.runtime.stop_vm(timeout=getattr(args, "timeout", None))
-        if not result.get("was_running"):
-            print("The VM was not running.")
-        elif result.get("forced"):
-            waited = result.get("timeout_seconds", DEFAULT_SHUTDOWN_TIMEOUT)
-            print(f"macOS did not shut down within {waited:g} seconds. Forced the macOS VM to stop.")
-        elif result.get("shutdown") == "exited":
-            print("The macOS VM exited before the shutdown request was delivered.")
-        else:
-            print("The macOS VM shut down cleanly.")
-        return 0
+        return _print_vm_stop_result(context.runtime.stop_vm(timeout=getattr(args, "timeout", None)))
     if action == "status":
         state = context.qemu.status()
         print("running" if state["running"] else "stopped")
@@ -1400,7 +2463,15 @@ def cmd_vm(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="macrunner", description="Install and run macOS apps from Windows through a local macOS VM (remote Mac optional).")
+    parser = argparse.ArgumentParser(
+        prog="macrunner",
+        description="Install and run macOS apps from Windows through a local macOS VM (remote Mac optional).",
+        epilog=(
+            "When MacRunner is running, install, logs, list, launch, quit, remove, preflight, doctor, "
+            "diagnostics, support-bundle, runtime, vm, send, receive, cleanup, mac-apps, and return-app use "
+            "the running server. The queue commands always need a running server."
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
@@ -1412,43 +2483,44 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--tray", action="store_true", help="Keep MacRunner in the Windows tray and do not open the browser")
     serve.set_defaults(func=cmd_serve)
 
-    install = sub.add_parser("install", help="Install a .dmg, .zip, or .app into the library")
+    server_note = "Uses the running MacRunner server when it is up."
+    install = sub.add_parser("install", help="Install a .dmg, .zip, or .app into the library (uses the running server when it is up)", epilog=server_note)
     install.add_argument("path", help="Path to a DMG, ZIP, or .app bundle")
     install.add_argument("--json", action="store_true", help="Print the result as JSON")
     install.set_defaults(func=cmd_install)
 
-    logs_cmd = sub.add_parser("logs", help="List or export saved install logs")
+    logs_cmd = sub.add_parser("logs", help="List or export saved install logs (uses the running server when it is up)", epilog=server_note)
     logs_cmd.add_argument("--limit", type=int, default=20, help="Number of recent logs to show")
     logs_cmd.add_argument("--json", action="store_true", help="Print the log list as JSON")
     logs_cmd.add_argument("--export", metavar="ID", help="Export one log id or 'latest'")
     logs_cmd.add_argument("-o", "--output", metavar="FILE", help="Output file for --export, or - for stdout")
     logs_cmd.set_defaults(func=cmd_logs)
 
-    list_cmd = sub.add_parser("list", help="List installed apps")
+    list_cmd = sub.add_parser("list", help="List installed apps (uses the running server when it is up)", epilog=server_note)
     list_cmd.add_argument("--json", action="store_true", help="Print JSON")
     list_cmd.set_defaults(func=cmd_list)
 
-    launch = sub.add_parser("launch", help="Launch an installed app on the Mac")
+    launch = sub.add_parser("launch", help="Launch an installed app on the Mac (uses the running server when it is up)", epilog=server_note)
     launch.add_argument("app", help="App id, name, or bundle id")
     launch.set_defaults(func=cmd_launch)
 
-    quit_cmd = sub.add_parser("quit", help="Quit a running app on the Mac")
+    quit_cmd = sub.add_parser("quit", help="Quit a running app on the Mac (uses the running server when it is up)", epilog=server_note)
     quit_cmd.add_argument("app", help="App id, name, or bundle id")
     quit_cmd.set_defaults(func=cmd_quit)
 
-    remove = sub.add_parser("remove", help="Remove an app from this PC and the Mac")
+    remove = sub.add_parser("remove", help="Remove an app from this PC and the Mac (uses the running server when it is up)", epilog=server_note)
     remove.add_argument("app", help="App id, name, or bundle id")
     remove.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
     remove.set_defaults(func=cmd_remove)
 
-    doctor = sub.add_parser("doctor", help="Check MacRunner, DMG tools, SSH, QEMU, and the Mac connection")
+    doctor = sub.add_parser("doctor", help="Check MacRunner, DMG tools, SSH, QEMU, and the Mac connection (uses the running server when it is up)", epilog=server_note)
     doctor.add_argument("--json", action="store_true", help="Print JSON")
     doctor.set_defaults(func=cmd_doctor)
 
-    diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON")
+    diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON (uses the running server when it is up)", epilog=server_note)
     diagnostics.set_defaults(func=cmd_diagnostics)
 
-    preflight = sub.add_parser("preflight", help="Check the Mac connection before installing an app")
+    preflight = sub.add_parser("preflight", help="Check the Mac connection before installing an app (uses the running server when it is up)", epilog=server_note)
     preflight.add_argument("app", nargs="?", help="Optional app id, name, or bundle id to check against the Mac")
     preflight.add_argument("--all", action="store_true", help="Check every library app with one Mac target")
     preflight.add_argument(
@@ -1472,33 +2544,35 @@ def build_parser() -> argparse.ArgumentParser:
     verify_windows.set_defaults(func=cmd_verify_windows)
 
     support_bundle = sub.add_parser(
-        "support-bundle", help="Save one redacted ZIP with diagnostics, setup, VM, launch, and install logs"
+        "support-bundle",
+        help="Save one redacted ZIP with diagnostics, setup, VM, launch, and install logs (uses the running server when it is up)",
+        epilog=server_note,
     )
     support_bundle.add_argument("-o", "--output", metavar="FILE", help="Output file, or - for stdout (default: current folder)")
     support_bundle.set_defaults(func=cmd_support_bundle)
 
-    send = sub.add_parser("send", help="Send one file to the Mac through SSH")
+    send = sub.add_parser("send", help="Send one file to the Mac through SSH (uses the running server when it is up)", epilog=server_note)
     send.add_argument("path", help="Local file to send")
     send.add_argument("--folder", default="MacRunner", help="Destination folder inside the Mac user's home (default: MacRunner)")
     send.add_argument("--json", action="store_true", help="Print JSON")
     send.set_defaults(func=cmd_send)
 
-    receive = sub.add_parser("receive", help="Download one file from the Mac through SSH")
+    receive = sub.add_parser("receive", help="Download one file from the Mac through SSH (uses the running server when it is up)", epilog=server_note)
     receive.add_argument("remote_path", help="File path on the Mac, such as ~/Documents/report.pdf")
     receive.add_argument("--output", "-o", default=None, help="Local file or folder path (default: current folder)")
     receive.add_argument("--json", action="store_true", help="Print JSON")
     receive.set_defaults(func=cmd_receive)
 
-    mac_apps = sub.add_parser("mac-apps", help="List apps in /Applications and ~/Applications on the Mac")
+    mac_apps = sub.add_parser("mac-apps", help="List apps in /Applications and ~/Applications on the Mac (uses the running server when it is up)", epilog=server_note)
     mac_apps.add_argument("--json", action="store_true", help="Print JSON")
     mac_apps.set_defaults(func=cmd_mac_apps)
 
-    return_app = sub.add_parser("return-app", help="Copy an installed app from the Mac into the library")
+    return_app = sub.add_parser("return-app", help="Copy an installed app from the Mac into the library (uses the running server when it is up)", epilog=server_note)
     return_app.add_argument("app", help="App name or path in /Applications on the Mac")
     return_app.add_argument("--json", action="store_true", help="Print JSON")
     return_app.set_defaults(func=cmd_return_app)
 
-    cleanup = sub.add_parser("cleanup", help="Show or remove old MacRunner caches and temporary files")
+    cleanup = sub.add_parser("cleanup", help="Show or remove old MacRunner caches and temporary files (uses the running server when it is up)", epilog=server_note)
     cleanup.add_argument("--clean", action="store_true", help="Remove safe reclaimable items")
     cleanup.add_argument("--ids", nargs="*", default=None, help="Limit cleanup to these item ids")
     cleanup.add_argument("--json", action="store_true", help="Print JSON")
@@ -1531,7 +2605,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_move.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
     queue_move.set_defaults(func=cmd_queue)
 
-    runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime")
+    runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime (uses the running server when it is up)", epilog=server_note)
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)
     runtime_test = runtime_sub.add_parser("test", help="Test the connection to the Mac or VM")
     runtime_test.set_defaults(func=cmd_runtime)
@@ -1541,7 +2615,7 @@ def build_parser() -> argparse.ArgumentParser:
     runtime_ssh_key.add_argument("--json", action="store_true", help="Print JSON")
     runtime_ssh_key.set_defaults(func=cmd_runtime)
 
-    vm = sub.add_parser("vm", help="Control the managed QEMU macOS VM")
+    vm = sub.add_parser("vm", help="Control the managed QEMU macOS VM (uses the running server when it is up)", epilog=server_note)
     vm_sub = vm.add_subparsers(dest="vm_command", required=True)
     for name, help_text in (("start", "Start the VM"), ("status", "Show VM status"), ("command", "Show the QEMU command (OSK hidden)")):
         vm_sub.add_parser(name, help=help_text).set_defaults(func=cmd_vm)

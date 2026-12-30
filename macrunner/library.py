@@ -15,6 +15,25 @@ class LibraryError(AppError):
     code = "library_error"
 
 
+def match_app_record(records: list[dict[str, Any]], identifier: str) -> dict[str, Any] | None:
+    """Find an app by id, bundle id, or (case-insensitive) name."""
+    if is_valid_app_id(identifier):
+        for record in records:
+            if str(record.get("id") or "") == identifier:
+                return dict(record)
+    lowered = identifier.strip().lower()
+    for record in records:
+        if str(record.get("bundle_id") or "").lower() == lowered:
+            return dict(record)
+    for record in records:
+        if str(record.get("name") or "").lower() == lowered:
+            return dict(record)
+    for record in records:
+        if str(record.get("bundle_name") or "").lower() in (lowered, lowered + ".app"):
+            return dict(record)
+    return None
+
+
 class Library:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
@@ -60,21 +79,7 @@ class Library:
         """Find an app by id, bundle id, or (case-insensitive) name."""
         with self._lock:
             records = list(self._load_locked().values())
-        if is_valid_app_id(identifier) and identifier in {str(r.get("id")) for r in records}:
-            with self._lock:
-                record = self._load_locked().get(identifier)
-                return dict(record) if record else None
-        lowered = identifier.strip().lower()
-        for record in records:
-            if str(record.get("bundle_id") or "").lower() == lowered:
-                return dict(record)
-        for record in records:
-            if str(record.get("name") or "").lower() == lowered:
-                return dict(record)
-        for record in records:
-            if str(record.get("bundle_name") or "").lower() in (lowered, lowered + ".app"):
-                return dict(record)
-        return None
+        return match_app_record(records, identifier)
 
     def app_dir(self, app_id: str) -> Path:
         if not is_valid_app_id(app_id):
