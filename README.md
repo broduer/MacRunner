@@ -221,7 +221,7 @@ The queue and its pause state are saved to `<data folder>/install_queue.json`. I
 
 The **Saved job history** card on the Runtime page lists recent install jobs and launch jobs, newest first. Each row shows the app or file name, finish time, status, and error message when a job failed. The card shows running jobs too. **Refresh** reloads both lists. **Clear history** asks for confirmation, then removes finished jobs from `install_jobs.json` or `launch_jobs.json`. Running jobs stay in the list. Upload sessions and installed apps are not changed. `POST /api/install/jobs/clear` and `POST /api/launch/jobs/clear` return `{"ok": true, "cleared": n, "kept": m, "jobs": [...]}`.
 
-From the command line, `macrunner jobs list [--kind all|install|launch] [--json]` prints the same saved jobs. Each row shows the job id, kind, status, start time, name, and details. `macrunner jobs clear --yes [--kind all|install|launch] [--json]` removes finished jobs, keeps running jobs, and reports how many finished jobs it removed. `jobs clear` needs `--yes`. When MacRunner is running, `jobs` uses the running server. When MacRunner is not running, `jobs` reads and clears the local job files directly.
+From the command line, `macrunner jobs list [--kind all|install|launch] [--json]` prints the same saved jobs. Each row shows the job id, kind, status, start time, name, and details. `macrunner jobs clear --yes [--kind all|install|launch] [--json]` removes finished jobs, keeps running jobs, and reports how many finished jobs it removed. `jobs clear` needs `--yes`. `macrunner jobs retry <id> [--json]` retries a failed install job with its saved upload. It refuses a running install and refuses launch jobs. `macrunner jobs cancel <id> --yes [--json]` cancels one running install or launch job. It needs `--yes`, refuses a finished job, and never cancels a job that is not running. When MacRunner is running, `jobs` uses the running server. When MacRunner is not running, `jobs` reads, clears, retries, or cancels with the local job files and managers directly.
 
 ## File transfer with the Mac
 
@@ -310,14 +310,16 @@ python -m macrunner queue pause [--off|--resume] [--json]
 python -m macrunner queue move <item-id> up|down [--json]
 python -m macrunner jobs list [--kind all|install|launch] [--json]
 python -m macrunner jobs clear --yes [--kind all|install|launch] [--json]
-python -m macrunner completion bash|zsh
+python -m macrunner jobs retry <id> [--json]
+python -m macrunner jobs cancel <id> --yes [--json]
+python -m macrunner completion bash|zsh|powershell
 ```
 
 When MacRunner is running (`macrunner serve`, the tray, or the installed app), these commands send their work to the running server: `install`, `logs`, `list`, `launch`, `quit`, `remove`, `preflight`, `doctor`, `diagnostics`, `support-bundle`, `runtime`, `vm`, `send`, `receive`, `jobs`, `cleanup`, `mac-apps`, and `return-app`. Installs and launches become server jobs, so they appear in the web UI **Saved job history** and use the same install and launch state. `macrunner install` uploads the file or `.app` folder to the server with a renewable upload lease, releases the lease before install starts, then follows the install job and prints its steps. A `.pkg`-only DMG error keeps the upload session, so you can continue with the web UI guide. `macrunner preflight` saves the same report and updates the tray badge. The `vm` commands use the server's VM setup, backup, disk, and QEMU state, so progress and status match the web UI. When MacRunner is not running, these commands use the data folder directly. Queue commands except `queue remove` need a running server; `queue remove` uses the running server when it is up and the local queue file otherwise. `macrunner verify-windows` runs directly; local `vm` commands share the VM operation lock with the server. `macrunner send` uploads the file to the server with a renewable upload lease, then lets the server send it to the Mac through SSH. `macrunner receive` asks the server to download the file from the Mac, then receives the bytes from the server.
 
 ### Shell completion
 
-Print and load completion for bash or zsh:
+Print and load completion for bash, zsh, or PowerShell (7.2 or newer):
 
 ```
 # bash
@@ -325,9 +327,11 @@ eval "$(macrunner completion bash)"
 # zsh (load the zsh completion system first when it is not loaded)
 autoload -Uz compinit && compinit
 eval "$(macrunner completion zsh)"
+# PowerShell 7.2 or newer
+macrunner completion powershell | Out-String | Invoke-Expression
 ```
 
-To keep completion in new shells, add the matching line to `~/.bashrc` for bash, or after `compinit` in `~/.zshrc` for zsh. Completion offers command names, subcommands, and library app names for `launch`, `quit`, `remove`, `preflight`, and `queue add`. It reads the local library index directly. It does not call the running server or the network. Set `MACRUNNER_PYTHON` to a Python interpreter path if the printed path is not valid.
+To keep completion in new shells, add the matching line to `~/.bashrc` for bash, after `compinit` in `~/.zshrc` for zsh, or to your PowerShell profile (`$PROFILE`). Completion offers command names, subcommands, flags, choices such as `--kind` (`all`, `install`, `launch`), saved job and queue item ids, and library app names for `launch`, `quit`, `remove`, `preflight`, and `queue add`. It reads local files only: `library.json`, `install_jobs.json`, `launch_jobs.json`, and `install_queue.json`. It does not call the running server or the network, and it returns no candidates when a file is missing or invalid. Set `MACRUNNER_PYTHON` to a Python interpreter path if the printed path is not valid.
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:
 
