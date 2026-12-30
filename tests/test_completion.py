@@ -79,6 +79,7 @@ class CompletionHelperTests(unittest.TestCase):
                 "jobs": [
                     {"id": "5555555555555555", "kind": "launch", "app_id": "aaaaaaaaaaaa", "status": "running"},
                     {"id": "6666666666666666", "kind": "launch", "app_id": "bbbbbbbbbbbb", "status": "done"},
+                    {"id": "8888888888888888", "kind": "launch", "app_id": "bbbbbbbbbbbb", "status": "canceled"},
                 ]
             },
         )
@@ -109,9 +110,13 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(set(complete.COMMANDS), set(cli.COMMANDS))
         self.assertEqual(complete.complete(["macrunner", "jo"], 1), ["jobs"])
         self.assertIn("completion", complete.complete(["macrunner", "c"], 1))
-        self.assertEqual(complete.complete(["macrunner", "jobs", ""], 2), ["list", "clear", "retry", "cancel"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", ""], 2),
+            ["list", "show", "clear", "retry", "cancel"],
+        )
         self.assertEqual(complete.complete(["macrunner", "jobs", "cl"], 2), ["clear"])
         self.assertIn("remove", complete.complete(["macrunner", "queue", ""], 2))
+        self.assertIn("prune", complete.complete(["macrunner", "queue", ""], 2))
         self.assertIn("backup", complete.complete(["macrunner", "vm", ""], 2))
         self.assertEqual(
             complete.complete(["macrunner", "vm", "backup", ""], 3),
@@ -162,6 +167,11 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(complete.complete(["macrunner", "queue", "remove", "--y"], 3), ["--yes"])
         self.assertEqual(complete.complete(["macrunner", "queue", "remove", "--j"], 3), ["--json"])
         self.assertEqual(
+            complete.complete(["macrunner", "queue", "prune", "--"], 3),
+            ["--finished", "--yes", "--json", "--help"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "prune", "--f"], 3), ["--finished"])
+        self.assertEqual(
             complete.complete(["macrunner", "jobs", "clear", "--kind", ""], 4),
             ["all", "install", "launch"],
         )
@@ -172,7 +182,22 @@ class CompletionHelperTests(unittest.TestCase):
             ["--kind", "--json", "--help"],
         )
 
-        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 3), ["2222222222222222"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 3), ["2222222222222222", "8888888888888888"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "show", ""], 3),
+            [
+                "1111111111111111",
+                "2222222222222222",
+                "3333333333333333",
+                "4444444444444444",
+                "5555555555555555",
+                "6666666666666666",
+                "7777777777777777",
+                "8888888888888888",
+            ],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "show", "3"], 3), ["3333333333333333"])
+        self.assertEqual(complete.complete(["macrunner", "jobs", "show", "--"], 3), ["--json", "--help"])
         self.assertEqual(
             complete.complete(["macrunner", "jobs", "cancel", ""], 3),
             ["4444444444444444", "5555555555555555"],
@@ -198,7 +223,10 @@ class CompletionHelperTests(unittest.TestCase):
         )
         self.assertEqual(complete.complete(["macrunner", "queue", "move", "aaaaaaaaaaaaaaaa", "u"], 4), ["up"])
         self.assertEqual(complete.complete(["macrunner", "completion", ""], 3), ["bash", "zsh", "powershell"])
-        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 4), ["2222222222222222"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "retry", ""], 4),
+            ["2222222222222222", "8888888888888888"],
+        )
         self.assertEqual(complete.complete(["macrunner", "remove", "--y"], 2), ["--yes"])
         self.assertEqual(complete.complete(["macrunner", "logs", "--j"], 2), ["--json"])
         self.assertEqual(complete.complete(["macrunner", "vm", "setup", "--macos", "s"], 4), ["sonoma", "sequoia"])
@@ -213,7 +241,14 @@ class CompletionHelperTests(unittest.TestCase):
         (self.home / "library.json").unlink()
         self.assertEqual(complete.complete(["macrunner", "launch", ""], 2), [])
         self._write_saved_state()
-        self.assertEqual(complete.complete(["macrunner", "jobs", "retry", ""], 3), ["2222222222222222"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "retry", ""], 3),
+            ["2222222222222222", "8888888888888888"],
+        )
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "show", ""], 3),
+            ["1111111111111111", "2222222222222222", "3333333333333333", "4444444444444444", "5555555555555555", "6666666666666666", "7777777777777777", "8888888888888888"],
+        )
         self.assertEqual(complete.complete(["macrunner", "jobs", "cancel", "--y"], 3), ["--yes"])
         self.assertEqual(complete.complete(["macrunner", "jobs", "clear", "--kind", "i"], 4), ["install"])
 

@@ -25,6 +25,7 @@ from macrunner.support import (
     EMPTY_LOG_TEXT,
     build_setup_log,
     build_support_bundle,
+    redact_job_text,
     redact_text,
     support_bundle_entries,
     trim_log_text,
@@ -68,6 +69,53 @@ class SupportRedactionTests(unittest.TestCase):
         cleaned = redact_text("proxy pw and pw again", config=config)
         self.assertNotIn("pw", cleaned)
         self.assertEqual(cleaned, "proxy *** and *** again")
+
+    def test_redact_job_text_hides_auth_prefixed_secrets_and_absolute_paths(self):
+        source = (
+            "Authorization: Bearer SECRET-LEAK-1\n"
+            "Authorization: Basic U0VDUkVULUxFQUstMg==\n"
+            "access_token=SECRET-LEAK-2 refresh_token=SECRET-LEAK-3 client_secret=SECRET-LEAK-4\n"
+            "C:/Users/Alice/Secret.dmg and C:\\Users\\Alice\\My Folder\\Secret.dmg\n"
+            "and /tmp/My Folder/Secret.dmg, done\n"
+            "https://example.test/api/route stays visible\n"
+        )
+        cleaned = redact_job_text(source)
+        for secret in (
+            "SECRET-LEAK-1",
+            "SECRET-LEAK-2",
+            "SECRET-LEAK-3",
+            "SECRET-LEAK-4",
+            "U0VDUkVULUxFQUstMg==",
+            "C:/Users/Alice/Secret.dmg",
+            "C:\\Users\\Alice\\My Folder\\Secret.dmg",
+            "/tmp/My Folder/Secret.dmg",
+        ):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("Authorization: ***", cleaned)
+        self.assertIn("access_token=***", cleaned)
+        self.assertIn("refresh_token=***", cleaned)
+        self.assertIn("client_secret=***", cleaned)
+        self.assertIn("[local path]", cleaned)
+        self.assertIn("https://example.test/api/route stays visible", cleaned)
+
+    def test_redact_job_value_masks_prefixed_and_camel_case_secret_keys(self):
+        from macrunner.support import redact_job_value
+
+        cleaned = redact_job_value(
+            {
+                "access_token": "LEAK-1",
+                "clientSecret": "LEAK-2",
+                "session_id": "LEAK-3",
+                "log_id": "0123456789abcdef",
+                "nested": [{"proxy_password": "LEAK-4", "note": "safe"}],
+            }
+        )
+        self.assertEqual(cleaned["access_token"], "***")
+        self.assertEqual(cleaned["clientSecret"], "***")
+        self.assertEqual(cleaned["session_id"], "***")
+        self.assertEqual(cleaned["log_id"], "0123456789abcdef")
+        self.assertEqual(cleaned["nested"][0]["proxy_password"], "***")
+        self.assertEqual(cleaned["nested"][0]["note"], "safe")
 
     def test_trim_log_text_keeps_the_newest_lines(self):
         source = "OLD-MARKER\n" + ("x" * 80) + "\nNEW-MARKER\n"

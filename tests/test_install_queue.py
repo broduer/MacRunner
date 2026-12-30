@@ -481,6 +481,72 @@ class InstallQueueTests(unittest.TestCase):
         restarted = self._manager()
         self.assertEqual([item["app_id"] for item in restarted.snapshot()["items"]], ["aaaaaaaaaaaa"])
 
+    def test_prune_finished_removes_only_done_failed_canceled_and_keeps_active(self):
+        self.library.records["eeeeeeeeeeee"] = make_record("eeeeeeeeeeee", "App Five")
+        queue = self._manager()
+        done_item = queue.add("aaaaaaaaaaaa")
+        queue.wait(10)
+        self.assertEqual(next(item for item in queue.items() if item["id"] == done_item["id"])["status"], "done")
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError("The Mac disk is full.", code="remote_error")
+        failed_item = queue.add("bbbbbbbbbbbb")
+        queue.wait(10)
+        self.assertEqual(next(item for item in queue.items() if item["id"] == failed_item["id"])["status"], "failed")
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        cancel_item = queue.add("cccccccccccc")
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in queue.items() if item["id"] == cancel_item["id"])["status"] == "running",
+            label="cancel item running before prune",
+        )
+        self.assertTrue(queue.cancel(cancel_item["id"]))
+        gate.set()
+        canceled = queue.wait(10)
+        self.assertEqual(next(item for item in canceled["items"] if item["id"] == cancel_item["id"])["status"], "canceled")
+
+        running_gate = threading.Event()
+        running_reached = threading.Event()
+        self.host.gates["dddddddddddd"] = running_gate
+        self.host.reached["dddddddddddd"] = running_reached
+        running_item = queue.add("dddddddddddd")
+        try:
+            self.assertTrue(running_reached.wait(5))
+            wait_until(
+                lambda: next(item for item in queue.items() if item["id"] == running_item["id"])["status"] == "running",
+                label="running item before prune",
+            )
+            queue.set_paused(True)
+            waiting_item = queue.add("eeeeeeeeeeee")
+            before = queue.snapshot()
+            self.assertEqual(
+                [item["status"] for item in before["items"]],
+                ["done", "failed", "canceled", "running", "waiting"],
+            )
+            finished_ids = {
+                item["id"] for item in before["items"] if item["status"] in ("done", "failed", "canceled")
+            }
+            result = queue.prune_finished()
+            self.assertEqual(result["removed"], 3)
+            self.assertEqual(set(result["removed_ids"]), finished_ids)
+            self.assertEqual(
+                [(item["id"], item["status"], item["position"]) for item in result["items"]],
+                [(running_item["id"], "running", 1), (waiting_item["id"], "waiting", 2)],
+            )
+            saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in saved["items"]], [running_item["id"], waiting_item["id"]])
+            second = queue.prune_finished()
+            self.assertEqual(second["removed"], 0)
+            self.assertEqual([item["id"] for item in second["items"]], [running_item["id"], waiting_item["id"]])
+        finally:
+            running_gate.set()
+        finished = queue.wait(10)
+        statuses = {item["id"]: item["status"] for item in finished["items"]}
+        self.assertEqual(statuses[running_item["id"]], "done")
+        self.assertEqual(statuses[waiting_item["id"]], "waiting")
+
     def test_add_rejects_unknown_or_invalid_app(self):
         queue = self._manager()
         for app_id, code in (("", "bad_request"), ("deadbeefcafe", "app_not_found")):
@@ -788,6 +854,12 @@ class CliQueueTests(unittest.TestCase):
             (remove_args.queue_command, remove_args.item, remove_args.yes, remove_args.json),
             ("remove", "0123456789abcdef", True, True),
         )
+        prune_args = parser.parse_args(["queue", "prune", "--finished", "--yes", "--json"])
+        self.assertEqual(
+            (prune_args.queue_command, prune_args.finished, prune_args.yes, prune_args.json),
+            ("prune", True, True, True),
+        )
+        self.assertEqual(prune_args.func, cli.cmd_queue)
         self.assertFalse(parser.parse_args(["queue", "pause"]).off)
         self.assertTrue(parser.parse_args(["queue", "pause", "--off"]).off)
         self.assertTrue(parser.parse_args(["queue", "pause", "--resume"]).off)
@@ -799,7 +871,7 @@ class CliQueueTests(unittest.TestCase):
             parser.parse_args(["queue", "--help"])
         self.assertEqual(caught.exception.code, 0)
         help_text = help_out.getvalue()
-        for marker in ("list", "add", "retry", "cancel", "remove", "pause", "move", "--off"):
+        for marker in ("list", "add", "retry", "cancel", "remove", "prune", "pause", "move", "--off"):
             self.assertIn(marker, help_text)
         pause_help = io.StringIO()
         with redirect_stdout(pause_help), self.assertRaises(SystemExit) as caught:
@@ -993,6 +1065,150 @@ class CliQueueTests(unittest.TestCase):
         code, out = self._run(["queue", "remove", "0000000000000000", "--yes", "--json"])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_found")
+
+    def test_cli_queue_prune_requires_yes_and_finished_flag(self):
+        self._run(["queue", "pause", "--json"])
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        waiting_id = payload["item"]["id"]
+        with mock.patch("macrunner.cli._live_server", side_effect=AssertionError("server must not be checked")):
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = cli.main(["queue", "prune", "--finished"])
+            self.assertEqual(code, 1)
+            self.assertIn("Use --yes", err.getvalue())
+            code, out = self._run(["queue", "prune", "--finished", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "confirmation_required")
+            code, out = self._run(["queue", "prune", "--yes", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "bad_request")
+            self.assertIn("--finished", json.loads(out)["error"]["message"])
+        self.assertEqual([item["id"] for item in self.queue.snapshot()["items"]], [waiting_id])
+
+    def test_cli_queue_prune_removes_finished_through_server(self):
+        self.library.records["eeeeeeeeeeee"] = make_record("eeeeeeeeeeee", "App Five")
+        code, out = self._run(["queue", "add", "App One", "--json"])
+        self.assertEqual(code, 0)
+        one_id = json.loads(out)["item"]["id"]
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == one_id)["status"], "done")
+
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError("The Mac disk is full.", code="remote_error")
+        code, out = self._run(["queue", "add", "App Two", "--json"])
+        self.assertEqual(code, 0)
+        two_id = json.loads(out)["item"]["id"]
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == two_id)["status"], "failed")
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        code, out = self._run(["queue", "add", "App Three", "--json"])
+        self.assertEqual(code, 0)
+        three_id = json.loads(out)["item"]["id"]
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(item for item in self.queue.items() if item["id"] == three_id)["status"] == "running",
+            label="App Three running before prune",
+        )
+        self.assertTrue(self.queue.cancel(three_id))
+        gate.set()
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == three_id)["status"], "canceled")
+
+        running_gate = threading.Event()
+        running_reached = threading.Event()
+        self.host.gates["dddddddddddd"] = running_gate
+        self.host.reached["dddddddddddd"] = running_reached
+        code, out = self._run(["queue", "add", "App Four", "--json"])
+        self.assertEqual(code, 0)
+        four_id = json.loads(out)["item"]["id"]
+        try:
+            self.assertTrue(running_reached.wait(5))
+            wait_until(
+                lambda: next(item for item in self.queue.items() if item["id"] == four_id)["status"] == "running",
+                label="App Four running before prune",
+            )
+            self._run(["queue", "pause", "--json"])
+            code, out = self._run(["queue", "add", "App Five", "--json"])
+            self.assertEqual(code, 0)
+            five_id = json.loads(out)["item"]["id"]
+            code, out = self._run(["queue", "prune", "--finished", "--yes", "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["removed"], 3)
+            self.assertEqual(set(payload["removed_ids"]), {one_id, two_id, three_id})
+            self.assertEqual(
+                [(item["id"], item["status"], item["position"]) for item in payload["items"]],
+                [(four_id, "running", 1), (five_id, "waiting", 2)],
+            )
+        finally:
+            running_gate.set()
+        finished = self.queue.wait(10)
+        statuses = {item["id"]: item["status"] for item in finished["items"]}
+        self.assertEqual(statuses[four_id], "done")
+        self.assertEqual(statuses[five_id], "waiting")
+
+    def test_cli_queue_prune_local_fallback_reports_count_and_keeps_active(self):
+        self._run(["queue", "pause", "--json"])
+        items = [
+            ("1111111111111111", "aaaaaaaaaaaa", "App One", "done"),
+            ("2222222222222222", "bbbbbbbbbbbb", "App Two", "failed"),
+            ("3333333333333333", "cccccccccccc", "App Three", "canceled"),
+            ("4444444444444444", "dddddddddddd", "App Four", "running"),
+            ("5555555555555555", "aaaaaaaaaaaa", "App One", "waiting"),
+        ]
+        (self.data_dir / "install_queue.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "paused": True,
+                    "updated_at": "2026-12-30T00:00:00Z",
+                    "items": [
+                        {
+                            "id": item_id,
+                            "app_id": app_id,
+                            "app_name": app_name,
+                            "bundle_name": f"{app_name}.app",
+                            "status": status,
+                            "reason": "status",
+                            "created_at": "2026-12-30T00:00:00Z",
+                            "started_at": "",
+                            "finished_at": "",
+                            "updated_at": "2026-12-30T00:00:00Z",
+                        }
+                        for item_id, app_id, app_name, status in items
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        local_queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
+        local_context = SimpleNamespace(install_queue=local_queue, closed=False)
+
+        def close():
+            local_context.closed = True
+
+        local_context.close = close
+        try:
+            with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}), mock.patch(
+                "macrunner.cli._context", return_value=local_context
+            ):
+                code, out = self._run(["queue", "prune", "--finished", "--yes"])
+            self.assertEqual(code, 0)
+            self.assertIn("Removed 3 finished queue items from the Mac install queue.", out)
+            self.assertTrue(local_context.closed)
+            remaining = local_queue.snapshot()["items"]
+            self.assertEqual(
+                [(item["id"], item["status"], item["position"]) for item in remaining],
+                [("4444444444444444", "running", 1), ("5555555555555555", "waiting", 2)],
+            )
+            saved = json.loads((self.data_dir / "install_queue.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in saved["items"]], ["4444444444444444", "5555555555555555"])
+        finally:
+            local_queue.close()
 
     def test_cli_queue_remove_local_fallback_uses_local_queue(self):
         self._run(["queue", "pause", "--json"])

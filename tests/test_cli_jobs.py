@@ -70,10 +70,30 @@ class FakeJobs:
     def retry(self, job_id: str) -> dict:
         self.retry_calls += 1
         job = next((entry for entry in self.jobs if entry.get("id") == job_id), None)
-        if job is None or job.get("status") != "error":
+        if job is None:
+            raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+        status = str(job.get("status") or "")
+        if status == "running":
+            raise AppError("This job is running now.", code="job_running", status=409)
+        if job.get("kind") == "launch":
+            if status not in ("error", "canceled"):
+                raise AppError("Only a failed or canceled launch can be retried.", code="job_not_retryable", status=409)
+        elif status != "error":
             raise AppError("Only a failed install can be retried.", code="job_not_retryable", status=409)
         retried = dict(job)
-        retried.update({"id": "fedcba9876543210", "status": "running", "message": "Starting the install…"})
+        new_id = "fedcba9876543210"
+        while any(entry.get("id") == new_id for entry in self.jobs):
+            new_id = f"{int(new_id, 16) + 1:016x}"
+        retried.update(
+            {
+                "id": new_id,
+                "status": "running",
+                "message": "Starting the install…" if job.get("kind") == "install" else "Starting the launch…",
+                "error": None,
+                "result": None,
+                "steps": [],
+            }
+        )
         self.jobs.append(retried)
         return dict(retried)
 
@@ -420,11 +440,28 @@ class CliJobsLocalTests(unittest.TestCase):
                     "launch",
                     "error",
                     "2026-12-30T05:00:00Z",
+                    app_id="aaaaaaaaaaaa",
                     error={"message": "Launch failed"},
-                )
+                ),
+                make_job(
+                    "7777777777777777",
+                    "launch",
+                    "canceled",
+                    "2026-12-30T05:30:00Z",
+                    app_id="bbbbbbbbbbbb",
+                ),
+                make_job("8888888888888888", "launch", "running", "2026-12-30T06:00:00Z", app_id="cccccccccccc"),
+                make_job(
+                    "9999999999999999",
+                    "launch",
+                    "done",
+                    "2026-12-30T07:00:00Z",
+                    app_id="dddddddddddd",
+                    result={"app": {"name": "Done App"}},
+                ),
             ]
         )
-        context = FakeContext(install, launch)
+        context = FakeContext(install, launch, apps=[{"id": "aaaaaaaaaaaa", "name": "App One"}])
 
         with self._patched(context):
             code, out, err = self._run(["jobs", "retry", "2222222222222222", "--json"])
@@ -441,7 +478,7 @@ class CliJobsLocalTests(unittest.TestCase):
         with self._patched(context):
             code, out, err = self._run(["jobs", "retry", "6666666666666666"])
         self.assertEqual(code, 0, err)
-        self.assertIn("Retried Failed Two.dmg as job fedcba9876543210.", out)
+        self.assertIn("Retried Failed Two.dmg as job ", out)
         self.assertEqual(install.retry_calls, 2)
         self.assertTrue(context.closed)
 
@@ -455,7 +492,39 @@ class CliJobsLocalTests(unittest.TestCase):
         self.assertEqual(install.retry_calls, 2)
         self.assertTrue(context.closed)
 
-        for job_id in ("4444444444444444", "5555555555555555"):
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "5555555555555555", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["job"]["kind"], "launch")
+        self.assertEqual(payload["job"]["app_id"], "aaaaaaaaaaaa")
+        self.assertEqual(payload["job"]["status"], "running")
+        self.assertEqual(launch.retry_calls, 1)
+        self.assertEqual(install.retry_calls, 2)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "7777777777777777"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Retried ", out)
+        self.assertIn("as job ", out)
+        self.assertEqual(launch.retry_calls, 2)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "retry", "8888888888888888", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["code"], "job_running")
+        self.assertIn("launch is running now", payload["error"]["message"])
+        self.assertEqual(launch.retry_calls, 2)
+        self.assertTrue(context.closed)
+
+        for job_id in ("4444444444444444", "9999999999999999"):
             context.closed = False
             with self._patched(context):
                 code, out, err = self._run(["jobs", "retry", job_id, "--json"])
@@ -463,7 +532,7 @@ class CliJobsLocalTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["error"]["code"], "job_not_retryable")
             self.assertTrue(context.closed)
         self.assertEqual(install.retry_calls, 2)
-        self.assertEqual(launch.retry_calls, 0)
+        self.assertEqual(launch.retry_calls, 2)
 
         context.closed = False
         with self._patched(context):
@@ -471,6 +540,276 @@ class CliJobsLocalTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
         self.assertTrue(context.closed)
+
+    def test_jobs_retry_local_uses_real_launch_manager_and_refuses_running(self):
+        gate = threading.Event()
+        reached = threading.Event()
+        cancel_reached = threading.Event()
+        calls: list[str] = []
+
+        def fake_launch(app_id, *, progress=None, cancel_event=None):
+            calls.append(app_id)
+            progress({"phase": "checking", "message": "Checking the Mac connection…"})
+            if len(calls) == 1:
+                raise AppError("Temporary launch error.", code="launch_failed", status=502)
+            if len(calls) == 2:
+                reached.set()
+                gate.wait(5)
+            if len(calls) == 3:
+                cancel_reached.set()
+                if cancel_event is not None and cancel_event.wait(3):
+                    raise AppError("The launch was canceled.", code="launch_canceled", status=409)
+            return {"app": {"id": app_id, "name": "App One"}, "installed_now": False, "started_vm": False}
+
+        launch_jobs = LaunchJobManager(SimpleNamespace(launch=fake_launch), self.home)
+        failed = launch_jobs.wait(launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+        self.assertEqual(failed["status"], "error")
+        context = SimpleNamespace(install_jobs=FakeJobs([]), launch_jobs=launch_jobs, closed=False)
+
+        def close():
+            context.closed = True
+
+        context.close = close
+        try:
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "retry", failed["id"], "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            retried_id = payload["job"]["id"]
+            self.assertNotEqual(retried_id, failed["id"])
+            self.assertEqual(payload["job"]["app_id"], "aaaaaaaaaaaa")
+            self.assertTrue(context.closed)
+            self.assertTrue(reached.wait(2))
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "retry", retried_id, "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_running")
+            self.assertEqual(calls, ["aaaaaaaaaaaa", "aaaaaaaaaaaa"])
+            self.assertTrue(context.closed)
+            gate.set()
+            done = launch_jobs.wait(retried_id, 5)
+            self.assertEqual(done["status"], "done")
+            self.assertEqual(calls, ["aaaaaaaaaaaa", "aaaaaaaaaaaa"])
+
+            third = launch_jobs.start("aaaaaaaaaaaa")
+            self.assertTrue(cancel_reached.wait(2))
+            self.assertTrue(launch_jobs.cancel(third["id"]))
+            canceled = launch_jobs.wait(third["id"], 5)
+            self.assertEqual(canceled["status"], "canceled")
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "retry", third["id"], "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["job"]["kind"], "launch")
+            self.assertEqual(payload["job"]["app_id"], "aaaaaaaaaaaa")
+            self.assertEqual(calls, ["aaaaaaaaaaaa", "aaaaaaaaaaaa", "aaaaaaaaaaaa", "aaaaaaaaaaaa"])
+            final = launch_jobs.wait(payload["job"]["id"], 5)
+            self.assertEqual(final["status"], "done")
+        finally:
+            gate.set()
+
+    def test_jobs_show_local_prints_details_and_redacts_secrets_and_paths(self):
+        (self.home / "config.json").write_text(
+            json.dumps(
+                {
+                    "runtime": {"qemu": {"osk": "OSK-SECRET-VALUE"}},
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "PROXY-SECRET-VALUE",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.home / "server_state.json").write_text(
+            json.dumps({"access_key": "STATE-ACCESS-SECRET"}), encoding="utf-8"
+        )
+        local_path = str(self.home / "Secret Source.dmg")
+        install = FakeJobs(
+            [
+                make_job(
+                    "2222222222222222",
+                    "install",
+                    "error",
+                    "2026-12-30T01:00:00Z",
+                    name="Secret.dmg",
+                    message="Failed",
+                    steps=[f"Analyzing {local_path}", "Saved token=TOKEN-IN-TEXT"],
+                    warnings=[],
+                    app=None,
+                    log_id="a" * 16,
+                    session_id="bbbbbbbbbbbbbbbbbbbbbbbb",
+                    error={
+                        "code": "install_failed",
+                        "message": (
+                            "Failed at C:\\Users\\Alice\\Secret.dmg password=PASSWORD-IN-TEXT "
+                            "Authorization: Bearer AUTH-LEAK-1 access_token=ACCESS-LEAK-2 client_secret=CLIENT-LEAK-3 "
+                            "C:/Users/Alice/Forward.dmg /tmp/My Folder/Spaced.dmg "
+                            "C:\\Users\\Alice\\My Folder\\Windows Spaced.dmg"
+                        ),
+                        "status": 500,
+                        "data": {
+                            "session_id": "cccccccccccccccccccccccc",
+                            "proxy_password": "PROXY-SECRET-VALUE",
+                            "path": "/home/alice/Private/Secret.dmg",
+                            "note": "OSK-SECRET-VALUE ENV-TOKEN-SECRET STATE-ACCESS-SECRET",
+                        },
+                    },
+                ),
+                make_job(
+                    "3333333333333333",
+                    "install",
+                    "done",
+                    "2026-12-30T02:00:00Z",
+                    name="Done.dmg",
+                    message="Installed",
+                    steps=["Checking Done.dmg…", "Installing Demo App…"],
+                    app={"id": "abcdef012345", "name": "Demo App", "app_dir": "App"},
+                    warnings=["Sample warning"],
+                    log_id="b" * 16,
+                ),
+            ]
+        )
+        launch = FakeJobs(
+            [
+                make_job(
+                    "4444444444444444",
+                    "launch",
+                    "done",
+                    "2026-12-30T03:00:00Z",
+                    app_id="aaaaaaaaaaaa",
+                    message="Launched",
+                    steps=["Checking the Mac connection…", "Opening App One on the Mac…"],
+                    result={"app": {"id": "aaaaaaaaaaaa", "name": "App One"}, "installed_now": True},
+                )
+            ]
+        )
+        context = FakeContext(install, launch, apps=[{"id": "aaaaaaaaaaaa", "name": "App One"}])
+        with mock.patch.dict(
+            os.environ,
+            {"MACRUNNER_HOME": str(self.home), "MACRUNNER_TEST_TOKEN": "ENV-TOKEN-SECRET"},
+        ):
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "2222222222222222", "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            job = payload["job"]
+            self.assertEqual(job["id"], "2222222222222222")
+            self.assertEqual(job["error"]["code"], "install_failed")
+            self.assertEqual(job["error"]["status"], 500)
+            self.assertEqual(len(job["steps"]), 2)
+            self.assertEqual(job["log_export"]["log_id"], "a" * 16)
+            self.assertEqual(job["log_export"]["url"], f"/api/install/logs/{'a' * 16}/export")
+            self.assertEqual(job["log_export"]["command"], f"macrunner logs --export {'a' * 16} -o install.log")
+            self.assertEqual(job["session_id"], "***")
+            self.assertIsNone(job["result"])
+            text_secrets = (
+                "TOKEN-IN-TEXT",
+                "PASSWORD-IN-TEXT",
+                "AUTH-LEAK-1",
+                "ACCESS-LEAK-2",
+                "CLIENT-LEAK-3",
+                "/home/alice/Private/Secret.dmg",
+                "C:\\Users\\Alice\\Secret.dmg",
+                "C:/Users/Alice/Forward.dmg",
+                "/tmp/My Folder/Spaced.dmg",
+                "C:\\Users\\Alice\\My Folder\\Windows Spaced.dmg",
+            )
+            for secret in (
+                "OSK-SECRET-VALUE",
+                "PROXY-SECRET-VALUE",
+                "ENV-TOKEN-SECRET",
+                "STATE-ACCESS-SECRET",
+                "bbbbbbbbbbbbbbbbbbbbbbbb",
+                "cccccccccccccccccccccccc",
+                local_path,
+                str(self.home),
+                *text_secrets,
+            ):
+                self.assertNotIn(secret, out)
+            self.assertIn("access_token=***", out)
+            self.assertIn("client_secret=***", out)
+            self.assertIn("Authorization: ***", out)
+            self.assertTrue(context.closed)
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "2222222222222222"])
+            self.assertEqual(code, 0, err)
+            for marker in (
+                "Steps:",
+                "Analyzing [local path]",
+                "Result:",
+                "Error:",
+                "install_failed",
+                "Log export:",
+                f"macrunner logs --export {'a' * 16} -o install.log",
+                f"/api/install/logs/{'a' * 16}/export",
+            ):
+                self.assertIn(marker, out)
+            for secret in (
+                "OSK-SECRET-VALUE",
+                "PROXY-SECRET-VALUE",
+                "ENV-TOKEN-SECRET",
+                "STATE-ACCESS-SECRET",
+                local_path,
+                *text_secrets,
+            ):
+                self.assertNotIn(secret, out)
+            self.assertTrue(context.closed)
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "3333333333333333", "--json"])
+            self.assertEqual(code, 0, err)
+            job = json.loads(out)["job"]
+            self.assertEqual(job["result"]["app"]["name"], "Demo App")
+            self.assertEqual(job["result"]["warnings"], ["Sample warning"])
+            self.assertEqual(job["log_export"]["log_id"], "b" * 16)
+            self.assertTrue(context.closed)
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "4444444444444444"])
+            self.assertEqual(code, 0, err)
+            for marker in (
+                "Kind: launch",
+                "Name: App One",
+                "Steps:",
+                "Checking the Mac connection…",
+                "Result:",
+                "installed_now",
+                "Error:",
+                "None",
+                "Log export: none",
+            ):
+                self.assertIn(marker, out)
+            self.assertTrue(context.closed)
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "4444444444444444", "--json"])
+            self.assertEqual(code, 0, err)
+            job = json.loads(out)["job"]
+            self.assertEqual(job["kind"], "launch")
+            self.assertEqual(job["steps"], ["Checking the Mac connection…", "Opening App One on the Mac…"])
+            self.assertTrue(job["result"]["installed_now"])
+            self.assertIsNone(job["log_export"])
+            self.assertTrue(context.closed)
+
+            context.closed = False
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "show", "0000000000000000", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+            self.assertTrue(context.closed)
 
     def test_jobs_retry_local_uses_real_install_manager(self):
         uploads = UploadStore(self.home)
@@ -558,6 +897,9 @@ class CliJobsLocalTests(unittest.TestCase):
             ("cancel", "0123456789abcdef", True, True),
         )
         self.assertEqual(cancel_args.func, cli.cmd_jobs)
+        show_args = parser.parse_args(["jobs", "show", "0123456789abcdef", "--json"])
+        self.assertEqual((show_args.jobs_command, show_args.id, show_args.json), ("show", "0123456789abcdef", True))
+        self.assertEqual(show_args.func, cli.cmd_jobs)
         completion_args = parser.parse_args(["completion", "zsh"])
         self.assertEqual(completion_args.shell, "zsh")
         self.assertEqual(completion_args.func, cli.cmd_completion)
@@ -565,18 +907,26 @@ class CliJobsLocalTests(unittest.TestCase):
         remove_args = parser.parse_args(["queue", "remove", "0123456789abcdef", "--yes", "--json"])
         self.assertEqual((remove_args.queue_command, remove_args.item, remove_args.yes, remove_args.json), ("remove", "0123456789abcdef", True, True))
         self.assertEqual(remove_args.func, cli.cmd_queue)
+        prune_args = parser.parse_args(["queue", "prune", "--finished", "--yes", "--json"])
+        self.assertEqual(
+            (prune_args.queue_command, prune_args.finished, prune_args.yes, prune_args.json),
+            ("prune", True, True, True),
+        )
+        self.assertEqual(prune_args.func, cli.cmd_queue)
+        self.assertTrue(parser.parse_args(["queue", "prune", "--finished", "-y"]).yes)
 
         jobs_help = io.StringIO()
         with redirect_stdout(jobs_help), self.assertRaises(SystemExit) as caught:
             parser.parse_args(["jobs", "--help"])
         self.assertEqual(caught.exception.code, 0)
-        for marker in ("list", "clear", "retry", "cancel", "Uses the running MacRunner server when it is up."):
+        for marker in ("list", "show", "clear", "retry", "cancel", "Uses the running MacRunner server when it is up."):
             self.assertIn(marker, jobs_help.getvalue())
         queue_help = io.StringIO()
         with redirect_stdout(queue_help), self.assertRaises(SystemExit) as caught:
             parser.parse_args(["queue", "--help"])
         self.assertEqual(caught.exception.code, 0)
-        self.assertIn("remove", queue_help.getvalue())
+        for marker in ("remove", "prune"):
+            self.assertIn(marker, queue_help.getvalue())
 
 
 if __name__ == "__main__":

@@ -1649,6 +1649,184 @@ class CliServerTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
 
+    def test_jobs_retry_launch_uses_server_and_refuses_running(self):
+        calls: list[str] = []
+        gate = threading.Event()
+        reached = threading.Event()
+
+        def fake_launch(app_id, *, progress=None, cancel_event=None):
+            calls.append(app_id)
+            progress({"phase": "checking", "message": "Checking the Mac connection…"})
+            if len(calls) == 1:
+                raise AppError("The Mac did not answer.", code="launch_failed", status=502)
+            if len(calls) == 2:
+                reached.set()
+                gate.wait(5)
+            return {"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch.object(
+            self.runtime, "launch", side_effect=fake_launch
+        ):
+            failed = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual(failed["steps"], ["Checking the Mac connection…"])
+            code, out, err = self._run(["jobs", "retry", failed["id"], "--json"])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            retried = payload["job"]
+            self.assertEqual(retried["kind"], "launch")
+            self.assertEqual(retried["app_id"], "aaaaaaaaaaaa")
+            self.assertNotEqual(retried["id"], failed["id"])
+            self.assertTrue(reached.wait(3))
+            code, out, err = self._run(["jobs", "retry", retried["id"], "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_running")
+            self.assertEqual(calls, ["aaaaaaaaaaaa", "aaaaaaaaaaaa"])
+            try:
+                gate.set()
+                done = self.app.launch_jobs.wait(retried["id"], 5)
+                self.assertEqual(done["status"], "done")
+                self.assertEqual(done["app_id"], "aaaaaaaaaaaa")
+                self.assertEqual(done["result"]["app"]["id"], "aaaaaaaaaaaa")
+                self.assertIn("Checking the Mac connection…", done["steps"])
+                code, out, err = self._run(["jobs", "retry", done["id"], "--json"])
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out)["error"]["code"], "job_not_retryable")
+            finally:
+                gate.set()
+
+    def test_jobs_show_uses_server_redacts_and_shows_details(self):
+        (self.data_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "runtime": {"qemu": {"osk": "SERVER-OSK-SECRET"}},
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "SERVER-PROXY-SECRET",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        access_key = self.server.access_key
+        calls: list[Path] = []
+
+        def flaky(path, *, log=None, progress=None, cancel=None, **kwargs):
+            calls.append(Path(path))
+            if log:
+                log(f"Checking {Path(path).name}…")
+            if progress:
+                progress(0.5, "Installing Demo App…")
+            if len(calls) == 1:
+                error = InstallError(
+                    (
+                        f"Failed at C:\\Users\\Alice\\Demo.dmg token=LOCAL-TOKEN-2 key={access_key} "
+                        "password=LOCAL-PASSWORD-1 osk=SERVER-OSK-SECRET proxy=SERVER-PROXY-SECRET "
+                        "Authorization: Bearer SERVER-AUTH-LEAK access_token=SERVER-ACCESS-LEAK "
+                        "client_secret=SERVER-CLIENT-LEAK C:/Users/Alice/Forward.dmg "
+                        "/tmp/My Folder/Server.dmg"
+                    ),
+                    code="install_failed",
+                )
+                error.log_id = "c" * 16  # type: ignore[attr-defined]
+                raise error
+            return {"app": dict(self.installer.record), "warnings": ["Sample warning"], "log_id": "d" * 16}
+
+        secrets = (
+            access_key,
+            "LOCAL-TOKEN-2",
+            "LOCAL-PASSWORD-1",
+            "SERVER-OSK-SECRET",
+            "SERVER-PROXY-SECRET",
+            "SERVER-AUTH-LEAK",
+            "SERVER-ACCESS-LEAK",
+            "SERVER-CLIENT-LEAK",
+            "C:\\Users\\Alice\\Demo.dmg",
+            "C:/Users/Alice/Forward.dmg",
+            "/tmp/My Folder/Server.dmg",
+            str(self.data_dir),
+        )
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
+            with mock.patch.object(self.installer, "install_path", side_effect=flaky):
+                session_id = self._upload_session("Failed.dmg", b"failed")
+                failed = self.app.install_jobs.wait(self.app.install_jobs.start(session_id)["id"], 5)
+                self.assertEqual(failed["status"], "error")
+                code, out, err = self._run(["jobs", "show", failed["id"], "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                job = payload["job"]
+                self.assertEqual(job["kind"], "install")
+                self.assertEqual(job["error"]["code"], "install_failed")
+                self.assertEqual(job["steps"], ["Checking Failed.dmg…", "Installing Demo App…"])
+                self.assertEqual(job["log_export"]["log_id"], "c" * 16)
+                self.assertEqual(job["log_export"]["url"], f"/api/install/logs/{'c' * 16}/export")
+                self.assertEqual(job["log_export"]["command"], f"macrunner logs --export {'c' * 16} -o install.log")
+                self.assertEqual(job["session_id"], "***")
+                for secret in secrets:
+                    self.assertNotIn(secret, out)
+
+                code, out, err = self._run(["jobs", "show", failed["id"]])
+                self.assertEqual(code, 0, err)
+                for marker in (
+                    "Steps:",
+                    "Checking Failed.dmg…",
+                    "Result:",
+                    "Error:",
+                    "install_failed",
+                    "Log export:",
+                    f"macrunner logs --export {'c' * 16} -o install.log",
+                    f"/api/install/logs/{'c' * 16}/export",
+                ):
+                    self.assertIn(marker, out)
+                for secret in secrets:
+                    self.assertNotIn(secret, out)
+
+                session_id = self._upload_session("Done.dmg", b"done-data")
+                done = self.app.install_jobs.wait(self.app.install_jobs.start(session_id)["id"], 5)
+                self.assertEqual(done["status"], "done")
+                code, out, err = self._run(["jobs", "show", done["id"], "--json"])
+                self.assertEqual(code, 0, err)
+                job = json.loads(out)["job"]
+                self.assertEqual(job["result"]["app"]["name"], "Demo App")
+                self.assertEqual(job["result"]["warnings"], ["Sample warning"])
+                self.assertEqual(job["steps"], ["Checking Done.dmg…", "Installing Demo App…"])
+                self.assertEqual(job["log_export"]["command"], f"macrunner logs --export {'d' * 16} -o install.log")
+                for secret in secrets:
+                    self.assertNotIn(secret, out)
+
+            def fake_launch(app_id, *, progress=None, cancel_event=None):
+                progress({"phase": "checking", "message": "Checking the Mac connection…"})
+                progress({"phase": "launching", "message": "Opening App One on the Mac…"})
+                return {"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+
+            with mock.patch.object(self.runtime, "launch", side_effect=fake_launch):
+                launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+                self.assertEqual(launch["status"], "done")
+            code, out, err = self._run(["jobs", "show", launch["id"]])
+            self.assertEqual(code, 0, err)
+            for marker in (
+                "Kind: launch",
+                "Name: App One",
+                "Checking the Mac connection…",
+                "Opening App One on the Mac…",
+                "Result:",
+                "started_vm",
+                "Log export: none",
+            ):
+                self.assertIn(marker, out)
+            code, out, err = self._run(["jobs", "show", launch["id"], "--json"])
+            self.assertEqual(code, 0, err)
+            job = json.loads(out)["job"]
+            self.assertEqual(job["kind"], "launch")
+            self.assertEqual(job["result"]["app"]["id"], "aaaaaaaaaaaa")
+            self.assertEqual(job["steps"], ["Checking the Mac connection…", "Opening App One on the Mac…"])
+            self.assertIsNone(job["log_export"])
+            code, out, err = self._run(["jobs", "show", "0000000000000000", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+
     def test_send_and_receive_use_server(self):
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
             source = self.data_dir / "Report.pdf"

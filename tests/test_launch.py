@@ -18,6 +18,7 @@ from unittest import mock
 from macrunner import cli
 from macrunner.config import ConfigStore
 from macrunner.launchjobs import LaunchJobManager
+from macrunner.library import Library
 from macrunner.remote import CommandResult, MacHost, RemoteError
 from macrunner.runtime import RuntimeManager, RuntimeOffline
 from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
@@ -557,6 +558,153 @@ class LaunchJobManagerTests(unittest.TestCase):
         manager = LaunchJobManager(SimpleNamespace(launch=lambda app_id, progress=None: {}))
         self.assertIsNone(manager.status("0123456789abcdef"))
 
+    def test_retry_reuses_saved_app_records_steps_and_refuses_running_and_done(self):
+        calls: list[str] = []
+
+        def fake_launch(app_id, *, progress=None):
+            calls.append(app_id)
+            progress({"phase": "checking", "message": "Checking the Mac connection…"})
+            if len(calls) == 1:
+                raise AppError("Temporary launch error.", code="launch_failed", status=502)
+            progress({"phase": "launching", "message": "Opening Test App on the Mac…"})
+            return {"app": make_record(), "installed_now": False, "started_vm": False}
+
+        manager = LaunchJobManager(SimpleNamespace(launch=fake_launch))
+        failed = manager.wait(manager.start(APP_ID)["id"], 5)
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual(failed["steps"], ["Checking the Mac connection…"])
+        retried = manager.retry(failed["id"])
+        self.assertNotEqual(retried["id"], failed["id"])
+        self.assertEqual(retried["app_id"], APP_ID)
+        done = manager.wait(retried["id"], 5)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["app_id"], APP_ID)
+        self.assertEqual(calls, [APP_ID, APP_ID])
+        self.assertEqual(
+            done["steps"],
+            ["Checking the Mac connection…", "Opening Test App on the Mac…"],
+        )
+        with self.assertRaises(AppError) as caught:
+            manager.retry(done["id"])
+        self.assertEqual(caught.exception.code, "job_not_retryable")
+        with self.assertRaises(AppError) as caught:
+            manager.retry("0000000000000000")
+        self.assertEqual(caught.exception.code, "launch_job_not_found")
+
+        gate = threading.Event()
+        reached = threading.Event()
+        running_calls: list[str] = []
+
+        def blocked_launch(app_id, *, progress=None):
+            running_calls.append(app_id)
+            reached.set()
+            gate.wait(5)
+            return {"app": make_record(), "installed_now": False, "started_vm": False}
+
+        running_manager = LaunchJobManager(SimpleNamespace(launch=blocked_launch))
+        started = running_manager.start(APP_ID)
+        try:
+            self.assertTrue(reached.wait(2))
+            with self.assertRaises(AppError) as caught:
+                running_manager.retry(started["id"])
+            self.assertEqual(caught.exception.code, "job_running")
+            self.assertEqual(caught.exception.status, 409)
+            self.assertEqual(running_calls, [APP_ID])
+        finally:
+            gate.set()
+        self.assertEqual(running_manager.wait(started["id"], 5)["status"], "done")
+
+    def test_retry_rejects_removed_saved_app_and_same_app_already_running(self):
+        calls: list[str] = []
+
+        def missing_app_launch(app_id, *, progress=None):
+            calls.append(app_id)
+            raise AppError("Temporary launch error.", code="launch_failed", status=502)
+
+        removed = SimpleNamespace(launch=missing_app_launch, library=SimpleNamespace(get_app=lambda app_id: None))
+        manager = LaunchJobManager(removed)
+        failed = manager.wait(manager.start(APP_ID)["id"], 5)
+        self.assertEqual(failed["status"], "error")
+        with self.assertRaises(AppError) as caught:
+            manager.retry(failed["id"])
+        self.assertEqual(caught.exception.code, "app_not_found")
+        self.assertEqual(caught.exception.status, 404)
+        self.assertEqual(calls, [APP_ID])
+
+        gate = threading.Event()
+        reached = threading.Event()
+        running_calls: list[str] = []
+
+        def failed_then_blocking(app_id, *, progress=None):
+            running_calls.append(app_id)
+            if len(running_calls) == 1:
+                raise AppError("Temporary launch error.", code="launch_failed", status=502)
+            reached.set()
+            gate.wait(5)
+            return {"app": make_record(), "installed_now": False, "started_vm": False}
+
+        concurrent = LaunchJobManager(SimpleNamespace(launch=failed_then_blocking))
+        old_failed = concurrent.wait(concurrent.start(APP_ID)["id"], 5)
+        self.assertEqual(old_failed["status"], "error")
+        current = concurrent.start(APP_ID)
+        try:
+            self.assertTrue(reached.wait(2))
+            with self.assertRaises(AppError) as caught:
+                concurrent.retry(old_failed["id"])
+            self.assertEqual(caught.exception.code, "job_running")
+            self.assertEqual(caught.exception.status, 409)
+            self.assertEqual(running_calls, [APP_ID, APP_ID])
+            self.assertEqual([job["id"] for job in concurrent.list() if job["status"] == "running"], [current["id"]])
+        finally:
+            gate.set()
+        self.assertEqual(concurrent.wait(current["id"], 5)["status"], "done")
+
+    def test_retry_with_real_runtime_reuses_saved_app_and_config_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "library.json").write_text(
+                json.dumps({"version": 1, "apps": {APP_ID: make_record()}}), encoding="utf-8"
+            )
+            store = ConfigStore(data_dir)
+            store.update(
+                {
+                    "runtime": {"mode": "remote"},
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "saved-proxy-secret",
+                    },
+                }
+            )
+            library = Library(data_dir)
+            runtime = RuntimeManager(store, library, SimpleNamespace(), data_dir)
+            attempts: list[tuple[dict, dict]] = []
+
+            def fake_target(record, cfg, progress, cancel_event=None):
+                attempts.append((dict(record), json.loads(json.dumps(cfg))))
+                if len(attempts) == 1:
+                    raise AppError("The Mac did not answer.", code="launch_failed", status=502)
+                progress({"phase": "launching", "message": "Opening Test App on the Mac…"})
+                return {"app": record, "installed_now": False, "started_vm": False}
+
+            with mock.patch.object(runtime, "_launch_on_target", side_effect=fake_target):
+                jobs = LaunchJobManager(runtime, data_dir)
+                failed = jobs.wait(jobs.start(APP_ID)["id"], 5)
+                self.assertEqual(failed["status"], "error")
+                retried = jobs.retry(failed["id"])
+                done = jobs.wait(retried["id"], 5)
+                self.assertEqual(done["status"], "done")
+            self.assertEqual(len(attempts), 2)
+            first_record, first_cfg = attempts[0]
+            second_record, second_cfg = attempts[1]
+            self.assertEqual(first_record["id"], APP_ID)
+            self.assertEqual(second_record["id"], APP_ID)
+            self.assertEqual(first_cfg, second_cfg)
+            self.assertEqual(second_record["name"], "Test App")
+            self.assertEqual(second_cfg["runtime"]["mode"], "remote")
+            self.assertEqual(second_cfg["network"]["proxy_url"], "http://proxy.example:8080")
+            self.assertEqual(second_cfg["network"]["proxy_password"], "saved-proxy-secret")
+
 
 class LaunchApiTests(unittest.TestCase):
     def setUp(self):
@@ -709,6 +857,53 @@ class LaunchApiTests(unittest.TestCase):
         self.assertEqual(data["error"]["code"], "launch_job_not_found")
         status, data = self.json_request("POST", "/api/apps/ffffffffffff/launch", {"background": True})
         self.assertEqual(status, 404, data)
+
+    def test_retry_launch_job_api_refuses_running_and_reuses_saved_app(self):
+        calls: list[str] = []
+        gate = threading.Event()
+        reached = threading.Event()
+
+        def fake_launch(app_id, *, progress=None, cancel_event=None):
+            calls.append(app_id)
+            progress({"phase": "checking", "message": "Checking the Mac connection…"})
+            if len(calls) == 1:
+                raise AppError("Temporary launch error.", code="launch_failed", status=502)
+            if len(calls) == 2:
+                reached.set()
+                gate.wait(5)
+            return {"app": self.record, "installed_now": False, "started_vm": False}
+
+        self.app.runtime.launch = fake_launch
+        try:
+            status, started = self.json_request("POST", f"/api/apps/{APP_ID}/launch", {"background": True})
+            self.assertEqual(status, 202, started)
+            failed = self._wait_job(started["job"]["id"], lambda job: job["status"] != "running")
+            self.assertEqual(failed["status"], "error")
+            status, retried = self.json_request("POST", f"/api/launch/jobs/{failed['id']}/retry", {})
+            self.assertEqual(status, 202, retried)
+            self.assertTrue(retried["ok"])
+            job = retried["job"]
+            self.assertEqual(job["kind"], "launch")
+            self.assertEqual(job["app_id"], APP_ID)
+            self.assertNotEqual(job["id"], failed["id"])
+            self.assertTrue(reached.wait(2))
+            status, data = self.json_request("POST", f"/api/launch/jobs/{job['id']}/retry", {})
+            self.assertEqual(status, 409, data)
+            self.assertEqual(data["error"]["code"], "job_running")
+            self.assertEqual(calls, [APP_ID, APP_ID])
+        finally:
+            gate.set()
+        done = self._wait_job(job["id"], lambda item: item["status"] != "running")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["app_id"], APP_ID)
+        self.assertEqual(done["result"]["app"]["id"], APP_ID)
+        self.assertEqual(done["steps"], ["Checking the Mac connection…"])
+        status, data = self.json_request("POST", f"/api/launch/jobs/{job['id']}/retry", {})
+        self.assertEqual(status, 409, data)
+        self.assertEqual(data["error"]["code"], "job_not_retryable")
+        status, data = self.json_request("POST", "/api/launch/jobs/0123456789abcdef/retry", {})
+        self.assertEqual(status, 404, data)
+        self.assertEqual(data["error"]["code"], "launch_job_not_found")
 
 
 class CliLaunchProgressTests(unittest.TestCase):
