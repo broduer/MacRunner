@@ -17,6 +17,8 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from . import APP_NAME, __version__, startup
+from .commands import COMMANDS
+from .complete import completion_script
 from .library import match_app_record
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import DEFAULT_SHUTDOWN_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, _is_pid_alive, normalize_shutdown_timeout
@@ -33,31 +35,6 @@ from .sshkey import ensure_ssh_key
 from .tray import TrayController, create_tray, tray_icon_path, tray_supported
 from .transfer import transfer_filename
 from .util import AppError, atomic_write_json, default_data_dir, format_bytes, now_iso, read_json
-
-COMMANDS = (
-    "serve",
-    "install",
-    "list",
-    "launch",
-    "quit",
-    "remove",
-    "doctor",
-    "diagnostics",
-    "preflight",
-    "verify-windows",
-    "support-bundle",
-    "runtime",
-    "vm",
-    "send",
-    "receive",
-    "mac-apps",
-    "return-app",
-    "cleanup",
-    "queue",
-    "logs",
-    "version",
-)
-
 
 def _print_error(message: str) -> None:
     print(f"Error: {message}", file=sys.stderr)
@@ -1524,11 +1501,242 @@ def _queue_item_name(items: Any, item_id: str, fallback: str = "") -> str:
     return fallback or item_id
 
 
+def _queue_item(snapshot: dict[str, Any], item_id: str) -> dict[str, Any] | None:
+    items = snapshot.get("items") or []
+    return next((entry for entry in items if isinstance(entry, dict) and entry.get("id") == item_id), None)
+
+
+def _waiting_queue_item(snapshot: dict[str, Any], item_id: str) -> dict[str, Any]:
+    match = _queue_item(snapshot, item_id)
+    if match is None:
+        raise AppError("This queue item was not found. It may have been removed.", code="queue_item_not_found", status=404)
+    status = str(match.get("status") or "")
+    if status == "running":
+        raise AppError(
+            "This app is installing now. Wait for it to finish before you remove it.",
+            code="queue_item_running",
+            status=409,
+        )
+    if status != "waiting":
+        raise AppError("Only a waiting queue item can be removed.", code="queue_item_not_waiting", status=409)
+    return match
+
+
+def _queue_remove_via_server(server: dict[str, str], args: argparse.Namespace, json_out: bool) -> int:
+    item_id = str(args.item)
+    snapshot = _server_api(server, "GET", "/api/install/queue", timeout=30.0)
+    match = _waiting_queue_item(snapshot, item_id)
+    name = str(match.get("app_name") or item_id)
+    removed = _server_api(server, "DELETE", f"/api/install/queue/{quote(item_id, safe='')}", timeout=30.0)
+    payload = {"ok": True, **removed}
+    if json_out:
+        _print_queue_json(payload)
+        return 0
+    print(f"Removed {name} from the Mac install queue.")
+    return 0
+
+
+def _queue_remove_local(args: argparse.Namespace, json_out: bool) -> int:
+    context = _context()
+    try:
+        item_id = str(args.item)
+        queue = context.install_queue
+        match = _waiting_queue_item(queue.snapshot(), item_id)
+        name = str(match.get("app_name") or item_id)
+        removed = queue.remove(item_id)
+        payload = {"ok": True, "removed": removed.get("id", item_id), **queue.snapshot()}
+        if json_out:
+            _print_queue_json(payload)
+            return 0
+        print(f"Removed {name} from the Mac install queue.")
+        return 0
+    finally:
+        close = getattr(context, "close", None)
+        if callable(close):
+            close()
+
+
+def _job_name(job: dict[str, Any], app_names: dict[str, str] | None = None) -> str:
+    if job.get("kind") == "install":
+        return str(job.get("name") or "Install job")
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    app = result.get("app") if isinstance(result.get("app"), dict) else {}
+    name = str(app.get("name") or "").strip()
+    if name:
+        return name
+    app_id = str(job.get("app_id") or "")
+    if app_names and app_names.get(app_id):
+        return str(app_names[app_id])
+    return app_id or "Launch job"
+
+
+def _job_details(job: dict[str, Any]) -> str:
+    error = job.get("error") if isinstance(job.get("error"), dict) else {}
+    if error.get("message"):
+        return str(error["message"])
+    return str(job.get("message") or "")
+
+
+def _sorted_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(jobs, key=lambda job: str(job.get("started_at") or ""), reverse=True)
+
+
+def _print_jobs_list(
+    jobs: list[dict[str, Any]],
+    kind: str,
+    json_out: bool,
+    app_names: dict[str, str] | None = None,
+) -> int:
+    ordered = _sorted_jobs(jobs)
+    if json_out:
+        print(json.dumps({"ok": True, "jobs": ordered}, indent=2, ensure_ascii=False))
+        return 0
+    if not ordered:
+        if kind == "install":
+            print("No saved install jobs yet.")
+        elif kind == "launch":
+            print("No saved launch jobs yet.")
+        else:
+            print("No saved jobs yet.")
+        return 0
+    print(f"{'ID':<16}  {'Kind':<7}  {'Status':<9}  {'Started':<19}  {'Name':<30}  Details")
+    for job in ordered:
+        started = str(job.get("started_at") or "")[:19].replace("T", " ")
+        print(
+            f"{str(job.get('id') or ''):<16}  {str(job.get('kind') or ''):<7}  "
+            f"{str(job.get('status') or ''):<9}  {started:<19}  {_job_name(job, app_names)[:30]:<30}  {_job_details(job)}"
+        )
+    return 0
+
+
+def _print_jobs_clear(result: dict[str, Any], kind: str, json_out: bool) -> int:
+    if json_out:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    cleared = int(result.get("cleared") or 0)
+    kept = int(result.get("kept") or 0)
+    unit = "job" if kind == "all" else f"{kind} job"
+    print(f"Cleared {cleared} finished {unit}{'' if cleared == 1 else 's'}.")
+    if kept:
+        print(f"Kept {kept} running job{'' if kept == 1 else 's'}.")
+    return 0
+
+
+def cmd_jobs(args: argparse.Namespace) -> int:
+    action = getattr(args, "jobs_command", "")
+    kind = str(getattr(args, "kind", "all") or "all")
+    json_out = bool(getattr(args, "json", False))
+    try:
+        server = _live_server()
+        if action == "list":
+            jobs: list[dict[str, Any]] = []
+            app_names: dict[str, str] = {}
+            if server is not None:
+                if kind in ("all", "install"):
+                    payload = _server_api(server, "GET", "/api/install/jobs", timeout=60.0)
+                    jobs.extend(item for item in payload.get("jobs") or [] if isinstance(item, dict))
+                if kind in ("all", "launch"):
+                    payload = _server_api(server, "GET", "/api/launch/jobs", timeout=60.0)
+                    jobs.extend(item for item in payload.get("jobs") or [] if isinstance(item, dict))
+                if not json_out and any(job.get("kind") == "launch" for job in jobs):
+                    app_names = {
+                        str(app.get("id") or ""): str(app.get("name") or "")
+                        for app in _server_apps(server)
+                        if app.get("id")
+                    }
+                return _print_jobs_list(jobs, kind, json_out, app_names)
+            context = _context()
+            try:
+                if kind in ("all", "install"):
+                    jobs.extend(item for item in context.install_jobs.list() if isinstance(item, dict))
+                if kind in ("all", "launch"):
+                    jobs.extend(item for item in context.launch_jobs.list() if isinstance(item, dict))
+                if not json_out and any(job.get("kind") == "launch" for job in jobs):
+                    app_names = {
+                        str(app.get("id") or ""): str(app.get("name") or "")
+                        for app in context.library.list_apps()
+                        if isinstance(app, dict) and app.get("id")
+                    }
+                return _print_jobs_list(jobs, kind, json_out, app_names)
+            finally:
+                close = getattr(context, "close", None)
+                if callable(close):
+                    close()
+        if action == "clear":
+            if not getattr(args, "yes", False):
+                raise AppError("Use --yes to clear finished saved jobs.", code="confirmation_required", status=400)
+            if server is not None:
+                results: list[dict[str, Any]] = []
+                after_jobs: list[dict[str, Any]] = []
+                if kind in ("all", "install"):
+                    payload = _server_api(server, "POST", "/api/install/jobs/clear", {}, timeout=30.0)
+                    results.append(payload)
+                    after_jobs.extend(item for item in payload.get("jobs") or [] if isinstance(item, dict))
+                if kind in ("all", "launch"):
+                    payload = _server_api(server, "POST", "/api/launch/jobs/clear", {}, timeout=30.0)
+                    results.append(payload)
+                    after_jobs.extend(item for item in payload.get("jobs") or [] if isinstance(item, dict))
+                result = {
+                    "ok": True,
+                    "cleared": sum(int(item.get("cleared") or 0) for item in results),
+                    "kept": sum(int(item.get("kept") or 0) for item in results),
+                    "jobs": _sorted_jobs(after_jobs),
+                }
+                return _print_jobs_clear(result, kind, json_out)
+            context = _context()
+            try:
+                results = []
+                after_jobs = []
+                if kind in ("all", "install"):
+                    result = context.install_jobs.clear_history()
+                    results.append(result)
+                    after_jobs.extend(item for item in context.install_jobs.list() if isinstance(item, dict))
+                if kind in ("all", "launch"):
+                    result = context.launch_jobs.clear_history()
+                    results.append(result)
+                    after_jobs.extend(item for item in context.launch_jobs.list() if isinstance(item, dict))
+                payload = {
+                    "ok": True,
+                    "cleared": sum(int(item.get("cleared") or 0) for item in results),
+                    "kept": sum(int(item.get("kept") or 0) for item in results),
+                    "jobs": _sorted_jobs(after_jobs),
+                }
+                return _print_jobs_clear(payload, kind, json_out)
+            finally:
+                close = getattr(context, "close", None)
+                if callable(close):
+                    close()
+        raise AppError("Choose a jobs command: list or clear.", code="bad_request", status=400)
+    except AppError as exc:
+        if json_out:
+            print(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, indent=2, ensure_ascii=False))
+            return 1
+        raise
+
+
+def cmd_completion(args: argparse.Namespace) -> int:
+    shell = str(getattr(args, "shell", "") or "")
+    if shell not in ("bash", "zsh"):
+        raise AppError("Choose bash or zsh.", code="bad_request", status=400)
+    print(completion_script(shell, sys.executable), end="")
+    return 0
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     action = getattr(args, "queue_command", "")
     json_out = bool(getattr(args, "json", False))
     try:
         server = _live_server()
+        if action == "remove":
+            if not getattr(args, "yes", False):
+                raise AppError(
+                    "Use --yes to remove a queue item from the Mac install queue.",
+                    code="confirmation_required",
+                    status=400,
+                )
+            if server is not None:
+                return _queue_remove_via_server(server, args, json_out)
+            return _queue_remove_local(args, json_out)
         if server is None:
             raise AppError(
                 "MacRunner is not running. Start MacRunner, then run the queue command.",
@@ -1657,7 +1865,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 print(f"{name} is already at the {edge} of the waiting queue.")
             return 0
         raise AppError(
-            "Choose a queue command: list, add, retry, cancel, pause, or move.",
+            "Choose a queue command: list, add, retry, cancel, remove, pause, or move.",
             code="bad_request",
             status=400,
         )
@@ -2468,8 +2676,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Install and run macOS apps from Windows through a local macOS VM (remote Mac optional).",
         epilog=(
             "When MacRunner is running, install, logs, list, launch, quit, remove, preflight, doctor, "
-            "diagnostics, support-bundle, runtime, vm, send, receive, cleanup, mac-apps, and return-app use "
-            "the running server. The queue commands always need a running server."
+            "diagnostics, support-bundle, runtime, vm, send, receive, jobs, cleanup, mac-apps, and return-app "
+            "use the running server. The jobs and VM commands also work from the local data folder. "
+            "Queue commands except `queue remove` need a running server."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -2595,6 +2804,11 @@ def build_parser() -> argparse.ArgumentParser:
     queue_cancel.add_argument("item", help="Queue item id from `macrunner queue list`")
     queue_cancel.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
     queue_cancel.set_defaults(func=cmd_queue)
+    queue_remove = queue_sub.add_parser("remove", help="Remove a waiting item from the Mac install queue")
+    queue_remove.add_argument("item", help="Queue item id from `macrunner queue list`")
+    queue_remove.add_argument("--yes", "-y", action="store_true", help="Confirm removal of the waiting queue item")
+    queue_remove.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
+    queue_remove.set_defaults(func=cmd_queue)
     queue_pause = queue_sub.add_parser("pause", help="Pause new installs from starting, or resume with --off")
     queue_pause.add_argument("--off", "--resume", dest="off", action="store_true", help="Resume the queue instead of pausing it")
     queue_pause.add_argument("--json", action="store_true", help="Print the queue as JSON")
@@ -2604,6 +2818,26 @@ def build_parser() -> argparse.ArgumentParser:
     queue_move.add_argument("direction", choices=("up", "down"), help="Move the waiting item up or down")
     queue_move.add_argument("--json", action="store_true", help="Print the result and queue as JSON")
     queue_move.set_defaults(func=cmd_queue)
+
+    jobs = sub.add_parser(
+        "jobs",
+        help="List or clear saved install and launch jobs (uses the running server when it is up)",
+        epilog=server_note,
+    )
+    jobs_sub = jobs.add_subparsers(dest="jobs_command", required=True)
+    jobs_list = jobs_sub.add_parser("list", help="List saved install and launch jobs")
+    jobs_list.add_argument("--kind", choices=("all", "install", "launch"), default="all", help="Show all jobs, only install jobs, or only launch jobs")
+    jobs_list.add_argument("--json", action="store_true", help="Print JSON")
+    jobs_list.set_defaults(func=cmd_jobs)
+    jobs_clear = jobs_sub.add_parser("clear", help="Remove finished saved jobs; running jobs stay")
+    jobs_clear.add_argument("--kind", choices=("all", "install", "launch"), default="all", help="Clear all finished jobs, only install jobs, or only launch jobs")
+    jobs_clear.add_argument("--yes", "-y", action="store_true", help="Confirm removal of finished saved jobs")
+    jobs_clear.add_argument("--json", action="store_true", help="Print JSON")
+    jobs_clear.set_defaults(func=cmd_jobs)
+
+    completion = sub.add_parser("completion", help="Print a bash or zsh completion script")
+    completion.add_argument("shell", choices=("bash", "zsh"), help="Shell to print the completion script for")
+    completion.set_defaults(func=cmd_completion)
 
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime (uses the running server when it is up)", epilog=server_note)
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)
