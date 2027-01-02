@@ -4,6 +4,7 @@ import io
 import json
 import re
 import tempfile
+import threading
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -252,6 +253,40 @@ class SupportBundleTests(unittest.TestCase):
         self.assertEqual(diagnostics["settings"]["network"]["proxy_password"], "")
         self.assertIn("osk=***", diagnostics["qemu_command"])
         self.assertNotIn("PRIVATE-KEY-BODY", combined)
+
+    def test_support_bundle_hides_unkeyed_config_secrets_in_logs(self):
+        secret = "SUPPORT-PLAIN-OPAQUE-7788"
+        config_path = self.data_dir / "config.json"
+        raw_config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        raw_config["secrets"] = {"opaque_identifier": secret}
+        config_path.write_text(json.dumps(raw_config), encoding="utf-8")
+        self.context.runtime._write_launch_log(f"LAUNCH-MARKER {secret}")
+        log_id = self.context.install_logs.start(source_name=f"Install {secret}.dmg", kind="dmg")
+        self.context.install_logs.append(log_id, f"INSTALL-MARKER {secret}")
+        self.context.install_logs.finish(log_id, status="done")
+        job = self.context.install_jobs.start_external_job(
+            name=f"App {secret}", cancel_event=threading.Event(), log_id=log_id
+        )
+        self.context.install_jobs.update_external_job(job["id"], step=f"Step {secret}", message=f"Done {secret}")
+        self.context.install_jobs.finish_external_job(
+            job["id"], status="done", message=f"Done {secret}", log_id=log_id
+        )
+
+        raw, _filename = self.context.support_bundle(extra_secrets=(self.access_key,))
+        self.assertNotIn(secret.encode("utf-8"), raw)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            launch_text = archive.read("logs/launch.log").decode("utf-8")
+            install_text = "\n".join(
+                archive.read(name).decode("utf-8")
+                for name in archive.namelist()
+                if name.startswith("logs/installs/")
+            )
+            jobs_text = archive.read("jobs.json").decode("utf-8")
+        self.assertIn("LAUNCH-MARKER", launch_text)
+        self.assertIn("INSTALL-MARKER", install_text)
+        self.assertIn("***", launch_text)
+        self.assertIn("***", install_text)
+        self.assertIn("***", jobs_text)
 
     def test_cli_support_bundle_writes_one_zip_file(self):
         self._seed_logs()

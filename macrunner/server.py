@@ -15,6 +15,7 @@ import socket
 import threading
 import time
 import traceback
+from collections import deque
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -80,6 +81,10 @@ JOB_STREAM_POLL_SECONDS = 0.2
 JOB_STREAM_HEARTBEAT_SECONDS = 5.0
 JOB_STREAM_MAX_SECONDS = 3600.0
 JOB_STREAM_MAX_IDS = 50
+JOB_STREAM_MAX_CONCURRENT = 16
+JOB_STREAM_REPLAY_MAX_EVENTS = 256
+JOB_STREAM_REPLAY_MAX_AGE_SECONDS = 3600.0
+JOB_STREAM_EVENT_ID_RE = re.compile(r"^[0-9a-f]{12}-[0-9a-f]{16}$")
 
 
 def _strip_host_brackets(host: str) -> str:
@@ -239,7 +244,14 @@ class AppContext:
         self.install_jobs = InstallJobManager(self.uploads, self.installer, self.data_dir)
         self.launch_jobs = LaunchJobManager(self.runtime, self.data_dir)
         self.preflight = PreflightManager(self.data_dir, self.runtime, self.library)
-        self.install_queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
+        self.install_queue = InstallQueueManager(
+            self.data_dir,
+            self.library,
+            self.runtime,
+            self.preflight,
+            install_jobs=self.install_jobs,
+            install_logs=self.install_logs,
+        )
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
@@ -382,14 +394,14 @@ class AppContext:
 
     def support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[bytes, str]:
         """Build one redacted ZIP with diagnostics, setup, VM, launch, and install logs."""
-        cfg = self.config_store.load()
-        secrets = [str(item) for item in extra_secrets if item]
+        redact_config, redact_secrets = self.redaction_material(extra_secrets)
+        secrets = [str(item) for item in redact_secrets if item]
         saved_state = read_json(self.data_dir / "server_state.json", None)
         if isinstance(saved_state, dict):
             saved_key = saved_state.get("access_key")
             if isinstance(saved_key, str) and saved_key:
                 secrets.append(saved_key)
-        diagnostics = self.diagnostics()
+        diagnostics = self.diagnostics(extra_secrets=tuple(secrets))
         diagnostics["note"] = (
             "The Apple OSK, proxy password, private SSH key, access key, and uploaded files are not included."
         )
@@ -417,8 +429,8 @@ class AppContext:
             all_apps_history=all_apps_history,
             all_apps_comparison=all_apps_comparison,
             clipboard_status=clipboard_status_for_bundle(self.data_dir),
-            jobs=self.jobs_snapshot(),
-            config=cfg,
+            jobs=self.jobs_snapshot(extra_secrets=tuple(secrets)),
+            config=redact_config,
             extra_secrets=tuple(secrets),
         )
 
@@ -557,6 +569,7 @@ class AppContext:
 class MacRunnerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -567,24 +580,121 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         access_key: str | None = None,
         allow_remote: bool = False,
         bind_host: str = "",
+        max_streams: int | None = None,
     ):
         self.app = app_context
         self.access_key = access_key or secrets.token_urlsafe(32)
         self.allow_remote = bool(allow_remote)
         self.bind_host = str(bind_host or "").strip()
+        self.max_streams = max(1, int(max_streams)) if max_streams is not None else JOB_STREAM_MAX_CONCURRENT
         self.upload_cleanup_stop: threading.Event | None = None
         self.stopping = threading.Event()
         self.stream_lock = threading.Lock()
         self.stream_count = 0
+        self.replay_lock = threading.Lock()
+        self.stream_replay: deque[dict[str, Any]] = deque()
+        self._stream_replay_by_id: dict[str, dict[str, Any]] = {}
+        self._stream_last_events: dict[str, tuple[str, str]] = {}
+        self._stream_seq = 0
+        self.stream_replay_max: int | None = None
+        self.stream_replay_age: float | None = None
         super().__init__(server_address, handler)
 
-    def begin_stream(self) -> None:
+    def begin_stream(self) -> bool:
+        """Reserve a stream slot. Return False when the concurrent limit is full."""
         with self.stream_lock:
+            if self.stream_count >= self.max_streams:
+                return False
             self.stream_count += 1
+            return True
 
     def end_stream(self) -> None:
         with self.stream_lock:
             self.stream_count = max(0, self.stream_count - 1)
+
+    def _prune_replay_locked(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        max_events = JOB_STREAM_REPLAY_MAX_EVENTS if self.stream_replay_max is None else int(self.stream_replay_max)
+        max_age = JOB_STREAM_REPLAY_MAX_AGE_SECONDS if self.stream_replay_age is None else float(self.stream_replay_age)
+        while self.stream_replay:
+            oldest = self.stream_replay[0]
+            if len(self.stream_replay) > max(1, max_events) or now - float(oldest["created"]) > max(0.0, max_age):
+                removed = self.stream_replay.popleft()
+                self._stream_replay_by_id.pop(str(removed["id"]), None)
+                continue
+            break
+
+    def record_stream_event(self, job_id: str, encoded: str) -> str:
+        """Save one already-redacted job event for Last-Event-ID replay.
+
+        Several streams can watch the same job. One job state change gets one
+        replay entry and one event id, not one entry per watcher.
+        """
+        job_key = str(job_id)
+        encoded_text = str(encoded)
+        with self.replay_lock:
+            now = time.monotonic()
+            self._prune_replay_locked(now)
+            last = self._stream_last_events.get(job_key)
+            if (
+                last is not None
+                and last[0] == encoded_text
+                and last[1] in self._stream_replay_by_id
+            ):
+                return last[1]
+            self._stream_seq += 1
+            event_id = f"{self._stream_seq:012x}-{secrets.token_hex(8)}"
+            entry = {
+                "id": event_id,
+                "job_id": job_key,
+                "data": encoded_text,
+                "created": now,
+            }
+            self.stream_replay.append(entry)
+            self._stream_replay_by_id[event_id] = entry
+            self._stream_last_events[job_key] = (encoded_text, event_id)
+            self._prune_replay_locked(now)
+            return event_id
+
+    def replay_stream_events(
+        self,
+        last_event_id: str,
+        *,
+        ids: list[str],
+        all_jobs: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return replay entries after last_event_id for this stream's scope only."""
+        error = AppError(
+            "The replay position is not valid for this stream. Start a new stream.",
+            code="invalid_last_event_id",
+            status=400,
+        )
+        if len(last_event_id) > 64 or not JOB_STREAM_EVENT_ID_RE.fullmatch(last_event_id):
+            raise error
+        with self.replay_lock:
+            now = time.monotonic()
+            self._prune_replay_locked(now)
+            anchor = self._stream_replay_by_id.get(last_event_id)
+            if anchor is None:
+                raise error
+            allowed = set(ids)
+            if not all_jobs and str(anchor.get("job_id") or "") not in allowed:
+                raise error
+            entries = list(self.stream_replay)
+            start = next((index for index, item in enumerate(entries) if item["id"] == last_event_id), -1)
+            if start < 0:
+                raise error
+            replay = [
+                dict(item)
+                for item in entries[start + 1 :]
+                if all_jobs or str(item.get("job_id") or "") in allowed
+            ]
+            return replay, dict(anchor)
+
+    def stream_replay_entries(self) -> list[dict[str, Any]]:
+        """Copy the bounded redacted replay buffer for tests and diagnostics."""
+        with self.replay_lock:
+            return [dict(entry) for entry in self.stream_replay]
 
     def shutdown(self) -> None:
         self.stopping.set()
@@ -1703,25 +1813,47 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if resolve(job_id) is None:
                     raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
 
+        last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
+        replay: list[dict[str, Any]] = []
+        anchor: dict[str, Any] | None = None
+        if last_event_id:
+            replay, anchor = self.server.replay_stream_events(
+                last_event_id, ids=ids, all_jobs=all_jobs
+            )
         config, secrets = self._redaction_material()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
+        if not self.server.begin_stream():
+            raise AppError(
+                "Too many job streams are open. Close a stream and try again.",
+                code="too_many_streams",
+                status=429,
+            )
         try:
-            self.wfile.flush()
-        except OSError:
-            return
-        self.server.begin_stream()
-        try:
-            self._stream_job_events(app, ids, all_jobs, resolve, config, secrets)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.flush()
+            except OSError:
+                return
+            try:
+                self._stream_job_events(
+                    app,
+                    ids,
+                    all_jobs,
+                    resolve,
+                    config,
+                    secrets,
+                    replay=replay,
+                    anchor=anchor,
+                )
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
         finally:
             self.server.end_stream()
             self.close_connection = True
@@ -1743,6 +1875,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         resolve: Callable[[str], dict[str, Any] | None],
         config: dict[str, Any] | None,
         secrets: tuple[str, ...],
+        *,
+        replay: list[dict[str, Any]] | None = None,
+        anchor: dict[str, Any] | None = None,
     ) -> None:
         def emit(event: str, data: Any) -> None:
             text = (
@@ -1752,9 +1887,38 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             self.wfile.write(text.encode("utf-8"))
             self.wfile.flush()
 
+        def emit_job(event_id: str, encoded: str) -> None:
+            text = f"id: {event_id}\nevent: job\ndata: {encoded}\n\n"
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
         sent: dict[str, str] = {}
         started = time.monotonic()
         last_write = started
+        def clean_replay_data(raw_text: str) -> str:
+            try:
+                parsed = json.loads(raw_text)
+            except (TypeError, ValueError):
+                return ""
+            safe = redact_job_json(parsed, config=config, extra_secrets=secrets)
+            if not isinstance(safe, dict):
+                return ""
+            return json.dumps(safe, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+        if isinstance(anchor, dict):
+            anchor_job = str(anchor.get("job_id") or "")
+            anchor_data = clean_replay_data(str(anchor.get("data") or ""))
+            if anchor_job and anchor_data:
+                sent[anchor_job] = anchor_data
+        for entry in replay or []:
+            replay_job = str(entry.get("job_id") or "")
+            replay_data = clean_replay_data(str(entry.get("data") or ""))
+            replay_id = str(entry.get("id") or "")
+            if not replay_job or not replay_data or not replay_id:
+                continue
+            emit_job(replay_id, replay_data)
+            sent[replay_job] = replay_data
+            last_write = time.monotonic()
         while True:
             if self._stream_client_gone() or self.server.stopping.is_set():
                 return
@@ -1782,7 +1946,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 )
                 if sent.get(job_id) == encoded:
                     continue
-                emit("job", safe)
+                event_id = self.server.record_stream_event(job_id, encoded)
+                emit_job(event_id, encoded)
                 sent[job_id] = encoded
                 last_write = time.monotonic()
             running = any(
@@ -1938,7 +2103,8 @@ def make_server(
     data_dir: Path | None = None,
     *,
     access_key: str | None = None,
-    allow_remote: bool = False,
+        allow_remote: bool = False,
+        max_streams: int | None = None,
 ) -> MacRunnerHTTPServer:
     host_text = str(host).strip() if host is not None else ""
     ensure_bind_allowed(host_text, allow_remote)
@@ -1956,6 +2122,7 @@ def make_server(
         access_key=key,
         allow_remote=allow_remote,
         bind_host=bind_host,
+        max_streams=max_streams,
     )
     context.install_queue.start()
     server.upload_cleanup_stop = context.uploads.start_cleanup_timer()

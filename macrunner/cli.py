@@ -17,7 +17,7 @@ from queue import Empty as QueueEmpty, Queue
 from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
-from . import APP_NAME, __version__, startup
+from . import APP_NAME, __version__, jobwait, startup
 from .commands import COMMANDS
 from .complete import completion_script
 from .config import ConfigStore
@@ -357,31 +357,7 @@ def _live_server() -> dict[str, str] | None:
 
 
 def _server_http_error(exc: urllib.error.HTTPError) -> AppError:
-    try:
-        raw = exc.read()
-    except OSError:
-        raw = b""
-    finally:
-        try:
-            exc.close()
-        except Exception:
-            pass
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        payload = None
-    error = payload.get("error") if isinstance(payload, dict) else None
-    error = error if isinstance(error, dict) else {}
-    message = str(error.get("message") or f"MacRunner returned HTTP {exc.code}.")
-    code = str(error.get("code") or "server_error")
-    detail = str(error.get("detail") or "")
-    data_field = error.get("data")
-    data_dict = dict(data_field) if isinstance(data_field, dict) else {}
-    wrapped = AppError(message, code=code, status=int(exc.code), detail=detail, data=data_dict)
-    log_id = str(error.get("log_id") or data_dict.get("log_id") or "")
-    if log_id:
-        wrapped.log_id = log_id  # type: ignore[attr-defined]
-    return wrapped
+    return jobwait.server_http_error(exc)
 
 
 def _server_open(
@@ -600,7 +576,7 @@ def _folder_upload_entries(folder: Path, root_name: str) -> list[tuple[str, Path
 def _wait_install_job(server: dict[str, str], job_id: str, *, stream: bool) -> dict[str, Any]:
     show_progress = bool(stream)
     config, secrets = _redaction_material(server=server)
-    state = {"last_message": "", "step_stream": _JobStepStream()}
+    state = {"last_message": "", "step_stream": jobwait.JobStepStream(), "final": None}
 
     def on_job(raw: dict[str, Any]) -> None:
         job = raw if isinstance(raw, dict) else {}
@@ -619,9 +595,31 @@ def _wait_install_job(server: dict[str, str], job_id: str, *, stream: bool) -> d
                 print(f"  {message}", file=sys.stderr, flush=True)
         state["last_message"] = message
 
+    def on_stream_job(raw: dict[str, Any]) -> bool:
+        on_job(raw)
+        if isinstance(raw, dict) and str(raw.get("status") or "") != "running":
+            state["final"] = raw
+            return False
+        return True
+
+    def on_missing(_payload: Any) -> None:
+        raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+
     try:
-        return _follow_server_job_stream(server, job_id, deadline=None, timeout_error=None, on_job=on_job)
-    except (_StreamUnavailable, _StreamDropped):
+        outcome = jobwait.follow_job_stream(
+            server,
+            _open_job_event_stream,
+            [job_id],
+            False,
+            deadline=None,
+            on_job=on_stream_job,
+            on_missing=on_missing,
+        )
+        if isinstance(state["final"], dict):
+            return state["final"]
+        if outcome == "end":
+            pass
+    except (jobwait.StreamUnavailable, jobwait.StreamDropped):
         pass
     path = f"/api/install/jobs/{quote(job_id, safe='')}"
     while True:
@@ -887,12 +885,33 @@ def _launch_via_server(server: dict[str, str], args: argparse.Namespace) -> int:
 
     job_path = f"/api/launch/jobs/{quote(job_id, safe='')}"
     final: dict[str, Any] | None = None
+    stream_state: dict[str, Any] = {"final": None}
+
+    def on_stream_job(raw: dict[str, Any]) -> bool:
+        job_now = raw if isinstance(raw, dict) else {}
+        if str(job_now.get("status") or "") != "running":
+            stream_state["final"] = raw
+            return False
+        on_job(job_now)
+        return True
+
+    def on_missing(_payload: Any) -> None:
+        raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+
     try:
         try:
-            final = _follow_server_job_stream(
-                server, job_id, deadline=None, timeout_error=None, on_job=on_job
+            jobwait.follow_job_stream(
+                server,
+                _open_job_event_stream,
+                [job_id],
+                False,
+                deadline=None,
+                on_job=on_stream_job,
+                on_missing=on_missing,
             )
-        except (_StreamUnavailable, _StreamDropped):
+            if isinstance(stream_state["final"], dict):
+                final = stream_state["final"]
+        except (jobwait.StreamUnavailable, jobwait.StreamDropped):
             final = None
         if final is None:
             while True:
@@ -1660,6 +1679,20 @@ def _queue_remove_local(args: argparse.Namespace, json_out: bool) -> int:
             close()
 
 
+def _attach_queue_wait_export(error: AppError, item: dict[str, Any] | None) -> AppError:
+    if not isinstance(item, dict):
+        return error
+    job_id = str(item.get("job_id") or "").strip()
+    if job_id:
+        error.job_id = job_id  # type: ignore[attr-defined]
+    export = item.get("log_export")
+    if isinstance(export, dict) and export.get("log_id"):
+        log_id = str(export["log_id"])
+        error.log_id = log_id  # type: ignore[attr-defined]
+        error.log_export = export  # type: ignore[attr-defined]
+    return error
+
+
 def _queue_wait_timeout_error(item_id: str, timeout: float, item: dict[str, Any] | None) -> AppError:
     status = str(item.get("status") or "waiting") if isinstance(item, dict) else "waiting"
     detail = (
@@ -1668,11 +1701,12 @@ def _queue_wait_timeout_error(item_id: str, timeout: float, item: dict[str, Any]
         else f" Queue item {item_id} is {status}."
     )
     unit = "second" if timeout == 1 else "seconds"
-    return AppError(
+    error = AppError(
         f"Stopped waiting after {timeout:g} {unit}.{detail} Run `macrunner queue list` to check it.",
         code="queue_wait_timeout",
         status=408,
     )
+    return _attach_queue_wait_export(error, item)
 
 
 def _queue_wait_view(
@@ -1684,6 +1718,20 @@ def _queue_wait_view(
     raw_steps = clean.get("steps")
     steps = [str(step) for step in raw_steps if str(step)] if isinstance(raw_steps, list) else []
     clean["steps"] = steps
+    job_id = str(clean.get("job_id") or "").strip()
+    if not re.fullmatch(r"[a-f0-9]{16}", job_id):
+        job_id = ""
+    clean["job_id"] = job_id
+    log_id = str(clean.get("log_id") or "").strip()
+    if re.fullmatch(r"[a-f0-9]{16}", log_id):
+        quoted = quote(log_id, safe="")
+        clean["log_export"] = {
+            "log_id": log_id,
+            "url": f"/api/install/logs/{quoted}/export",
+            "command": f"macrunner logs --export {log_id} -o install.log",
+        }
+    else:
+        clean["log_export"] = None
     return clean
 
 
@@ -1693,6 +1741,12 @@ def _print_queue_wait_result(item: dict[str, Any], json_out: bool) -> int:
         return 0
     name = _one_line(item.get("app_name") or "App")
     print(f"Queue item {item.get('id') or ''} done: {name}")
+    job_id = str(item.get("job_id") or "").strip()
+    if job_id:
+        print(f"  Job: {job_id}")
+    export = item.get("log_export")
+    if isinstance(export, dict) and export.get("command"):
+        print(f"  Log export: {export.get('command')}")
     return 0
 
 
@@ -1706,7 +1760,7 @@ def _wait_for_queue_item(
     config: dict[str, Any] | None,
     secrets: tuple[str, ...],
 ) -> int:
-    step_stream = _JobStepStream()
+    step_stream = jobwait.JobStepStream()
     last_safe: dict[str, Any] | None = None
     while True:
         if deadline is not None and time.monotonic() >= deadline:
@@ -1732,16 +1786,18 @@ def _wait_for_queue_item(
         if status == "done":
             return _print_queue_wait_result(safe, json_out)
         if status == "canceled":
-            raise AppError("The install was canceled.", code="install_canceled", status=409)
+            error = AppError("The install was canceled.", code="install_canceled", status=409)
+            raise _attach_queue_wait_export(error, safe)
         if status == "failed":
-            raise AppError(
+            error = AppError(
                 str(safe.get("reason") or "MacRunner could not install the app."),
                 code="install_failed",
                 status=500,
             )
+            raise _attach_queue_wait_export(error, safe)
         if deadline is not None and time.monotonic() >= deadline:
             raise _queue_wait_timeout_error(item_id, float(timeout), safe)
-        delay = JOB_WAIT_POLL_SECONDS
+        delay = jobwait.JOB_WAIT_POLL_SECONDS
         if deadline is not None:
             delay = min(delay, max(0.0, deadline - time.monotonic()))
         if delay > 0:
@@ -1935,10 +1991,14 @@ def _redaction_material(
         config = loaded if isinstance(loaded, dict) else None
     except Exception:
         config = None
+    data_dir = getattr(context, "data_dir", None) if context is not None else None
+    raw_path = (Path(data_dir) if data_dir is not None else default_data_dir()) / "config.json"
+    raw = read_json(raw_path, None)
     if config is None:
-        raw = read_json(default_data_dir() / "config.json", None)
         if isinstance(raw, dict):
             config = raw
+    elif isinstance(raw, dict) and raw.get("secrets") is not None:
+        config = {**config, "secrets": raw.get("secrets")}
     secrets: list[str] = list(env_secret_values())
     if isinstance(server, dict):
         key = server.get("access_key")
@@ -2082,25 +2142,9 @@ def _jobs_show_local(args: argparse.Namespace, json_out: bool) -> int:
             close()
 
 
-JOB_WAIT_POLL_SECONDS = 0.2
-JOB_STREAM_TICK_SECONDS = 0.2
-JOB_STREAM_CONNECT_TIMEOUT = 15.0
-
-
-class _StreamUnavailable(Exception):
-    pass
-
-
-class _StreamDropped(Exception):
-    pass
-
-
-def _stream_unavailable_error(exc: AppError) -> bool:
-    if exc.code == "job_not_found" or exc.status in (400, 401, 403):
-        return False
-    if exc.code in ("not_found", "method_not_allowed", "server_unreachable", "server_error"):
-        return True
-    return exc.status in (404, 405, 406, 415, 501)
+JOB_WAIT_POLL_SECONDS = jobwait.JOB_WAIT_POLL_SECONDS
+JOB_STREAM_TICK_SECONDS = jobwait.JOB_STREAM_TICK_SECONDS
+JOB_STREAM_CONNECT_TIMEOUT = jobwait.JOB_STREAM_CONNECT_TIMEOUT
 
 
 def _open_job_event_stream(
@@ -2109,178 +2153,11 @@ def _open_job_event_stream(
     all_jobs: bool,
     *,
     timeout: float = JOB_STREAM_CONNECT_TIMEOUT,
+    last_event_id: str = "",
 ) -> Any:
-    params = {"all": "1"} if all_jobs else {"ids": ",".join(ids)}
-    path = "/api/jobs/stream?" + urlencode(params)
-    url = server["base"] + path.lstrip("/")
-    headers = {"Accept": "text/event-stream"}
-    if server.get("access_key"):
-        headers[ACCESS_KEY_HEADER] = server["access_key"]
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        response = opener.open(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        raise _server_http_error(exc) from None
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise AppError(f"MacRunner did not answer: {reason}", code="server_unreachable", status=503) from None
-    content_type = str(response.headers.get("Content-Type") or "").lower()
-    if "text/event-stream" not in content_type:
-        try:
-            response.close()
-        except Exception:
-            pass
-        raise AppError("MacRunner returned an unexpected answer.", code="server_error", status=502)
-    return response
-
-
-class _ServerJobStream:
-    """Read job SSE events on a daemon thread so wait deadlines stay responsive."""
-
-    def __init__(self, response: Any) -> None:
-        self._response = response
-        self._events: Queue = Queue()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._read, name="macrunner-job-stream", daemon=True)
-        self._thread.start()
-
-    def _read(self) -> None:
-        event = ""
-        data_lines: list[str] = []
-        try:
-            while not self._stop.is_set():
-                raw = self._response.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line == "":
-                    if data_lines:
-                        text = "\n".join(data_lines)
-                        try:
-                            payload = json.loads(text)
-                        except ValueError:
-                            payload = None
-                        self._events.put((event or "message", payload))
-                    event = ""
-                    data_lines = []
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
-            if not self._stop.is_set():
-                self._events.put(("__eof__", None))
-        except Exception:
-            if not self._stop.is_set():
-                self._events.put(("__eof__", None))
-
-    def next_event(self, timeout: float) -> tuple[str, Any]:
-        try:
-            return self._events.get(timeout=max(0.0, timeout))
-        except QueueEmpty:
-            return ("__wait__", None)
-
-    def close(self) -> None:
-        self._stop.set()
-        try:
-            self._response.close()
-        except Exception:
-            pass
-
-
-def _follow_server_job_stream(
-    server: dict[str, str],
-    job_id: str,
-    *,
-    deadline: float | None,
-    timeout_error: Callable[[dict[str, Any] | None], AppError] | None,
-    on_job: Callable[[dict[str, Any]], None],
-) -> dict[str, Any]:
-    connect_timeout = JOB_STREAM_CONNECT_TIMEOUT
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if timeout_error is not None:
-                raise timeout_error(None)
-            raise AppError("Stopped waiting for the job.", code="job_wait_timeout", status=408)
-        connect_timeout = min(connect_timeout, max(0.05, remaining))
-    try:
-        response = _open_job_event_stream(server, [job_id], False, timeout=connect_timeout)
-    except AppError as exc:
-        if deadline is not None and exc.code == "server_unreachable" and time.monotonic() >= deadline:
-            if timeout_error is not None:
-                raise timeout_error(None) from None
-        if _stream_unavailable_error(exc):
-            raise _StreamUnavailable() from None
-        raise
-    stream = _ServerJobStream(response)
-    seen = False
-    last_job: dict[str, Any] | None = None
-    try:
-        while True:
-            wait = JOB_STREAM_TICK_SECONDS
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if timeout_error is not None:
-                        raise timeout_error(last_job)
-                    raise AppError("Stopped waiting for the job.", code="job_wait_timeout", status=408)
-                wait = min(wait, remaining)
-            event, payload = stream.next_event(wait)
-            if event == "__wait__":
-                continue
-            if event in ("__eof__", "__error__"):
-                if seen:
-                    raise _StreamDropped()
-                raise _StreamUnavailable()
-            if event == "job" and isinstance(payload, dict):
-                seen = True
-                last_job = payload
-                on_job(payload)
-                if str(payload.get("status") or "") != "running":
-                    return payload
-                continue
-            if event == "missing":
-                raise AppError(
-                    "This job was not found. It may have expired.", code="job_not_found", status=404
-                )
-            if event == "closed":
-                if seen:
-                    raise _StreamDropped()
-                raise _StreamUnavailable()
-            if event == "end":
-                if last_job is not None and str(last_job.get("status") or "") != "running":
-                    return last_job
-                continue
-    finally:
-        stream.close()
-
-
-class _JobStepStream:
-    """Track new job steps across polls, even when the saved list drops old steps."""
-
-    def __init__(self) -> None:
-        self._seen: list[str] = []
-
-    def next(self, steps: Any) -> list[str]:
-        texts = [str(step) for step in steps if str(step)] if isinstance(steps, list) else []
-        if not texts:
-            return []
-        if not self._seen:
-            fresh = texts
-        else:
-            limit = min(len(self._seen), len(texts))
-            overlap = 0
-            for size in range(limit, 0, -1):
-                if self._seen[-size:] == texts[:size]:
-                    overlap = size
-                    break
-            fresh = texts[overlap:]
-        self._seen = texts[-60:]
-        return fresh
+    return jobwait.open_job_event_stream(
+        server, ids, all_jobs, timeout=timeout, last_event_id=last_event_id
+    )
 
 
 def _wait_timeout_error(job_id: str, timeout: float, job: dict[str, Any] | None = None) -> AppError:
@@ -2350,51 +2227,6 @@ def _print_job_wait_result(
     return 0
 
 
-def _wait_for_job(
-    job_id: str,
-    kind: str,
-    initial: dict[str, Any],
-    fetch: Any,
-    *,
-    config: dict[str, Any] | None,
-    extra_secrets: tuple[str, ...],
-    timeout: float | None,
-    deadline: float | None,
-    json_out: bool,
-    app_names: Any,
-    step_stream: _JobStepStream | None = None,
-) -> int:
-    stream = step_stream if step_stream is not None else _JobStepStream()
-    pending: dict[str, Any] | None = dict(initial)
-    last_safe: dict[str, Any] | None = None
-    while True:
-        if deadline is not None and last_safe is not None and time.monotonic() >= deadline:
-            raise _wait_timeout_error(job_id, float(timeout), last_safe)
-        job = pending if pending is not None else fetch()
-        pending = None
-        if not isinstance(job, dict):
-            raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
-        raw = dict(job)
-        raw.setdefault("kind", kind)
-        safe = _job_show_view(raw, kind, config=config, extra_secrets=extra_secrets)
-        for step in stream.next(safe.get("steps")):
-            print(f"  {step}", file=sys.stderr, flush=True)
-        last_safe = safe
-        status = str(safe.get("status") or "")
-        if status != "running":
-            if status == "done":
-                names = app_names() if (kind == "launch" and not json_out) else {}
-                return _print_job_wait_result(safe, json_out, names)
-            raise _job_wait_failure(safe)
-        if deadline is not None and time.monotonic() >= deadline:
-            raise _wait_timeout_error(job_id, float(timeout), safe)
-        delay = JOB_WAIT_POLL_SECONDS
-        if deadline is not None:
-            delay = min(delay, max(0.0, deadline - time.monotonic()))
-        if delay > 0:
-            time.sleep(delay)
-
-
 def _server_app_name_map(server: dict[str, str]) -> dict[str, str]:
     try:
         apps = _server_apps(server)
@@ -2458,48 +2290,9 @@ def _jobs_wait_via_server(
 ) -> int:
     deadline = time.monotonic() + timeout if timeout is not None else None
     config, secrets = _redaction_material(server=server)
-    step_stream = _JobStepStream()
-    state: dict[str, Any] = {"kind": "", "raw": None, "safe": None}
 
     def timeout_error(last_job: dict[str, Any] | None) -> AppError:
-        safe = state["safe"] if isinstance(state.get("safe"), dict) else last_job
-        return _wait_timeout_error(job_id, float(timeout or 0), safe)
-
-    def on_job(raw: dict[str, Any]) -> None:
-        kind = str(raw.get("kind") or state["kind"] or "install")
-        current = dict(raw)
-        current["kind"] = kind
-        safe = _job_show_view(current, kind, config=config, extra_secrets=secrets)
-        for step in step_stream.next(safe.get("steps")):
-            print(f"  {step}", file=sys.stderr, flush=True)
-        state["kind"] = kind
-        state["raw"] = current
-        state["safe"] = safe
-
-    final_safe: dict[str, Any] | None = None
-    try:
-        raw_final = _follow_server_job_stream(
-            server,
-            job_id,
-            deadline=deadline,
-            timeout_error=timeout_error if timeout is not None else None,
-            on_job=on_job,
-        )
-        kind = str(raw_final.get("kind") or state["kind"] or "install")
-        current = dict(raw_final)
-        current["kind"] = kind
-        safe = _job_show_view(current, kind, config=config, extra_secrets=secrets)
-        state["kind"] = kind
-        state["raw"] = current
-        state["safe"] = safe
-        final_safe = safe
-    except (_StreamUnavailable, _StreamDropped):
-        final_safe = None
-    if final_safe is not None:
-        if str(final_safe.get("status") or "") == "done":
-            names = _server_app_name_map(server) if (state["kind"] == "launch" and not json_out) else {}
-            return _print_job_wait_result(final_safe, json_out, names)
-        raise _job_wait_failure(final_safe)
+        return _wait_timeout_error(job_id, float(timeout or 0), last_job)
 
     def request_timeout(default: float = 30.0) -> float:
         if deadline is None:
@@ -2512,56 +2305,45 @@ def _jobs_wait_via_server(
     def timed_out(exc: AppError) -> bool:
         return deadline is not None and exc.code == "server_unreachable" and time.monotonic() >= deadline
 
-    if isinstance(state.get("raw"), dict):
-        kind = str(state["kind"] or "install")
-        job = dict(state["raw"])
-    else:
+    def fetch() -> dict[str, Any] | None:
         try:
             kind, job = _server_job(server, job_id, timeout=request_timeout)
         except AppError as exc:
             if timed_out(exc):
                 raise timeout_error(None) from None
             raise
-        job = dict(job)
-        job["kind"] = kind
-    prefix = "/api/install/jobs" if kind == "install" else "/api/launch/jobs"
-    path = f"{prefix}/{quote(job_id, safe='')}"
+        current = dict(job)
+        current["kind"] = str(current.get("kind") or kind)
+        return current
 
-    def fetch() -> dict[str, Any] | None:
-        try:
-            payload = _server_api(server, "GET", path, timeout=request_timeout())
-        except AppError as exc:
-            if exc.status == 404:
-                raise AppError(
-                    "This job was not found. It may have expired.", code="job_not_found", status=404
-                ) from None
-            if timed_out(exc):
-                raise timeout_error(None) from None
-            raise
-        current = payload.get("job")
-        if isinstance(current, dict):
-            current = dict(current)
-            current.setdefault("kind", kind)
-        return current if isinstance(current, dict) else None
+    def view(raw: dict[str, Any]) -> dict[str, Any]:
+        kind = str(raw.get("kind") or "install")
+        return _job_show_view(raw, kind, config=config, extra_secrets=secrets)
 
-    def names() -> dict[str, str]:
-        if json_out:
-            return {}
-        return _server_app_name_map(server)
+    def on_step(_safe: dict[str, Any], fresh: list[str]) -> None:
+        for step in fresh:
+            print(f"  {step}", file=sys.stderr, flush=True)
 
-    return _wait_for_job(
+    final = jobwait.wait_for_job(
         job_id,
-        kind,
-        job,
+        "",
+        None,
         fetch,
-        config=config,
-        extra_secrets=secrets,
+        view=view,
+        on_step=on_step,
         timeout=timeout,
         deadline=deadline,
-        json_out=json_out,
-        app_names=names,
-        step_stream=step_stream,
+        timeout_error=timeout_error,
+        open_stream=_open_job_event_stream,
+        server=server,
+        stream_ids=[job_id],
+        stream_all=False,
     )
+    if str(final.get("status") or "") == "done":
+        kind = str(final.get("kind") or "install")
+        names = _server_app_name_map(server) if (kind == "launch" and not json_out) else {}
+        return _print_job_wait_result(final, json_out, names)
+    raise _job_wait_failure(final)
 
 
 def _finish_jobs_wait_batch(
@@ -2720,18 +2502,46 @@ def _snapshot_jobs_batch_server(
         ingest(kind, current)
 
 
-def _poll_jobs_batch_server(
+def _jobs_wait_batch_via_server(
     server: dict[str, str],
-    order: list[str],
-    *,
     ids: list[str],
     all_jobs: bool,
-    kinds: dict[str, str],
-    states: dict[str, dict[str, Any]],
-    missing: list[str],
-    ingest: Callable[[str, dict[str, Any]], None],
-    deadline: float | None,
-) -> bool:
+    timeout: float | None,
+    json_out: bool,
+) -> int:
+    config, secrets = _redaction_material(server=server)
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    order: list[str] = list(ids)
+    kinds: dict[str, str] = {}
+    states: dict[str, dict[str, Any]] = {}
+    streams: dict[str, jobwait.JobStepStream] = {}
+    seen_jobs: set[str] = set()
+    missing: list[str] = []
+
+    def ingest(kind: str, raw: dict[str, Any]) -> None:
+        job_id = str(raw.get("id") or "")
+        if not job_id:
+            return
+        kind = str(raw.get("kind") or kind or kinds.get(job_id) or "install")
+        current = dict(raw)
+        current["kind"] = kind
+        kinds[job_id] = kind
+        if job_id not in order:
+            order.append(job_id)
+        safe = _job_show_view(current, kind, config=config, extra_secrets=secrets)
+        states[job_id] = safe
+        if job_id in missing:
+            missing.remove(job_id)
+        status = str(safe.get("status") or "")
+        steps = safe.get("steps") if isinstance(safe.get("steps"), list) else []
+        step_stream = streams.setdefault(job_id, jobwait.JobStepStream())
+        first = job_id not in seen_jobs
+        seen_jobs.add(job_id)
+        fresh = step_stream.next(steps)
+        if status == "running" or not first:
+            for step in fresh:
+                print(f"[{job_id}] {step}", file=sys.stderr, flush=True)
+
     def request_timeout(default: float = 30.0) -> float:
         if deadline is None:
             return default
@@ -2739,30 +2549,6 @@ def _poll_jobs_batch_server(
         if remaining <= 0:
             raise AppError("Stopped waiting.", code="job_wait_timeout", status=408)
         return min(default, max(0.05, remaining))
-
-    def deadline_hit(exc: AppError) -> bool:
-        if deadline is None:
-            return False
-        return exc.code == "job_wait_timeout" or (
-            exc.code == "server_unreachable" and time.monotonic() >= deadline
-        )
-
-    try:
-        _snapshot_jobs_batch_server(
-            server,
-            order,
-            ids=ids,
-            all_jobs=all_jobs,
-            kinds=kinds,
-            states=states,
-            missing=missing,
-            ingest=ingest,
-            timeout=request_timeout,
-        )
-    except AppError as exc:
-        if deadline_hit(exc):
-            return True
-        raise
 
     def fetch_one(kind: str, job_id: str) -> dict[str, Any] | None:
         prefix = "/api/install/jobs" if kind == "install" else "/api/launch/jobs"
@@ -2784,134 +2570,8 @@ def _poll_jobs_batch_server(
         current.setdefault("kind", kind)
         return current
 
-    while True:
-        running = [
-            job_id
-            for job_id in order
-            if job_id in states and str(states[job_id].get("status") or "") == "running"
-        ]
-        if not running:
-            return False
-        if deadline is not None and time.monotonic() >= deadline:
-            return True
-        for job_id in running:
-            kind = kinds.get(job_id, "install")
-            try:
-                raw = fetch_one(kind, job_id)
-            except AppError as exc:
-                if deadline_hit(exc):
-                    return True
-                raise
-            if raw is None:
-                states.pop(job_id, None)
-                if job_id not in missing:
-                    missing.append(job_id)
-                continue
-            ingest(kind, raw)
-        delay = JOB_WAIT_POLL_SECONDS
-        if deadline is not None:
-            delay = min(delay, max(0.0, deadline - time.monotonic()))
-        if delay > 0:
-            time.sleep(delay)
-
-
-def _jobs_wait_batch_via_server(
-    server: dict[str, str],
-    ids: list[str],
-    all_jobs: bool,
-    timeout: float | None,
-    json_out: bool,
-) -> int:
-    config, secrets = _redaction_material(server=server)
-    deadline = time.monotonic() + timeout if timeout is not None else None
-    order: list[str] = list(ids)
-    kinds: dict[str, str] = {}
-    states: dict[str, dict[str, Any]] = {}
-    streams: dict[str, _JobStepStream] = {}
-    seen_jobs: set[str] = set()
-    missing: list[str] = []
-
-    def ingest(kind: str, raw: dict[str, Any]) -> None:
-        job_id = str(raw.get("id") or "")
-        if not job_id:
-            return
-        kind = str(raw.get("kind") or kind or kinds.get(job_id) or "install")
-        current = dict(raw)
-        current["kind"] = kind
-        kinds[job_id] = kind
-        if job_id not in order:
-            order.append(job_id)
-        safe = _job_show_view(current, kind, config=config, extra_secrets=secrets)
-        states[job_id] = safe
-        if job_id in missing:
-            missing.remove(job_id)
-        status = str(safe.get("status") or "")
-        steps = safe.get("steps") if isinstance(safe.get("steps"), list) else []
-        step_stream = streams.setdefault(job_id, _JobStepStream())
-        first = job_id not in seen_jobs
-        seen_jobs.add(job_id)
-        fresh = step_stream.next(steps)
-        if status == "running" or not first:
-            for step in fresh:
-                print(f"[{job_id}] {step}", file=sys.stderr, flush=True)
-
-    timed_out = False
-    stream_complete = False
-    stream_failed = False
-    connect_timeout = JOB_STREAM_CONNECT_TIMEOUT
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-        else:
-            connect_timeout = min(connect_timeout, max(0.05, remaining))
-    if not timed_out:
-        try:
-            response = _open_job_event_stream(server, list(ids), all_jobs, timeout=connect_timeout)
-        except AppError as exc:
-            if deadline is not None and exc.code == "server_unreachable" and time.monotonic() >= deadline:
-                timed_out = True
-            elif _stream_unavailable_error(exc) or exc.code == "job_not_found":
-                stream_failed = True
-            else:
-                raise
-        else:
-            reader = _ServerJobStream(response)
-            try:
-                while True:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        timed_out = True
-                        break
-                    wait = JOB_STREAM_TICK_SECONDS
-                    if deadline is not None:
-                        wait = min(wait, max(0.0, deadline - time.monotonic()))
-                    event, payload = reader.next_event(wait)
-                    if event == "__wait__":
-                        continue
-                    if event in ("__eof__", "__error__"):
-                        stream_failed = True
-                        break
-                    if event == "job" and isinstance(payload, dict):
-                        ingest(str(payload.get("kind") or ""), payload)
-                        continue
-                    if event == "missing" and isinstance(payload, dict):
-                        missing_id = str(payload.get("id") or "")
-                        if missing_id:
-                            states.pop(missing_id, None)
-                            if missing_id not in missing:
-                                missing.append(missing_id)
-                        stream_failed = True
-                        continue
-                    if event == "closed":
-                        stream_failed = True
-                        break
-                    if event == "end":
-                        stream_complete = True
-                        break
-            finally:
-                reader.close()
-    if stream_failed and not stream_complete and not timed_out:
-        timed_out = _poll_jobs_batch_server(
+    def fetch_initial() -> None:
+        _snapshot_jobs_batch_server(
             server,
             order,
             ids=ids,
@@ -2920,23 +2580,37 @@ def _jobs_wait_batch_via_server(
             states=states,
             missing=missing,
             ingest=ingest,
-            deadline=deadline,
+            timeout=request_timeout,
         )
-    if timed_out:
-        try:
-            _snapshot_jobs_batch_server(
-                server,
-                order,
-                ids=ids,
-                all_jobs=all_jobs,
-                kinds=kinds,
-                states=states,
-                missing=missing,
-                ingest=ingest,
-                timeout=5.0,
-            )
-        except AppError:
-            pass
+
+    def snapshot_on_timeout() -> None:
+        _snapshot_jobs_batch_server(
+            server,
+            order,
+            ids=ids,
+            all_jobs=all_jobs,
+            kinds=kinds,
+            states=states,
+            missing=missing,
+            ingest=ingest,
+            timeout=5.0,
+        )
+
+    timed_out = jobwait.wait_for_jobs_batch(
+        order,
+        kinds,
+        states,
+        missing,
+        ingest=ingest,
+        fetch_one=fetch_one,
+        deadline=deadline,
+        server=server,
+        open_stream=_open_job_event_stream,
+        stream_ids=list(ids),
+        stream_all=all_jobs,
+        fetch_initial=fetch_initial,
+        snapshot_on_timeout=snapshot_on_timeout,
+    )
     if all_jobs:
         order.sort(
             key=lambda job_id: str((states.get(job_id) or {}).get("started_at") or ""),
@@ -2970,7 +2644,7 @@ def _jobs_wait_batch_local(
         order: list[str] = []
         kinds: dict[str, str] = {}
         states: dict[str, dict[str, Any]] = {}
-        streams: dict[str, _JobStepStream] = {}
+        streams: dict[str, jobwait.JobStepStream] = {}
         seen_jobs: set[str] = set()
         missing: list[str] = []
 
@@ -2990,7 +2664,7 @@ def _jobs_wait_batch_local(
                 missing.remove(job_id)
             status = str(safe.get("status") or "")
             steps = safe.get("steps") if isinstance(safe.get("steps"), list) else []
-            step_stream = streams.setdefault(job_id, _JobStepStream())
+            step_stream = streams.setdefault(job_id, jobwait.JobStepStream())
             first = job_id not in seen_jobs
             seen_jobs.add(job_id)
             fresh = step_stream.next(steps)
@@ -3018,31 +2692,18 @@ def _jobs_wait_batch_local(
                     continue
                 ingest(kind, raw)
 
-        timed_out = False
-        while True:
-            running = [
-                job_id
-                for job_id in order
-                if job_id in states and str(states[job_id].get("status") or "") == "running"
-            ]
-            if not running:
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                timed_out = True
-                break
-            for job_id in running:
-                raw = _local_job_status(context, kinds[job_id], job_id)
-                if raw is None:
-                    states.pop(job_id, None)
-                    if job_id not in missing:
-                        missing.append(job_id)
-                    continue
-                ingest(kinds[job_id], raw)
-            delay = JOB_WAIT_POLL_SECONDS
-            if deadline is not None:
-                delay = min(delay, max(0.0, deadline - time.monotonic()))
-            if delay > 0:
-                time.sleep(delay)
+        def fetch_one(kind: str, job_id: str) -> dict[str, Any] | None:
+            return _local_job_status(context, kind, job_id)
+
+        timed_out = jobwait.wait_for_jobs_batch(
+            order,
+            kinds,
+            states,
+            missing,
+            ingest=ingest,
+            fetch_one=fetch_one,
+            deadline=deadline,
+        )
         app_names: dict[str, str] = {}
         if not json_out and any(
             str((states.get(job_id) or {}).get("kind") or "") == "launch" for job_id in order
@@ -3080,23 +2741,36 @@ def _jobs_wait_local(args: argparse.Namespace, json_out: bool) -> int:
         def fetch() -> dict[str, Any] | None:
             return _local_job_status(context, kind, job_id)
 
-        def names() -> dict[str, str]:
-            if json_out:
-                return {}
-            return _local_app_name_map(context)
+        def view(raw: dict[str, Any]) -> dict[str, Any]:
+            return _job_show_view(
+                raw,
+                str(raw.get("kind") or kind),
+                config=config,
+                extra_secrets=secrets,
+            )
 
-        return _wait_for_job(
+        def on_step(_safe: dict[str, Any], fresh: list[str]) -> None:
+            for step in fresh:
+                print(f"  {step}", file=sys.stderr, flush=True)
+
+        def timeout_error(last_job: dict[str, Any] | None) -> AppError:
+            return _wait_timeout_error(job_id, float(timeout or 0), last_job)
+
+        final = jobwait.wait_for_job(
             job_id,
             kind,
             job,
             fetch,
-            config=config,
-            extra_secrets=secrets,
+            view=view,
+            on_step=on_step,
             timeout=timeout,
             deadline=deadline,
-            json_out=json_out,
-            app_names=names,
+            timeout_error=timeout_error,
         )
+        if str(final.get("status") or "") == "done":
+            names = _local_app_name_map(context) if (kind == "launch" and not json_out) else {}
+            return _print_job_wait_result(final, json_out, names)
+        raise _job_wait_failure(final)
     finally:
         close = getattr(context, "close", None)
         if callable(close):
@@ -3533,7 +3207,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
         )
     except AppError as exc:
         if json_out:
-            _print_queue_json({"ok": False, "error": {"code": exc.code, "message": exc.message}})
+            error_payload: dict[str, Any] = {"code": exc.code, "message": exc.message}
+            for key in ("job_id", "log_id", "log_export"):
+                value = getattr(exc, key, None)
+                if value:
+                    error_payload[key] = value
+            _print_queue_json({"ok": False, "error": error_payload})
             return 1
         raise
 

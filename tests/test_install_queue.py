@@ -15,6 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from macrunner import cli
+from macrunner.installjobs import InstallJobManager
+from macrunner.installlogs import InstallLogStore
 from macrunner.installqueue import InstallQueueManager
 from macrunner.server import AppContext, make_server
 from macrunner.util import AppError
@@ -870,6 +872,126 @@ class InstallQueueTests(unittest.TestCase):
         self.assertEqual(queue.snapshot(), {"items": [], "active": False, "paused": False})
 
 
+    def test_queue_items_link_install_jobs_and_logs_and_job_cancel(self):
+        logs = InstallLogStore(self.data_dir)
+        jobs = InstallJobManager(None, None, self.data_dir)
+        queue = InstallQueueManager(
+            self.data_dir,
+            self.library,
+            self.runtime,
+            self.preflight,
+            install_jobs=jobs,
+            install_logs=logs,
+        )
+        self.host.queue = queue
+        self.managers.append(queue)
+
+        item = queue.add("aaaaaaaaaaaa")
+        finished = queue.wait(10)
+        done_item = next(entry for entry in finished["items"] if entry["id"] == item["id"])
+        self.assertRegex(done_item["job_id"], r"^[a-f0-9]{16}$")
+        self.assertRegex(done_item["log_id"], r"^[a-f0-9]{16}$")
+        job = jobs.status(done_item["job_id"])
+        self.assertIsNotNone(job)
+        self.assertEqual(job["kind"], "install")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["name"], "App One")
+        self.assertEqual(job["app"]["id"], "aaaaaaaaaaaa")
+        self.assertEqual(job["log_id"], done_item["log_id"])
+        self.assertEqual(job["steps"], done_item["steps"])
+        entry = logs.read(done_item["log_id"])
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["log"]["status"], "done")
+        self.assertEqual(entry["log"]["kind"], "queue")
+        self.assertIn("Starting the install…", entry["content"])
+        self.assertIn("Copying App One to the Mac… 50%", entry["content"])
+        self.assertIn("Status: done", entry["content"])
+        self.assertTrue(logs.export_path(done_item["log_id"]) is not None)
+
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError("The disk is full.", code="remote_error", status=500)
+        failed = queue.add("bbbbbbbbbbbb")
+        finished = queue.wait(10)
+        failed_item = next(entry for entry in finished["items"] if entry["id"] == failed["id"])
+        failed_job = jobs.status(failed_item["job_id"])
+        self.assertEqual(failed_job["status"], "error")
+        self.assertEqual(failed_job["error"]["code"], "install_failed")
+        self.assertEqual(failed_job["error"]["message"], "The disk is full.")
+        self.assertEqual(failed_job["log_id"], failed_item["log_id"])
+        failed_entry = logs.read(failed_item["log_id"])
+        self.assertEqual(failed_entry["log"]["status"], "error")
+        self.assertEqual(failed_entry["log"]["error_code"], "install_failed")
+        self.assertIn("Error (install_failed): The disk is full.", failed_entry["content"])
+
+        queue.set_paused(True)
+        retried = queue.retry(failed_item["id"])
+        self.assertEqual(retried["job_id"], "")
+        self.assertEqual(retried["log_id"], "")
+        self.assertEqual(jobs.status(failed_item["job_id"])["status"], "error")
+
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["cccccccccccc"] = gate
+        self.host.reached["cccccccccccc"] = reached
+        queue.set_paused(False)
+        canceled = queue.add("cccccccccccc")
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: bool(next(entry for entry in queue.items() if entry["id"] == canceled["id"]).get("job_id")),
+            label="queue item linked to install job",
+        )
+        canceled_item = next(entry for entry in queue.items() if entry["id"] == canceled["id"])
+        self.assertTrue(jobs.cancel(canceled_item["job_id"]))
+        gate.set()
+        finished = queue.wait(10)
+        canceled_final = next(entry for entry in finished["items"] if entry["id"] == canceled["id"])
+        self.assertEqual(canceled_final["status"], "canceled")
+        canceled_job = jobs.status(canceled_item["job_id"])
+        self.assertEqual(canceled_job["status"], "canceled")
+        self.assertEqual(canceled_job["log_id"], canceled_item["log_id"])
+        canceled_log = logs.read(canceled_item["log_id"])
+        self.assertEqual(canceled_log["log"]["status"], "error")
+        self.assertEqual(canceled_log["log"]["error_code"], "install_canceled")
+
+
+    def test_load_ignores_invalid_linked_job_and_log_ids(self):
+        (self.data_dir / "install_queue.json").write_text(
+            json.dumps(
+                {
+                    "paused": False,
+                    "items": [
+                        {
+                            "id": "abcdef0123456789",
+                            "app_id": "aaaaaaaaaaaa",
+                            "app_name": "App One",
+                            "status": "done",
+                            "job_id": "../other-job",
+                            "log_id": "not-a-log-id",
+                            "steps": ["Done"],
+                        },
+                        {
+                            "id": "abcdef012345678a",
+                            "app_id": "aaaaaaaaaaaa",
+                            "app_name": "App Two",
+                            "status": "done",
+                            "job_id": "1234567890abcdef",
+                            "log_id": "ABCDEF0123456789",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        queue = self._manager()
+        items = {item["id"]: item for item in queue.snapshot()["items"]}
+        self.assertEqual(items["abcdef0123456789"]["job_id"], "")
+        self.assertEqual(items["abcdef0123456789"]["log_id"], "")
+        self.assertEqual(items["abcdef012345678a"]["job_id"], "1234567890abcdef")
+        self.assertEqual(items["abcdef012345678a"]["log_id"], "")
+        view = cli._queue_wait_view(items["abcdef0123456789"], None, ())
+        self.assertEqual(view["job_id"], "")
+        self.assertIsNone(view["log_export"])
+
+
 class CliQueueTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -887,7 +1009,14 @@ class CliQueueTests(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {"MACRUNNER_HOME": str(self.data_dir)})
         self._env.start()
         self.app = AppContext(self.data_dir)
-        self.queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
+        self.queue = InstallQueueManager(
+            self.data_dir,
+            self.library,
+            self.runtime,
+            self.preflight,
+            install_jobs=self.app.install_jobs,
+            install_logs=self.app.install_logs,
+        )
         self.host.queue = self.queue
         self.app.install_queue = self.queue
         self.server = make_server("127.0.0.1", 0, app_context=self.app)
@@ -1660,6 +1789,123 @@ class CliQueueTests(unittest.TestCase):
                 code = cli.main(["queue", "pause"])
             self.assertEqual(code, 1)
             self.assertIn("MacRunner is not running", err.getvalue())
+
+    def test_queue_wait_shows_linked_job_log_export_and_job_history(self):
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        item_id = payload["item"]["id"]
+        self.queue.wait(10)
+        item = next(entry for entry in self.queue.snapshot()["items"] if entry["id"] == item_id)
+        job_id = item["job_id"]
+        log_id = item["log_id"]
+        self.assertRegex(job_id, r"^[a-f0-9]{16}$")
+        self.assertRegex(log_id, r"^[a-f0-9]{16}$")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["queue", "wait", item_id])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn(f"Queue item {item_id} done: App One", out.getvalue())
+        self.assertIn(f"  Job: {job_id}", out.getvalue())
+        self.assertIn(f"  Log export: macrunner logs --export {log_id} -o install.log", out.getvalue())
+        self.assertIn("Starting the install…", err.getvalue())
+
+        code, out_text = self._run(["queue", "wait", item_id, "--json"])
+        self.assertEqual(code, 0)
+        waited = json.loads(out_text)["item"]
+        self.assertEqual(waited["job_id"], job_id)
+        self.assertEqual(waited["log_id"], log_id)
+        self.assertEqual(waited["log_export"]["log_id"], log_id)
+        self.assertEqual(
+            waited["log_export"]["command"],
+            f"macrunner logs --export {log_id} -o install.log",
+        )
+
+        code, out_text = self._run(["jobs", "show", job_id, "--json"])
+        self.assertEqual(code, 0)
+        job = json.loads(out_text)["job"]
+        self.assertEqual(job["kind"], "install")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["name"], "App One")
+        self.assertEqual(job["app"]["id"], "aaaaaaaaaaaa")
+        self.assertEqual(job["log_id"], log_id)
+        self.assertEqual(job["steps"], waited["steps"])
+        self.assertEqual(job["log_export"]["command"], waited["log_export"]["command"])
+
+        code, out_text = self._run(["jobs", "list", "--kind", "install", "--json"])
+        self.assertEqual(code, 0)
+        self.assertIn(job_id, [entry["id"] for entry in json.loads(out_text)["jobs"]])
+        code, out_text = self._run(["jobs", "wait", job_id, "--json"])
+        self.assertEqual(code, 0)
+        waited_job = json.loads(out_text)["job"]
+        self.assertEqual(waited_job["id"], job_id)
+        self.assertEqual(waited_job["status"], "done")
+        self.assertEqual(waited_job["log_export"]["command"], f"macrunner logs --export {log_id} -o install.log")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["logs", "--export", log_id, "-o", "-"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("Starting the install…", out.getvalue())
+        self.assertIn("Status: done", out.getvalue())
+
+    def test_queue_wait_failure_links_job_and_redacts_unkeyed_log_secret(self):
+        secret = "QUEUE-PLAIN-VALUE-7F3A9"
+        (self.data_dir / "config.json").write_text(
+            json.dumps({"secrets": {"opaque_identifier": secret}}),
+            encoding="utf-8",
+        )
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError(
+            f"Install failed while reading {secret}", code="remote_error", status=500
+        )
+        payload = json.loads(self._run(["queue", "add", "App Two", "--json"])[1])
+        item_id = payload["item"]["id"]
+        self.queue.wait(10)
+        item = next(entry for entry in self.queue.snapshot()["items"] if entry["id"] == item_id)
+        job_id = item["job_id"]
+        log_id = item["log_id"]
+        self.assertRegex(job_id, r"^[a-f0-9]{16}$")
+        self.assertRegex(log_id, r"^[a-f0-9]{16}$")
+
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli.main(["queue", "wait", item_id])
+        self.assertEqual(code, 1)
+        self.assertNotIn(secret, err.getvalue())
+        self.assertIn("***", err.getvalue())
+        self.assertIn(f"Install log: {log_id}. Export with: macrunner logs --export {log_id} -o install.log", err.getvalue())
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = cli.main(["queue", "wait", item_id, "--json"])
+        self.assertEqual(code, 1)
+        out_text = out_buf.getvalue()
+        self.assertNotIn(secret, out_text + err_buf.getvalue())
+        failure = json.loads(out_text)["error"]
+        self.assertEqual(failure["code"], "install_failed")
+        self.assertEqual(failure["job_id"], job_id)
+        self.assertEqual(failure["log_id"], log_id)
+        self.assertEqual(failure["log_export"]["command"], f"macrunner logs --export {log_id} -o install.log")
+
+        code, out_text = self._run(["jobs", "show", job_id, "--json"])
+        self.assertEqual(code, 0)
+        self.assertNotIn(secret, out_text)
+        job = json.loads(out_text)["job"]
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["error"]["code"], "install_failed")
+        self.assertEqual(job["log_id"], log_id)
+
+        raw_log = (self.data_dir / "logs" / "installs" / f"{log_id}.log").read_text(encoding="utf-8")
+        self.assertIn(secret, raw_log)
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["logs", "--export", log_id, "-o", "-"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertNotIn(secret, out.getvalue())
+        self.assertIn("Status: error", out.getvalue())
 
 
 if __name__ == "__main__":
