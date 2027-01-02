@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from macrunner import cli
+from macrunner import cli, jobwait
 from macrunner.installjobs import InstallJobManager
 from macrunner.installlogs import InstallLogStore
 from macrunner.installqueue import InstallQueueManager
@@ -1451,7 +1451,10 @@ class CliQueueTests(unittest.TestCase):
 
         out = io.StringIO()
         err = io.StringIO()
-        with mock.patch("macrunner.cli._server_api", side_effect=slow_get), redirect_stdout(out), redirect_stderr(err):
+        with mock.patch(
+            "macrunner.cli._open_queue_event_stream",
+            side_effect=jobwait.StreamUnavailable,
+        ), mock.patch("macrunner.cli._server_api", side_effect=slow_get), redirect_stdout(out), redirect_stderr(err):
             started = time.monotonic()
             code = cli.main(["queue", "wait", item_id, "--timeout", "0.3", "--json"])
             elapsed = time.monotonic() - started

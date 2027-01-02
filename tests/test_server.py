@@ -111,7 +111,15 @@ class StaticAndBasicsTests(ServerTestBase):
     def test_health_and_static_files(self):
         status, _headers, data = self.json_request("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(data, {"ok": True, "name": "MacRunner", "version": "1.0.0"})
+        self.assertEqual(data.get("ok"), True)
+        self.assertEqual(data.get("name"), "MacRunner")
+        self.assertEqual(data.get("version"), "1.0.0")
+        self.assertEqual(data.get("scope"), "*")
+        streams = data.get("streams")
+        self.assertIsInstance(streams, dict)
+        self.assertEqual(streams.get("active"), 0)
+        for key in ("max_concurrent", "opened_total", "closed_total", "refused_total", "refused_reasons", "streams"):
+            self.assertIn(key, streams)
 
         status, headers, body = self.request("GET", "/")
         self.assertEqual(status, 200)
