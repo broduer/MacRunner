@@ -15,8 +15,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from macrunner import cli
-from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
+from macrunner import cli, jobwait
+from macrunner.server import ACCESS_KEY_HEADER, JOB_STREAM_MAX_CONCURRENT, AppContext, make_server
 
 GOOD_ID = "1111111111111111"
 OTHER_ID = "2222222222222222"
@@ -119,8 +119,9 @@ class JobStreamServerTests(unittest.TestCase):
         response = conn.getresponse()
         return conn, response
 
-    def _next_event(self, response) -> tuple[str, dict] | None:
+    def _next_frame(self, response) -> tuple[str, dict, str] | None:
         event = ""
+        event_id = ""
         data_lines: list[str] = []
         while True:
             raw = response.readline()
@@ -129,14 +130,20 @@ class JobStreamServerTests(unittest.TestCase):
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             if line == "":
                 if data_lines:
-                    return event or "message", json.loads("\n".join(data_lines))
+                    return event or "message", json.loads("\n".join(data_lines)), event_id
                 continue
             if line.startswith(":"):
                 continue
             if line.startswith("event:"):
                 event = line[6:].strip()
+            elif line.startswith("id:"):
+                event_id = line[3:].strip()
             elif line.startswith("data:"):
                 data_lines.append(line[5:].lstrip())
+
+    def _next_event(self, response) -> tuple[str, dict] | None:
+        frame = self._next_frame(response)
+        return (frame[0], frame[1]) if frame is not None else None
 
     def _collect_until(self, response, stop=("end", "missing", "closed")) -> list[tuple[str, dict]]:
         events: list[tuple[str, dict]] = []
@@ -505,6 +512,327 @@ class JobStreamServerTests(unittest.TestCase):
             self.assertEqual([event for event, _data in events], ["job", "closed"])
             self.assertEqual(events[-1][1]["reason"], "stream_limit")
             wait_until(lambda: self.server.stream_count == 0)
+    def test_stream_replays_last_event_id_only_for_its_job_scope_and_rejects_bad_ids(self):
+        good = {
+            "id": GOOD_ID,
+            "kind": "install",
+            "status": "running",
+            "name": "Good.dmg",
+            "message": "Good one",
+            "steps": ["Good one"],
+            "error": None,
+            "result": None,
+        }
+        other = {
+            "id": OTHER_ID,
+            "kind": "install",
+            "status": "running",
+            "name": "Other.dmg",
+            "message": "OTHER-ONLY-SECRET",
+            "steps": ["OTHER-ONLY-SECRET"],
+            "error": None,
+            "result": None,
+        }
+        self.install_jobs.set(good)
+        self.install_jobs.set(other)
+        with mock.patch("macrunner.server.JOB_STREAM_POLL_SECONDS", 0.02):
+            conn, response = self._stream(f"ids={GOOD_ID}")
+            try:
+                first = self._next_frame(response)
+                self.assertIsNotNone(first)
+                good_id_1 = first[2]
+                self.assertRegex(good_id_1, r"^[0-9a-f]{12}-[0-9a-f]{16}$")
+                self.install_jobs.set({**good, "message": "Good two", "steps": ["Good one", "Good two"]})
+                second = self._next_frame(response)
+                self.assertIsNotNone(second)
+                good_id_2 = second[2]
+                self.assertNotEqual(good_id_2, good_id_1)
+                self.assertEqual(second[1]["steps"], ["Good one", "Good two"])
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+            conn, response = self._stream(f"ids={OTHER_ID}")
+            try:
+                other_first = self._next_frame(response)
+                self.assertEqual(other_first[1]["id"], OTHER_ID)
+                self.install_jobs.set({**other, "steps": ["OTHER-ONLY-SECRET", "OTHER-STEP-TWO"]})
+                other_second = self._next_frame(response)
+                self.assertIn("OTHER-STEP-TWO", other_second[1]["steps"])
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+            conn, response = self._stream(
+                f"ids={GOOD_ID}", headers={"Last-Event-ID": good_id_1}
+            )
+            try:
+                self.assertEqual(response.status, 200)
+                replayed = self._next_frame(response)
+                self.assertEqual(replayed[2], good_id_2)
+                self.assertEqual(replayed[1]["id"], GOOD_ID)
+                self.assertEqual(replayed[1]["steps"], ["Good one", "Good two"])
+                self.assertNotIn("OTHER-ONLY-SECRET", json.dumps(replayed))
+                self.assertNotIn("OTHER-STEP-TWO", json.dumps(replayed))
+                self.install_jobs.set(
+                    {**good, "message": "Good three", "steps": ["Good one", "Good two", "Good three"]}
+                )
+                next_frame = self._next_frame(response)
+                self.assertNotEqual(next_frame[2], good_id_2)
+                self.assertEqual(next_frame[1]["id"], GOOD_ID)
+                self.assertEqual(next_frame[1]["steps"], ["Good one", "Good two", "Good three"])
+                all_frames = json.dumps([replayed, next_frame])
+                self.assertNotIn(OTHER_ID, all_frames)
+                self.assertNotIn("OTHER-ONLY-SECRET", all_frames)
+                self.assertNotIn("OTHER-STEP-TWO", all_frames)
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+            for headers in (
+                {"Last-Event-ID": good_id_1},
+                {"Last-Event-ID": "not-an-event-id"},
+                {"Last-Event-ID": "0" * 12 + "-" + "0" * 16},
+                {"Last-Event-ID": "../" * 30},
+            ):
+                query = f"ids={OTHER_ID}" if headers["Last-Event-ID"] == good_id_1 else f"ids={GOOD_ID}"
+                status, response_headers, body = self._request(
+                    "GET", f"/api/jobs/stream?{query}", headers=headers
+                )
+                self.assertEqual(status, 400, headers)
+                self.assertIn("application/json", response_headers.get("Content-Type", ""))
+                payload = json.loads(body)
+                self.assertEqual(payload["error"]["code"], "invalid_last_event_id")
+                self.assertNotIn("Good two", body.decode("utf-8"))
+                self.assertNotIn("OTHER-ONLY-SECRET", body.decode("utf-8"))
+                self.assertNotIn(headers["Last-Event-ID"], body.decode("utf-8"))
+
+            long_bad = "a" * 300
+            status, _headers, body = self._request(
+                "GET", f"/api/jobs/stream?ids={GOOD_ID}", headers={"Last-Event-ID": long_bad}
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(body)["error"]["code"], "invalid_last_event_id")
+
+            for key in (False, "wrong-key"):
+                status, _headers, body = self._request(
+                    "GET",
+                    f"/api/jobs/stream?ids={GOOD_ID}",
+                    key=key,
+                    headers={"Last-Event-ID": good_id_1},
+                )
+                self.assertEqual(status, 401)
+                self.assertEqual(json.loads(body)["error"]["code"], "access_key_required")
+                self.assertNotIn("Good two", body.decode("utf-8"))
+            self.assertEqual(self.server.stream_count, 0)
+
+            self.server.stream_replay_max = 3
+            conn, response = self._stream(f"ids={GOOD_ID}")
+            try:
+                latest = self._next_frame(response)
+                for index in range(4):
+                    self.install_jobs.set(
+                        {
+                            **good,
+                            "message": f"Good extra {index}",
+                            "steps": ["Good one", f"Good extra {index}"],
+                        }
+                    )
+                    latest = self._next_frame(response)
+                self.assertIsNotNone(latest)
+                self.assertLessEqual(len(self.server.stream_replay_entries()), 3)
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+    def test_stream_replay_buffer_and_reconnect_redact_unkeyed_secret(self):
+        secret = "REPLAY-PLAIN-VALUE-4821"
+        (self.data_dir / "config.json").write_text(
+            json.dumps({"secrets": {"opaque_identifier": secret}}),
+            encoding="utf-8",
+        )
+        running = {
+            "id": GOOD_ID,
+            "kind": "install",
+            "status": "running",
+            "name": f"App {secret}",
+            "message": f"Copying {secret}",
+            "steps": [f"Step one {secret}"],
+            "error": None,
+            "result": None,
+        }
+        self.install_jobs.set(running)
+        with mock.patch("macrunner.server.JOB_STREAM_POLL_SECONDS", 0.02):
+            conn, response = self._stream(f"ids={GOOD_ID}")
+            try:
+                first = self._next_frame(response)
+                self.assertNotIn(secret, json.dumps(first))
+                self.assertIn("***", json.dumps(first))
+                first_id = first[2]
+                self.install_jobs.set(
+                    {**running, "message": f"Copying again {secret}", "steps": [f"Step one {secret}", f"Step two {secret}"]}
+                )
+                second = self._next_frame(response)
+                self.assertIn("Step two", json.dumps(second))
+                self.assertNotIn(secret, json.dumps(second))
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+            entries = self.server.stream_replay_entries()
+            self.assertTrue(entries)
+            self.assertNotIn(secret, json.dumps(entries))
+            self.assertIn("***", json.dumps(entries))
+
+            conn, response = self._stream(
+                f"ids={GOOD_ID}", headers={"Last-Event-ID": first_id}
+            )
+            try:
+                self.assertEqual(response.status, 200)
+                replayed = self._next_frame(response)
+                self.assertIsNotNone(replayed)
+                self.assertNotIn(secret, json.dumps(replayed))
+                self.assertIn("***", json.dumps(replayed))
+                self.assertIn("Step two", json.dumps(replayed))
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+
+    def test_stream_concurrent_limit_load_file_descriptors_and_real_install(self):
+        running = {
+            "id": GOOD_ID,
+            "kind": "install",
+            "status": "running",
+            "name": "Load.dmg",
+            "message": "Working",
+            "steps": ["Working"],
+            "error": None,
+            "result": None,
+        }
+        self.install_jobs.set(running)
+        proc_fd = Path("/proc/self/fd")
+        can_count_fds = proc_fd.is_dir()
+        baseline_fds = len(list(proc_fd.iterdir())) if can_count_fds else 0
+        opened: list[tuple[http.client.HTTPConnection, http.client.HTTPResponse]] = []
+        limit = JOB_STREAM_MAX_CONCURRENT
+        with mock.patch("macrunner.server.JOB_STREAM_POLL_SECONDS", 0.02):
+            try:
+                for _index in range(limit):
+                    conn, response = self._stream(f"ids={GOOD_ID}")
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(self._next_event(response)[0], "job")
+                    opened.append((conn, response))
+                wait_until(lambda: self.server.stream_count == limit)
+                self.assertEqual(len(self.server.stream_replay_entries()), 1)
+                if can_count_fds:
+                    open_fds = len(list(proc_fd.iterdir()))
+                    self.assertGreaterEqual(open_fds - baseline_fds, limit)
+                    self.assertLessEqual(open_fds - baseline_fds, limit * 4 + 20)
+
+                status, _headers, body = self._request("GET", f"/api/jobs/stream?ids={GOOD_ID}")
+                self.assertEqual(status, 429)
+                self.assertEqual(json.loads(body)["error"]["code"], "too_many_streams")
+                self.assertNotIn("Load.dmg", body.decode("utf-8"))
+                self.assertEqual(self.server.stream_count, limit)
+
+                def quick_install(path, *, log=None, progress=None, cancel=None, **kwargs):
+                    if callable(log):
+                        log("Installing while streams are open…")
+                    return {
+                        "app": {
+                            "id": "abcdef012345",
+                            "name": "While Busy",
+                            "bundle_name": "WhileBusy.app",
+                            "version": "1.0",
+                        },
+                        "warnings": [],
+                        "log_id": "f" * 16,
+                    }
+
+                session = self.app.uploads.create("file", "Busy.dmg")
+                session_id = str(session["session_id"])
+                self.app.uploads.write_chunk(
+                    session_id, None, 0, io.BytesIO(b"busy"), 4, total=4
+                )
+                with mock.patch.object(self.app.installer, "install_path", side_effect=quick_install):
+                    started = self._real_install_jobs.start(session_id)
+                    finished = self._real_install_jobs.wait(started["id"], 5)
+                self.assertEqual(finished["status"], "done")
+                self.assertEqual(finished["app"]["name"], "While Busy")
+
+                status, _headers, body = self._request("GET", "/api/health")
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["ok"])
+                self.assertEqual(self.server.stream_count, limit)
+            finally:
+                for conn, response in opened:
+                    response.close()
+                    conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+            conn, response = self._stream(f"ids={GOOD_ID}")
+            try:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(self._next_event(response)[0], "job")
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+            if can_count_fds:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if len(list(proc_fd.iterdir())) <= baseline_fds + 8:
+                        break
+                    time.sleep(0.02)
+                self.assertLessEqual(len(list(proc_fd.iterdir())), baseline_fds + 8)
+    def test_real_http_reconnect_sends_last_event_id_and_replays_missed_step(self):
+        running = {
+            "id": GOOD_ID,
+            "kind": "install",
+            "status": "running",
+            "name": "Reconnect.dmg",
+            "message": "Step one",
+            "steps": ["Step one"],
+            "error": None,
+            "result": None,
+        }
+        self.install_jobs.set(running)
+        server = {
+            "base": f"http://127.0.0.1:{self.port}/",
+            "access_key": self.server.access_key,
+        }
+        with mock.patch("macrunner.server.JOB_STREAM_POLL_SECONDS", 0.02):
+            conn, response = self._stream(f"ids={GOOD_ID}")
+            try:
+                first = self._next_frame(response)
+                self.assertIsNotNone(first)
+                first_id = first[2]
+            finally:
+                response.close()
+                conn.close()
+            wait_until(lambda: self.server.stream_count == 0)
+            self.install_jobs.set(
+                {**running, "message": "Step two missed", "steps": ["Step one", "Step two missed"]}
+            )
+            stream_response = jobwait.open_job_event_stream(
+                server, [GOOD_ID], False, timeout=3.0, last_event_id=first_id
+            )
+            stream = jobwait.ServerJobStream(stream_response)
+            try:
+                event, payload, event_id = stream.next_event(2.0)
+            finally:
+                stream.close()
+        self.assertEqual(event, "job")
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload["id"], GOOD_ID)
+        self.assertEqual(payload["steps"], ["Step one", "Step two missed"])
+        self.assertNotEqual(event_id, first_id)
+        self.assertRegex(event_id, r"^[0-9a-f]{12}-[0-9a-f]{16}$")
 
 
 if __name__ == "__main__":

@@ -2359,6 +2359,145 @@ class CliServerTests(unittest.TestCase):
                 code, out, err = self._run(["list", "--json"])
             self.assertEqual(code, 0, err)
             self.assertEqual([app["name"] for app in json.loads(out)["apps"]], ["Local App"])
+    def test_jobs_wait_server_and_local_paths_give_same_result_for_same_job(self):
+        def finish_same(path, *, log=None, progress=None, cancel=None, **kwargs):
+            if callable(log):
+                log("Checking Same.dmg…")
+            if callable(progress):
+                progress(0.5, "Installing Demo App…")
+            return {"app": dict(self.installer.record), "warnings": [], "log_id": "e" * 16}
+
+        with mock.patch.object(self.installer, "install_path", side_effect=finish_same):
+            session = self._upload_session("Same.dmg", b"same-bytes")
+            job = self.app.install_jobs.wait(self.app.install_jobs.start(session)["id"], 5)
+        self.assertEqual(job["status"], "done")
+        context = SimpleNamespace(
+            install_jobs=self.app.install_jobs,
+            launch_jobs=self.app.launch_jobs,
+            library=self.library,
+            data_dir=self.data_dir,
+            config_store=self.app.config_store,
+            close=lambda: None,
+        )
+        for argv in (["jobs", "wait", job["id"], "--json"], ["jobs", "wait", job["id"]]):
+            code_server, out_server, err_server = self._run(argv)
+            with mock.patch("macrunner.cli._live_server", return_value=None), mock.patch(
+                "macrunner.cli._context", return_value=context
+            ):
+                code_local, out_local, err_local = self._run(argv)
+            self.assertEqual(code_local, code_server, argv)
+            self.assertEqual(code_server, 0, err_server)
+            if "--json" in argv:
+                self.assertEqual(json.loads(out_local), json.loads(out_server), argv)
+            else:
+                self.assertEqual(out_local, out_server, argv)
+            self.assertEqual(err_local, err_server, argv)
+            self.assertIn("Checking Same.dmg…", err_server)
+            self.assertIn("Installing Demo App…", err_server)
+
+        with mock.patch.object(self.installer, "install_path", side_effect=InstallError("The disk is full.")):
+            failed_session = self._upload_session("Fail.dmg", b"fail-bytes")
+            failed_job = self.app.install_jobs.wait(self.app.install_jobs.start(failed_session)["id"], 5)
+        self.assertEqual(failed_job["status"], "error")
+        for argv in (["jobs", "wait", failed_job["id"], "--json"], ["jobs", "wait", failed_job["id"]]):
+            code_server, out_server, err_server = self._run(argv)
+            with mock.patch("macrunner.cli._live_server", return_value=None), mock.patch(
+                "macrunner.cli._context", return_value=context
+            ):
+                code_local, out_local, err_local = self._run(argv)
+            self.assertEqual(code_local, code_server, argv)
+            self.assertEqual(code_server, 1, err_server)
+            if "--json" in argv:
+                self.assertEqual(json.loads(out_local), json.loads(out_server), argv)
+            else:
+                self.assertEqual(out_local, out_server, argv)
+            self.assertEqual(err_local, err_server, argv)
+            if "--json" in argv:
+                self.assertIn("The disk is full.", out_server)
+            else:
+                self.assertIn("Not installed", err_server)
+
+    def test_jobs_wait_reconnects_with_last_event_id_and_redacts_replayed_steps(self):
+        secret = "RECONNECT-PLAIN-SECRET-91B"
+        (self.data_dir / "config.json").write_text(
+            json.dumps({"secrets": {"opaque_identifier": secret}}),
+            encoding="utf-8",
+        )
+        first_id = "000000000001-aaaaaaaaaaaaaaaa"
+        second_id = "000000000002-bbbbbbbbbbbbbbbb"
+        third_id = "000000000003-cccccccccccccccc"
+        base = {
+            "id": "abababababababab",
+            "kind": "install",
+            "name": "Reconnect.dmg",
+            "app": None,
+        }
+
+        def frame(event: str, data: dict, event_id: str = "") -> bytes:
+            prefix = f"id: {event_id}\n" if event_id else ""
+            return (prefix + f"event: {event}\ndata: {json.dumps(data)}\n\n").encode("utf-8")
+
+        calls: list[dict] = []
+
+        def fake_open(server, ids, all_jobs, *, timeout=15.0, last_event_id=""):
+            calls.append({"ids": list(ids), "all": bool(all_jobs), "last_event_id": last_event_id})
+            if len(calls) == 1:
+                return io.BytesIO(
+                    frame(
+                        "job",
+                        {
+                            **base,
+                            "status": "running",
+                            "message": "Step one",
+                            "steps": ["Step one"],
+                        },
+                        first_id,
+                    )
+                )
+            self.assertEqual(last_event_id, first_id)
+            return io.BytesIO(
+                frame(
+                    "job",
+                    {
+                        **base,
+                        "status": "running",
+                        "message": f"Step two {secret}",
+                        "steps": ["Step one", f"Step two {secret}"],
+                    },
+                    second_id,
+                )
+                + frame(
+                    "job",
+                    {
+                        **base,
+                        "status": "done",
+                        "message": "Installed",
+                        "steps": ["Step one", f"Step two {secret}", "Step three"],
+                        "app": {"id": "abcdef012345", "name": "Demo App", "version": "1.0"},
+                        "warnings": [],
+                        "log_id": "a" * 16,
+                    },
+                    third_id,
+                )
+                + frame("end", {"ok": True})
+            )
+
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=fake_open):
+            code, out, err = self._run(["jobs", "wait", "abababababababab", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], {"ids": ["abababababababab"], "all": False, "last_event_id": ""})
+        self.assertEqual(calls[1]["last_event_id"], first_id)
+        payload = json.loads(out)
+        self.assertEqual(payload["job"]["status"], "done")
+        self.assertNotIn(secret, out)
+        self.assertNotIn(secret, err)
+        self.assertIn("Step one", err)
+        self.assertIn("Step two", err)
+        self.assertIn("Step three", err)
+        self.assertIn("***", err)
+        for step in ("Step one", "Step two", "Step three"):
+            self.assertEqual(err.count(step), 1, step)
 
 
 if __name__ == "__main__":
