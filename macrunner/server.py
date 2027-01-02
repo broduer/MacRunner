@@ -9,9 +9,11 @@ import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import socket
 import threading
+import time
 import traceback
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,7 +41,18 @@ from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
 from .storage import StorageManager
-from .support import RECENT_INSTALL_LOG_LIMIT, build_setup_log, build_support_bundle, support_bundle_entries
+from .support import (
+    RECENT_INSTALL_LOG_LIMIT,
+    build_setup_log,
+    build_support_bundle,
+    env_secret_values,
+    redact_install_log,
+    redact_job_json,
+    redact_job_text,
+    redact_log_meta,
+    redact_queue_json,
+    support_bundle_entries,
+)
 from .transfer import TransferError, TransferManager
 from .uploads import UploadStore as ResumableUploadStore
 from .util import (
@@ -62,6 +75,11 @@ MAX_JSON_BYTES = 1024 * 1024
 ACCESS_KEY_HEADER = "X-MacRunner-Key"
 ACCESS_COOKIE = "macrunner_access"
 ACCESS_KEY_PARAM = "key"
+JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+JOB_STREAM_POLL_SECONDS = 0.2
+JOB_STREAM_HEARTBEAT_SECONDS = 5.0
+JOB_STREAM_MAX_SECONDS = 3600.0
+JOB_STREAM_MAX_IDS = 50
 
 
 def _strip_host_brackets(host: str) -> str:
@@ -175,6 +193,30 @@ def _preflight_app_options(library: Any) -> list[dict[str, str]]:
     return apps
 
 
+def redact_setup_state(
+    state: Any,
+    *,
+    config: dict[str, Any] | None,
+    secrets: tuple[str, ...],
+) -> Any:
+    """Redact setup status text and log lines before they leave the server."""
+    if not isinstance(state, dict):
+        return state
+    clean = dict(state)
+    for field in ("message", "error"):
+        if isinstance(clean.get(field), str):
+            clean[field] = redact_job_text(clean[field], config=config, extra_secrets=secrets)
+    logs = clean.get("logs")
+    if isinstance(logs, list):
+        clean["logs"] = [
+            redact_job_text(line, config=config, extra_secrets=secrets)
+            if isinstance(line, str)
+            else line
+            for line in logs
+        ]
+    return clean
+
+
 class AppContext:
     def __init__(self, data_dir: Path | None = None, max_upload_bytes: int | None = None):
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
@@ -225,12 +267,42 @@ class AppContext:
     def storage_payload(self) -> dict[str, Any]:
         return self.storage.snapshot(setup_active=self.provisioner.is_running())
 
-    def jobs_snapshot(self) -> dict[str, Any]:
+    def redaction_material(
+        self, extra_secrets: tuple[str, ...] | list[str] = ()
+    ) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+        """Collect saved config and secrets used to redact job, queue, and log output."""
+        config: dict[str, Any] | None = None
+        raw = read_json(self.data_dir / "config.json", None)
+        if isinstance(raw, dict):
+            config = raw
+        else:
+            try:
+                loaded = self.config_store.load()
+                config = loaded if isinstance(loaded, dict) else None
+            except Exception:
+                config = None
+        values: list[str] = list(env_secret_values())
+        for item in extra_secrets or ():
+            if isinstance(item, str) and item:
+                values.append(item)
+        unique: list[str] = []
+        seen: set[str] = set()
+        for value in sorted(values, key=len, reverse=True):
+            if value and value not in seen:
+                seen.add(value)
+                unique.append(value)
+        return config, tuple(unique)
+
+    def jobs_snapshot(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        config, secrets = self.redaction_material(extra_secrets)
+        install = redact_job_json(self.install_jobs.list(), config=config, extra_secrets=secrets)
+        launch = redact_job_json(self.launch_jobs.list(), config=config, extra_secrets=secrets)
+        queue = redact_queue_json(self.install_queue.snapshot(), config=config, extra_secrets=secrets)
         return {
             "generated_at": now_iso(),
-            "install": self.install_jobs.list(),
-            "launch": self.launch_jobs.list(),
-            "install_queue": self.install_queue.snapshot(),
+            "install": install if isinstance(install, list) else [],
+            "launch": launch if isinstance(launch, list) else [],
+            "install_queue": queue if isinstance(queue, dict) else {"items": []},
             "transfers": self.transfers.active_jobs(),
             "active_uploads": self.uploads.active_sessions(),
         }
@@ -268,8 +340,9 @@ class AppContext:
             }
         return build_first_boot_state(setup=setup_state, runtime=status, ssh_key=key_info)
 
-    def diagnostics(self) -> dict[str, Any]:
+    def diagnostics(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
         cfg = self.config_store.load()
+        redact_config, redact_secrets = self.redaction_material(extra_secrets)
         setup_state = self.provisioner.status(cfg=cfg)
         runtime_state = self.runtime.status(refresh=False, cfg=cfg, setup=setup_state)
         doctor = self.runtime.doctor(refresh=False)
@@ -297,12 +370,14 @@ class AppContext:
             "settings": settings,
             "startup": startup.startup_status(),
             "doctor": doctor,
-            "vm_setup": setup_state,
+            "vm_setup": redact_setup_state(setup_state, config=redact_config, secrets=redact_secrets),
             "qemu_command": self.qemu.command_preview(cfg),
-            "qemu_log": self.qemu.logs(120),
+            "qemu_log": redact_job_text(
+                self.qemu.logs(120), config=redact_config, extra_secrets=redact_secrets
+            ),
             "backups": backup_items,
             "ssh_key": key_info,
-            "jobs": self.jobs_snapshot(),
+            "jobs": self.jobs_snapshot(extra_secrets=extra_secrets),
         }
 
     def support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[bytes, str]:
@@ -498,9 +573,25 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         self.allow_remote = bool(allow_remote)
         self.bind_host = str(bind_host or "").strip()
         self.upload_cleanup_stop: threading.Event | None = None
+        self.stopping = threading.Event()
+        self.stream_lock = threading.Lock()
+        self.stream_count = 0
         super().__init__(server_address, handler)
 
+    def begin_stream(self) -> None:
+        with self.stream_lock:
+            self.stream_count += 1
+
+    def end_stream(self) -> None:
+        with self.stream_lock:
+            self.stream_count = max(0, self.stream_count - 1)
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        super().shutdown()
+
     def server_close(self) -> None:
+        self.stopping.set()
         stop = getattr(self, "upload_cleanup_stop", None)
         if stop is not None:
             stop.set()
@@ -566,6 +657,32 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if isinstance(data, dict) and data:
             payload["error"]["data"] = data
         self._send_json(status, payload)
+
+    def _redaction_material(self) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+        return self.app.redaction_material(extra_secrets=(str(self.server.access_key),))
+
+    def _redact_job(self, job: Any, material: tuple[dict[str, Any] | None, tuple[str, ...]] | None = None) -> Any:
+        config, secrets = material if material is not None else self._redaction_material()
+        return redact_job_json(job, config=config, extra_secrets=secrets)
+
+    def _redact_jobs(self, jobs: Any, material: tuple[dict[str, Any] | None, tuple[str, ...]] | None = None) -> Any:
+        config, secrets = material if material is not None else self._redaction_material()
+        clean = redact_job_json(jobs, config=config, extra_secrets=secrets)
+        return clean if isinstance(clean, list) else []
+
+    def _redact_payload_jobs(self, payload: dict[str, Any]) -> dict[str, Any]:
+        material = self._redaction_material()
+        clean = dict(payload)
+        if "job" in clean and clean["job"] is not None:
+            clean["job"] = self._redact_job(clean["job"], material)
+        if isinstance(clean.get("jobs"), list):
+            clean["jobs"] = self._redact_jobs(clean["jobs"], material)
+        return clean
+
+    def _send_queue_json(self, status: int, payload: dict[str, Any]) -> None:
+        config, secrets = self._redaction_material()
+        clean = redact_queue_json(payload, config=config, extra_secrets=secrets)
+        self._send_json(status, clean if isinstance(clean, dict) else payload)
 
     def _send_file(self, path: Path, *, cache: str = "no-cache", csp: bool = False) -> None:
         try:
@@ -773,7 +890,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             else:
                 raise AppError("Method not allowed.", code="method_not_allowed", status=405)
         except AppError as exc:
-            self._send_error_json(exc.status, exc.message, exc.code, exc.detail, data=getattr(exc, "data", None))
+            data = getattr(exc, "data", None)
+            if isinstance(data, dict) and ("item" in data or "items" in data):
+                config, secrets = self._redaction_material()
+                data = redact_queue_json(data, config=config, extra_secrets=secrets)
+            self._send_error_json(exc.status, exc.message, exc.code, exc.detail, data=data)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception:
@@ -793,6 +914,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if method == "GET":
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "name": "MacRunner", "version": __version__})
+                return
+            if path == "/api/jobs/stream":
+                self._handle_job_stream(query)
                 return
             if path == "/api/overview":
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -824,13 +948,27 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     lines = int(query.get("lines", ["80"])[0])
                 except ValueError:
                     lines = 80
-                self._send_json(200, {"logs": app.qemu.logs(lines)})
+                config, secrets = self._redaction_material()
+                self._send_json(
+                    200,
+                    {
+                        "logs": redact_job_text(
+                            app.qemu.logs(lines), config=config, extra_secrets=secrets
+                        )
+                    },
+                )
                 return
             if path == "/api/runtime/qemu/command":
                 self._send_json(200, {"command": app.qemu.command_preview()})
                 return
             if path == "/api/runtime/vm/setup":
-                self._send_json(200, app.vm_setup_payload(full=True))
+                config, secrets = self._redaction_material()
+                self._send_json(
+                    200,
+                    redact_setup_state(
+                        app.vm_setup_payload(full=True), config=config, secrets=secrets
+                    ),
+                )
                 return
             if path == "/api/runtime/vm/backups":
                 self._send_json(200, {"ok": True, **app.backups_payload()})
@@ -846,9 +984,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     limit = int(query.get("limit", ["20"])[0])
                 except ValueError:
                     limit = 20
-                logs = app.install_logs.list_logs(limit)
-                for item in logs:
+                config, secrets = self._redaction_material()
+                logs = []
+                for item in app.install_logs.list_logs(limit):
                     item["export_url"] = f"/api/install/logs/{item['id']}/export"
+                    logs.append(redact_log_meta(item, config=config, extra_secrets=secrets))
                 self._send_json(200, {"ok": True, "logs": logs})
                 return
             match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})/export", path)
@@ -860,29 +1000,35 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 item = app.install_logs.read(match.group(1))
                 if item is None:
                     raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
-                self._send_json(200, {"ok": True, **item})
+                config, secrets = self._redaction_material()
+                safe_item = redact_install_log(item, config=config, extra_secrets=secrets)
+                self._send_json(200, {"ok": True, **(safe_item if isinstance(safe_item, dict) else {})})
                 return
             if path == "/api/install/jobs":
                 active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
-                self._send_json(200, {"ok": True, "jobs": app.install_jobs.list(active_only=active_only)})
+                material = self._redaction_material()
+                jobs = self._redact_jobs(app.install_jobs.list(active_only=active_only), material)
+                self._send_json(200, {"ok": True, "jobs": jobs})
                 return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
                 if job is None:
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
-                self._send_json(200, {"ok": True, "job": job})
+                self._send_json(200, {"ok": True, "job": self._redact_job(job)})
                 return
             if path == "/api/launch/jobs":
                 active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
-                self._send_json(200, {"ok": True, "jobs": app.launch_jobs.list(active_only=active_only)})
+                material = self._redaction_material()
+                jobs = self._redact_jobs(app.launch_jobs.list(active_only=active_only), material)
+                self._send_json(200, {"ok": True, "jobs": jobs})
                 return
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.launch_jobs.status(match.group(1))
                 if job is None:
                     raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
-                self._send_json(200, {"ok": True, "job": job})
+                self._send_json(200, {"ok": True, "job": self._redact_job(job)})
                 return
             match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
             if match:
@@ -915,7 +1061,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/install/queue":
-                self._send_json(200, {"ok": True, **app.install_queue.snapshot()})
+                self._send_queue_json(200, {"ok": True, **app.install_queue.snapshot()})
                 return
             if path == "/api/support/bundle/preview":
                 self._send_json(
@@ -924,7 +1070,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/diagnostics":
-                self._send_json(200, app.diagnostics())
+                self._send_json(200, app.diagnostics(extra_secrets=(str(self.server.access_key),)))
                 return
             if path == "/api/support/bundle":
                 data, filename = app.support_bundle(extra_secrets=(self.server.access_key,))
@@ -1001,14 +1147,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/install/jobs/clear":
                 result = app.install_jobs.clear_history()
-                payload = {"ok": True, **result, "jobs": app.install_jobs.list()}
+                payload = self._redact_payload_jobs({"ok": True, **result, "jobs": app.install_jobs.list()})
                 if not result.get("cleared"):
                     payload["message"] = "MacRunner has no finished install jobs to clear."
                 self._send_json(200, payload)
                 return
             if path == "/api/launch/jobs/clear":
                 result = app.launch_jobs.clear_history()
-                payload = {"ok": True, **result, "jobs": app.launch_jobs.list()}
+                payload = self._redact_payload_jobs({"ok": True, **result, "jobs": app.launch_jobs.list()})
                 if not result.get("cleared"):
                     payload["message"] = "MacRunner has no finished launch jobs to clear."
                 self._send_json(200, payload)
@@ -1019,12 +1165,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if app.install_jobs.status(job_id) is None:
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 canceled = app.install_jobs.cancel(job_id)
-                payload = {
-                    "ok": True,
-                    "canceled": canceled,
-                    "job": app.install_jobs.status(job_id),
-                    "snapshot": app.storage_payload(),
-                }
+                payload = self._redact_payload_jobs(
+                    {
+                        "ok": True,
+                        "canceled": canceled,
+                        "job": app.install_jobs.status(job_id),
+                        "snapshot": app.storage_payload(),
+                    }
+                )
                 if not canceled:
                     payload["message"] = "This install job is not running."
                 self._send_json(200, payload)
@@ -1032,7 +1180,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/retry", path)
             if match:
                 job = app.install_jobs.retry(match.group(1))
-                self._send_json(202, {"ok": True, "job": job, "snapshot": app.storage_payload()})
+                self._send_json(
+                    202,
+                    self._redact_payload_jobs(
+                        {"ok": True, "job": job, "snapshot": app.storage_payload()}
+                    ),
+                )
                 return
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/cancel", path)
             if match:
@@ -1040,11 +1193,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if app.launch_jobs.status(job_id) is None:
                     raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
                 canceled = app.launch_jobs.cancel(job_id)
-                payload = {
-                    "ok": True,
-                    "canceled": canceled,
-                    "job": app.launch_jobs.status(job_id),
-                }
+                payload = self._redact_payload_jobs(
+                    {
+                        "ok": True,
+                        "canceled": canceled,
+                        "job": app.launch_jobs.status(job_id),
+                    }
+                )
                 if not canceled:
                     payload["message"] = "This launch job is not running."
                 self._send_json(200, payload)
@@ -1052,7 +1207,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/retry", path)
             if match:
                 job = app.launch_jobs.retry(match.group(1))
-                self._send_json(202, {"ok": True, "job": job})
+                self._send_json(202, self._redact_payload_jobs({"ok": True, "job": job}))
                 return
             if path == "/api/install/queue/prune":
                 body = self._read_optional_json()
@@ -1062,7 +1217,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if finished is not True:
                     raise AppError("finished must be true.", code="bad_request")
                 payload = app.install_queue.prune_finished()
-                self._send_json(200, {"ok": True, **payload})
+                self._send_queue_json(200, {"ok": True, **payload})
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/cancel", path)
             if match:
@@ -1070,18 +1225,18 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 payload = {"ok": True, "canceled": canceled, **app.install_queue.snapshot()}
                 if not canceled:
                     payload["message"] = "This Mac install queue item is not running."
-                self._send_json(200, payload)
+                self._send_queue_json(200, payload)
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/retry", path)
             if match:
                 item = app.install_queue.retry(match.group(1))
-                self._send_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
+                self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/move", path)
             if match:
                 body = self._read_json()
                 payload = app.install_queue.move(match.group(1), body.get("direction"))
-                self._send_json(200, {"ok": True, **payload})
+                self._send_queue_json(200, {"ok": True, **payload})
                 return
             if path == "/api/install/commit":
                 self._handle_install_commit()
@@ -1135,7 +1290,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if not isinstance(paused, bool):
                     raise AppError("paused must be true or false.", code="bad_request")
                 app.install_queue.set_paused(paused)
-                self._send_json(200, {"ok": True, **app.install_queue.snapshot()})
+                self._send_queue_json(200, {"ok": True, **app.install_queue.snapshot()})
                 return
             if path == "/api/install/queue":
                 body = self._read_json()
@@ -1143,7 +1298,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if not isinstance(app_id, str) or not app_id.strip():
                     raise AppError("app_id is required.", code="bad_request")
                 item = app.install_queue.add(app_id)
-                self._send_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
+                self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
                 return
             if path == "/api/install/pkg-guide":
                 body = self._read_json()
@@ -1168,7 +1323,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     raise AppError("background must be true or false.", code="bad_request")
                 if background:
                     job = app.launch_jobs.start(match.group(1))
-                    self._send_json(202, {"ok": True, "job": job})
+                    self._send_json(202, {"ok": True, "job": self._redact_job(job)})
                     return
                 result = app.runtime.launch(match.group(1))
                 self._send_json(200, {"ok": True, **result})
@@ -1374,7 +1529,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})", path)
             if match:
                 removed = app.install_queue.remove(match.group(1))
-                self._send_json(200, {"ok": True, "removed": removed["id"], **app.install_queue.snapshot()})
+                self._send_queue_json(200, {"ok": True, "removed": removed["id"], **app.install_queue.snapshot()})
                 return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})", path)
             if match:
@@ -1474,7 +1629,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("background must be true or false.", code="bad_request")
         if background:
             job = app.install_jobs.start(session_id)
-            self._send_json(202, {"ok": True, "job": job})
+            self._send_json(202, {"ok": True, "job": self._redact_job(job)})
             return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
         claim = getattr(app.uploads, "claim_owner", None)
@@ -1511,15 +1666,157 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if callable(release):
                 release(session_id)
 
+    def _handle_job_stream(self, query: dict[str, list[str]]) -> None:
+        if self.command != "GET":
+            raise AppError("Job streams require GET.", code="method_not_allowed", status=405)
+        self._require_same_origin()
+        app = self.app
+        raw_all = (query.get("all") or [""])[0].strip().lower()
+        all_jobs = raw_all in ("1", "true", "yes")
+        requested: list[str] = []
+        for chunk in query.get("ids") or []:
+            for part in str(chunk).split(","):
+                text = part.strip()
+                if text:
+                    requested.append(text)
+        if all_jobs and requested:
+            raise AppError("Choose job ids or all, not both.", code="bad_request", status=400)
+        if not all_jobs and not requested:
+            raise AppError("Choose one or more job ids, or all.", code="bad_request", status=400)
+        if len(requested) > JOB_STREAM_MAX_IDS:
+            raise AppError("Too many job ids for one stream.", code="bad_request", status=400)
+        ids: list[str] = []
+        for value in requested:
+            if not JOB_ID_RE.fullmatch(value):
+                raise AppError("Job ids must be 16 lowercase hex characters.", code="bad_request", status=400)
+            if value not in ids:
+                ids.append(value)
+
+        def resolve(job_id: str) -> dict[str, Any] | None:
+            job = app.install_jobs.status(job_id)
+            if job is not None:
+                return job
+            return app.launch_jobs.status(job_id)
+
+        if not all_jobs:
+            for job_id in ids:
+                if resolve(job_id) is None:
+                    raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+
+        config, secrets = self._redaction_material()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.wfile.flush()
+        except OSError:
+            return
+        self.server.begin_stream()
+        try:
+            self._stream_job_events(app, ids, all_jobs, resolve, config, secrets)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self.server.end_stream()
+            self.close_connection = True
+
+    def _stream_client_gone(self) -> bool:
+        try:
+            readable, _writable, _errors = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return not self.connection.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            return True
+
+    def _stream_job_events(
+        self,
+        app: AppContext,
+        ids: list[str],
+        all_jobs: bool,
+        resolve: Callable[[str], dict[str, Any] | None],
+        config: dict[str, Any] | None,
+        secrets: tuple[str, ...],
+    ) -> None:
+        def emit(event: str, data: Any) -> None:
+            text = (
+                f"event: {event}\n"
+                f"data: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            )
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
+        sent: dict[str, str] = {}
+        started = time.monotonic()
+        last_write = started
+        while True:
+            if self._stream_client_gone() or self.server.stopping.is_set():
+                return
+            current: list[tuple[str, dict[str, Any]]] = []
+            if all_jobs:
+                for job in app.install_jobs.list():
+                    if isinstance(job, dict) and job.get("id"):
+                        current.append((str(job["id"]), job))
+                for job in app.launch_jobs.list():
+                    if isinstance(job, dict) and job.get("id"):
+                        current.append((str(job["id"]), job))
+            else:
+                for job_id in ids:
+                    job = resolve(job_id)
+                    if job is None:
+                        emit("missing", {"id": job_id})
+                        return
+                    current.append((job_id, job))
+            for job_id, job in current:
+                safe = redact_job_json(job, config=config, extra_secrets=secrets)
+                if not isinstance(safe, dict):
+                    continue
+                encoded = json.dumps(
+                    safe, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                )
+                if sent.get(job_id) == encoded:
+                    continue
+                emit("job", safe)
+                sent[job_id] = encoded
+                last_write = time.monotonic()
+            running = any(
+                str(job.get("status") or "") == "running" for _job_id, job in current
+            )
+            if not running:
+                emit("end", {"ok": True})
+                return
+            now = time.monotonic()
+            if now - started >= JOB_STREAM_MAX_SECONDS:
+                emit("closed", {"ok": True, "reason": "stream_limit"})
+                return
+            if self.server.stopping.is_set():
+                return
+            if now - last_write >= JOB_STREAM_HEARTBEAT_SECONDS:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                last_write = time.monotonic()
+            time.sleep(JOB_STREAM_POLL_SECONDS)
+            if self.server.stopping.is_set() or self._stream_client_gone():
+                return
+
     def _handle_install_log_export(self, log_id: str) -> None:
         item = self.app.install_logs.export_path(log_id)
         if item is None:
             raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
         path, filename = item
         try:
-            data = path.read_bytes()
+            raw = path.read_bytes()
         except OSError:
             raise AppError("This install log could not be read.", code="install_log_not_found", status=404) from None
+        config, secrets = self._redaction_material()
+        text = redact_job_text(raw.decode("utf-8", errors="replace"), config=config, extra_secrets=secrets)
+        data = text.encode("utf-8")
         ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename).strip() or "macrunner-install.log"
         self._send_bytes(
             200,

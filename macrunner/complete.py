@@ -50,12 +50,13 @@ COMMAND_OPTIONS = {
     ("completion",): ("--help",),
     ("jobs", "list"): ("--kind", "--json", "--help"),
     ("jobs", "show"): ("--json", "--help"),
-    ("jobs", "wait"): ("--timeout", "--json", "--help"),
+    ("jobs", "wait"): ("--all", "--timeout", "--json", "--help"),
     ("jobs", "clear"): ("--kind", "--yes", "-y", "--json", "--help"),
     ("jobs", "retry"): ("--json", "--help"),
     ("jobs", "cancel"): ("--yes", "-y", "--json", "--help"),
     ("queue", "list"): ("--json", "--help"),
     ("queue", "add"): ("--json", "--help"),
+    ("queue", "wait"): ("--timeout", "--json", "--help"),
     ("queue", "retry"): ("--json", "--help"),
     ("queue", "cancel"): ("--json", "--help"),
     ("queue", "remove"): ("--yes", "-y", "--json", "--help"),
@@ -87,6 +88,7 @@ VALUE_OPTIONS = frozenset(
     }
 )
 QUEUE_ID_STATUSES = {
+    "wait": ("waiting", "running", "done", "failed", "canceled"),
     "retry": ("failed", "canceled"),
     "cancel": ("waiting", "running"),
     "remove": ("waiting",),
@@ -280,6 +282,9 @@ def complete(words: list[str], cword: int) -> list[str]:
             return []
         if len(positionals) == 3 and command == "queue" and sub == "move":
             return _matching(("up", "down"), current)
+        if command == "jobs" and sub == "wait" and len(positionals) >= 3:
+            used = set(positionals[2:])
+            return _matching([job_id for job_id in job_ids("wait") if job_id not in used], current)
         return []
     if command in APP_NAME_COMMANDS and len(positionals) == 1:
         return _matching(app_names(), current)

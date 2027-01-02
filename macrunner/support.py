@@ -76,7 +76,8 @@ ENV_SECRET_WORDS = {
     "AUTH",
 }
 REDACTED_LOCAL_PATH = "[local path]"
-PATH_START_RE = re.compile(r"(?<![A-Za-z0-9_:/])(?:[A-Za-z]:[\\/]|\\\\|/)")
+PATH_START_RE = re.compile(r"(?<![A-Za-z0-9_:/~])(?:[A-Za-z]:[\\/]|\\\\|/)")
+REMOTE_MAC_PATH_RE = re.compile(r"^/(?:Applications|Library|System|Volumes|usr|bin|sbin)(?:/|$)")
 PATH_EXT_RE = re.compile(r"(?i)^[^\s/\\]+\.[A-Za-z0-9]{1,10}$")
 _PATH_STOP_CHARS = "\"'<>|\r\n"
 
@@ -212,6 +213,10 @@ def redact_local_paths(text: Any) -> str:
             out.append(result[pos:end])
             pos = end
             continue
+        if first.startswith("/") and REMOTE_MAC_PATH_RE.match(first):
+            out.append(result[pos:end])
+            pos = end
+            continue
         accumulated = first
         while end < n and result[end] in " \t":
             token_start = end
@@ -253,22 +258,132 @@ def redact_job_value(
     *,
     config: dict[str, Any] | None = None,
     extra_secrets: Iterable[Any] = (),
+    preserve_keys: Iterable[str] = (),
 ) -> Any:
     """Redact a job value recursively, masking secrets by field name and content."""
+    preserve = {str(key) for key in preserve_keys}
     if isinstance(value, dict):
         return {
             str(key): (
                 "***"
-                if is_sensitive_key(key)
-                else redact_job_value(item, config=config, extra_secrets=extra_secrets)
+                if is_sensitive_key(key) and str(key) not in preserve
+                else redact_job_value(
+                    item,
+                    config=config,
+                    extra_secrets=extra_secrets,
+                    preserve_keys=preserve,
+                )
             )
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [redact_job_value(item, config=config, extra_secrets=extra_secrets) for item in value]
+        return [
+            redact_job_value(
+                item,
+                config=config,
+                extra_secrets=extra_secrets,
+                preserve_keys=preserve,
+            )
+            for item in value
+        ]
     if isinstance(value, str):
         return redact_job_text(value, config=config, extra_secrets=extra_secrets)
     return value
+
+
+def redact_job_json(
+    value: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+    preserve_keys: Iterable[str] = ("session_id",),
+) -> Any:
+    """Redact job JSON for the API and event stream.
+
+    Opaque ids such as session_id stay usable for the authenticated UI and retry.
+    """
+    return redact_job_value(
+        value,
+        config=config,
+        extra_secrets=extra_secrets,
+        preserve_keys=preserve_keys,
+    )
+
+
+def redact_queue_json(
+    payload: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+) -> Any:
+    """Redact free text in queue items before the API or CLI shows them."""
+    if not isinstance(payload, dict):
+        return payload
+
+    def clean_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        clean = dict(item)
+        for field in ("app_name", "bundle_name", "reason"):
+            if isinstance(clean.get(field), str):
+                clean[field] = redact_job_text(
+                    clean[field], config=config, extra_secrets=extra_secrets
+                )
+        steps = clean.get("steps")
+        if isinstance(steps, list):
+            clean["steps"] = [
+                redact_job_text(step, config=config, extra_secrets=extra_secrets)
+                for step in steps
+                if isinstance(step, str)
+            ]
+        return clean
+
+    result = dict(payload)
+    if isinstance(result.get("item"), dict):
+        result["item"] = clean_item(result["item"])
+    if isinstance(result.get("items"), list):
+        result["items"] = [clean_item(item) for item in result["items"]]
+    return result
+
+
+def redact_log_meta(
+    meta: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+) -> Any:
+    """Redact free text fields in install log metadata."""
+    if not isinstance(meta, dict):
+        return meta
+    clean = dict(meta)
+    for key in ("source_name", "error_message", "app_name", "error_code"):
+        if isinstance(clean.get(key), str):
+            clean[key] = redact_job_text(
+                clean[key], config=config, extra_secrets=extra_secrets
+            )
+    return clean
+
+
+def redact_install_log(
+    payload: Any,
+    *,
+    include_content: bool = True,
+    config: dict[str, Any] | None = None,
+    extra_secrets: Iterable[Any] = (),
+) -> Any:
+    """Redact an install log entry returned by the API or CLI."""
+    if not isinstance(payload, dict):
+        return payload
+    clean = dict(payload)
+    if isinstance(clean.get("log"), dict):
+        clean["log"] = redact_log_meta(
+            clean["log"], config=config, extra_secrets=extra_secrets
+        )
+    if include_content and isinstance(clean.get("content"), str):
+        clean["content"] = redact_job_text(
+            clean["content"], config=config, extra_secrets=extra_secrets
+        )
+    return clean
 
 
 def _secret_values(config: dict[str, Any] | None, extra_secrets: Iterable[Any]) -> list[str]:
@@ -286,6 +401,12 @@ def _secret_values(config: dict[str, Any] | None, extra_secrets: Iterable[Any]) 
             password = network.get("proxy_password")
             if isinstance(password, str):
                 values.append(password)
+        if isinstance(config.get("secrets"), dict):
+            values.extend(
+                str(item)
+                for item in config["secrets"].values()
+                if isinstance(item, str)
+            )
     for item in extra_secrets or ():
         if isinstance(item, str):
             values.append(item)
@@ -420,7 +541,7 @@ def _redact_json_value(value: Any, *, config: dict[str, Any] | None, secrets: tu
     if isinstance(value, list):
         return [_redact_json_value(item, config=config, secrets=secrets) for item in value]
     if isinstance(value, str):
-        return redact_text(value, config=config, extra_secrets=secrets)
+        return redact_job_text(value, config=config, extra_secrets=secrets)
     return value
 
 
@@ -448,7 +569,7 @@ def build_support_bundle(
     archive_name = filename or f"{BUNDLE_PREFIX}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.zip"
 
     def clean(text: Any) -> str:
-        return redact_text(trim_log_text(text), config=config, extra_secrets=secrets)
+        return redact_job_text(trim_log_text(text), config=config, extra_secrets=secrets)
 
     safe_diagnostics = _redact_json_value(diagnostics, config=config, secrets=secrets)
     diagnostic_text = json.dumps(safe_diagnostics, indent=2, ensure_ascii=False) + "\n"

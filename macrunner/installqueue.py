@@ -66,6 +66,12 @@ class InstallQueueManager:
             status = str(entry.get("status") or "waiting")
             if status not in STATUSES:
                 status = "waiting"
+            raw_steps = entry.get("steps")
+            steps = (
+                [str(step)[:300] for step in raw_steps if str(step)]
+                if isinstance(raw_steps, list)
+                else []
+            )[-60:]
             items.append(
                 {
                     "id": item_id,
@@ -74,6 +80,7 @@ class InstallQueueManager:
                     "bundle_name": str(entry.get("bundle_name") or ""),
                     "status": status,
                     "reason": str(entry.get("reason") or _default_reason(status)),
+                    "steps": steps,
                     "created_at": str(entry.get("created_at") or now_iso()),
                     "started_at": str(entry.get("started_at") or ""),
                     "finished_at": str(entry.get("finished_at") or ""),
@@ -100,6 +107,7 @@ class InstallQueueManager:
                     else "Waiting to continue after MacRunner restarted."
                 )
                 item["started_at"] = ""
+                item["steps"] = []
                 item["updated_at"] = now
                 changed = True
             elif item["status"] not in STATUSES:
@@ -142,6 +150,7 @@ class InstallQueueManager:
             "bundle_name": item.get("bundle_name") or "",
             "status": status,
             "reason": item.get("reason") or _default_reason(status),
+            "steps": list(item.get("steps") or [])[-60:],
             "created_at": item.get("created_at") or "",
             "started_at": item.get("started_at") or "",
             "finished_at": item.get("finished_at") or "",
@@ -208,6 +217,7 @@ class InstallQueueManager:
                 "bundle_name": str(record.get("bundle_name") or ""),
                 "status": "waiting",
                 "reason": reason,
+                "steps": [],
                 "created_at": now,
                 "started_at": "",
                 "finished_at": "",
@@ -343,6 +353,7 @@ class InstallQueueManager:
             self._items.append(item)
             item["status"] = "waiting"
             item["reason"] = self._waiting_reason_locked(active=has_active)
+            item["steps"] = []
             item["started_at"] = ""
             item["finished_at"] = ""
             item["updated_at"] = now
@@ -422,6 +433,7 @@ class InstallQueueManager:
                         return
                     item["status"] = "running"
                     item["reason"] = "Starting the install…"
+                    item["steps"] = ["Starting the install…"]
                     item["started_at"] = now_iso()
                     item["finished_at"] = ""
                     item["updated_at"] = now_iso()
@@ -456,6 +468,21 @@ class InstallQueueManager:
                 if self._thread is threading.current_thread():
                     self._thread = None
 
+    @staticmethod
+    def _append_step_locked(item: dict[str, Any], text: str) -> None:
+        clean = str(text or "").strip()[:300]
+        if not clean:
+            return
+        steps = item.get("steps")
+        if not isinstance(steps, list):
+            steps = []
+            item["steps"] = steps
+        if steps and steps[-1] == clean:
+            return
+        steps.append(clean)
+        if len(steps) > 60:
+            del steps[:-60]
+
     def _set_reason(self, item_id: str, reason: str) -> None:
         text = str(reason or "").strip()
         if not text:
@@ -470,6 +497,7 @@ class InstallQueueManager:
             if item.get("reason") == text:
                 return
             item["reason"] = text[:500]
+            self._append_step_locked(item, text)
             item["updated_at"] = now_iso()
             self._persist_locked()
 
