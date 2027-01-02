@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -96,6 +97,20 @@ class FakeJobs:
         )
         self.jobs.append(retried)
         return dict(retried)
+
+
+class ScriptedJobs(FakeJobs):
+    """Return a new job snapshot on each status call to test live polling."""
+
+    def __init__(self, snapshots: list[dict]):
+        super().__init__([snapshots[-1]])
+        self.snapshots = [dict(item) for item in snapshots]
+        self.status_calls = 0
+
+    def status(self, job_id: str) -> dict | None:
+        index = min(self.status_calls, len(self.snapshots) - 1)
+        self.status_calls += 1
+        return dict(self.snapshots[index])
 
 
 class FakeContext:
@@ -877,6 +892,403 @@ class CliJobsLocalTests(unittest.TestCase):
         finished = launch_jobs.wait(started["id"], 5)
         self.assertEqual(finished["status"], "canceled")
 
+    def test_jobs_wait_local_streams_steps_and_reports_done_install(self):
+        snapshots = [
+            make_job(
+                "1111111111111111",
+                "install",
+                "running",
+                "2026-12-30T01:00:00Z",
+                name="Demo.dmg",
+                message="Checking Demo.dmg…",
+                steps=["Checking Demo.dmg…"],
+            ),
+            make_job(
+                "1111111111111111",
+                "install",
+                "running",
+                "2026-12-30T01:00:00Z",
+                name="Demo.dmg",
+                message="Installing Demo App…",
+                steps=["Checking Demo.dmg…", "Installing Demo App…"],
+            ),
+            make_job(
+                "1111111111111111",
+                "install",
+                "done",
+                "2026-12-30T01:00:00Z",
+                name="Demo.dmg",
+                message="Installed",
+                steps=["Checking Demo.dmg…", "Installing Demo App…", "Installed Demo App"],
+                app={"id": "abcdef012345", "name": "Demo App", "version": "1.0"},
+                warnings=["Sample warning"],
+                log_id="a" * 16,
+            ),
+        ]
+        install = ScriptedJobs(snapshots)
+        context = FakeContext(install, FakeJobs([]))
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "1111111111111111"])
+        self.assertEqual(code, 0, err)
+        for step in ("Checking Demo.dmg…", "Installing Demo App…", "Installed Demo App"):
+            self.assertEqual(err.count(step), 1, step)
+        self.assertLess(err.index("Checking Demo.dmg…"), err.index("Installing Demo App…"))
+        self.assertLess(err.index("Installing Demo App…"), err.index("Installed Demo App"))
+        for marker in (
+            "Job 1111111111111111 done: Demo.dmg",
+            "Installed: Demo App 1.0",
+            "App ID: abcdef012345",
+            "Warning: Sample warning",
+            f"Log export: macrunner logs --export {'a' * 16} -o install.log",
+        ):
+            self.assertIn(marker, out)
+        self.assertTrue(context.closed)
+
+        context.install_jobs = ScriptedJobs([snapshots[-1]])
+        context.closed = False
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "1111111111111111", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["job"]["kind"], "install")
+        self.assertEqual(payload["job"]["result"]["app"]["name"], "Demo App")
+        self.assertEqual(payload["job"]["result"]["warnings"], ["Sample warning"])
+        self.assertEqual(err.count("Installed Demo App"), 1)
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_streams_steps_and_reports_done_launch(self):
+        launch = ScriptedJobs(
+            [
+                make_job(
+                    "2222222222222222",
+                    "launch",
+                    "running",
+                    "2026-12-30T02:00:00Z",
+                    app_id="aaaaaaaaaaaa",
+                    message="Checking the Mac connection…",
+                    steps=["Checking the Mac connection…"],
+                ),
+                make_job(
+                    "2222222222222222",
+                    "launch",
+                    "done",
+                    "2026-12-30T02:00:00Z",
+                    app_id="aaaaaaaaaaaa",
+                    message="Launched",
+                    steps=["Checking the Mac connection…", "Opening App One on the Mac…"],
+                    result={
+                        "app": {"id": "aaaaaaaaaaaa", "name": "App One"},
+                        "installed_now": True,
+                        "started_vm": False,
+                    },
+                ),
+            ]
+        )
+        context = FakeContext(FakeJobs([]), launch, apps=[{"id": "aaaaaaaaaaaa", "name": "App One"}])
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "2222222222222222"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("Checking the Mac connection…"), 1)
+        self.assertEqual(err.count("Opening App One on the Mac…"), 1)
+        for marker in (
+            "Job 2222222222222222 done: App One",
+            "The app was copied to the Mac first.",
+            "Launch request accepted for App One.",
+        ):
+            self.assertIn(marker, out)
+        self.assertTrue(context.closed)
+
+        context.launch_jobs = ScriptedJobs([launch.snapshots[-1]])
+        context.closed = False
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "2222222222222222", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)["job"]
+        self.assertEqual(payload["kind"], "launch")
+        self.assertEqual(payload["result"]["app"]["name"], "App One")
+        self.assertIsNone(payload["log_export"])
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_uses_real_install_manager(self):
+        uploads = UploadStore(self.home)
+        gate = threading.Event()
+
+        def install_path(path, *, log=None, progress=None, cancel=None, **kwargs):
+            if callable(log):
+                log("Checking Wait.dmg…")
+            gate.wait(5)
+            if callable(progress):
+                progress(0.5, "Installing Demo App…")
+            return {
+                "app": {"id": "abcdef012345", "name": "Demo App", "bundle_name": "Demo.app"},
+                "warnings": [],
+                "log_id": "a" * 16,
+            }
+
+        manager = InstallJobManager(uploads, SimpleNamespace(install_path=install_path), self.home)
+        session = uploads.create("file", "Wait.dmg")
+        session_id = str(session["session_id"])
+        uploads.write_chunk(session_id, None, 0, io.BytesIO(b"wait-data"), 9, total=9)
+        started = manager.start(session_id)
+        timer = threading.Timer(0.15, gate.set)
+        timer.start()
+        context = SimpleNamespace(
+            install_jobs=manager,
+            launch_jobs=FakeJobs([]),
+            library=SimpleNamespace(list_apps=lambda: []),
+            closed=False,
+        )
+
+        def close():
+            context.closed = True
+
+        context.close = close
+        try:
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "wait", started["id"], "--timeout", "5"])
+        finally:
+            gate.set()
+            timer.cancel()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("Checking Wait.dmg…"), 1)
+        self.assertEqual(err.count("Installing Demo App…"), 1)
+        self.assertIn(f"Job {started['id']} done: Wait.dmg", out)
+        self.assertIn("Installed: Demo App", out)
+        self.assertTrue(context.closed)
+        final = manager.status(started["id"])
+        self.assertEqual(final["status"], "done")
+
+    def test_jobs_wait_local_uses_real_launch_manager(self):
+        gate = threading.Event()
+
+        def fake_launch(app_id, *, progress=None, cancel_event=None):
+            progress({"phase": "checking", "message": "Checking the Mac connection…"})
+            gate.wait(5)
+            progress({"phase": "launching", "message": "Opening App One on the Mac…"})
+            return {"app": {"id": app_id, "name": "App One"}, "installed_now": False, "started_vm": False}
+
+        launch_jobs = LaunchJobManager(SimpleNamespace(launch=fake_launch), self.home)
+        started = launch_jobs.start("aaaaaaaaaaaa")
+        timer = threading.Timer(0.15, gate.set)
+        timer.start()
+        context = SimpleNamespace(
+            install_jobs=FakeJobs([]),
+            launch_jobs=launch_jobs,
+            library=SimpleNamespace(list_apps=lambda: [{"id": "aaaaaaaaaaaa", "name": "App One"}]),
+            closed=False,
+        )
+
+        def close():
+            context.closed = True
+
+        context.close = close
+        try:
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "wait", started["id"], "--timeout", "5"])
+        finally:
+            gate.set()
+            timer.cancel()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Checking the Mac connection…", err)
+        self.assertIn("Opening App One on the Mac…", err)
+        self.assertIn("Launch request accepted for App One.", out)
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_exits_nonzero_on_error_cancel_timeout_and_missing(self):
+        error_job = make_job(
+            "3333333333333333",
+            "install",
+            "error",
+            "2026-12-30T03:00:00Z",
+            name="Failed.dmg",
+            message="Failed",
+            steps=["Checking Failed.dmg…", "Installing Demo App…"],
+            error={"code": "install_failed", "message": "The disk is full.", "status": 507, "log_id": "b" * 16},
+            log_id="b" * 16,
+        )
+        context = FakeContext(FakeJobs([error_job]), FakeJobs([]))
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "3333333333333333"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("Checking Failed.dmg…", err)
+        self.assertIn("Error: The disk is full.", err)
+        self.assertIn(f"Install log: {'b' * 16}", err)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "3333333333333333", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "install_failed")
+        self.assertEqual(payload["error"]["message"], "The disk is full.")
+        self.assertEqual(err.count("Checking Failed.dmg…"), 1)
+        self.assertTrue(context.closed)
+
+        canceled = make_job(
+            "4444444444444444",
+            "launch",
+            "canceled",
+            "2026-12-30T04:00:00Z",
+            app_id="aaaaaaaaaaaa",
+            message="Canceled",
+        )
+        context = FakeContext(FakeJobs([]), FakeJobs([canceled]))
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "4444444444444444", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "launch_canceled")
+        self.assertTrue(context.closed)
+
+        running = make_job(
+            "5555555555555555",
+            "install",
+            "running",
+            "2026-12-30T05:00:00Z",
+            name="Slow.dmg",
+            steps=["Still working"],
+        )
+        context = FakeContext(FakeJobs([running]), FakeJobs([]))
+        with self._patched(context):
+            started = time.monotonic()
+            code, out, err = self._run(["jobs", "wait", "5555555555555555", "--timeout", "0.03", "--json"])
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["code"], "job_wait_timeout")
+        self.assertIn("still running", payload["error"]["message"])
+        self.assertIn("Still working", err)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(context.install_jobs.status("5555555555555555")["status"], "running")
+        self.assertEqual(context.install_jobs.cancel_calls, 0)
+        self.assertTrue(context.closed)
+
+        context.closed = False
+        with self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "0000000000000000", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_streams_steps_after_step_list_trims(self):
+        first = [f"Step {index}" for index in range(60)]
+        trimmed = [f"Step {index}" for index in range(1, 61)]
+        install = ScriptedJobs(
+            [
+                make_job("8888888888888888", "install", "running", "2026-12-30T08:00:00Z", name="Long.dmg", steps=first),
+                make_job("8888888888888888", "install", "done", "2026-12-30T08:00:00Z", name="Long.dmg", steps=trimmed, app={"id": "abcdef012345", "name": "Long App"}),
+            ]
+        )
+        context = FakeContext(install, FakeJobs([]))
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "8888888888888888", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("Step 0\n"), 1)
+        self.assertEqual(err.count("Step 59\n"), 1)
+        self.assertEqual(err.count("Step 60\n"), 1)
+        self.assertLess(err.index("Step 59\n"), err.index("Step 60\n"))
+        self.assertEqual(json.loads(out)["job"]["status"], "done")
+        self.assertTrue(context.closed)
+
+        previous = [f"Step {index}" for index in range(59)] + ["token=***"]
+        shifted = [f"Step {index}" for index in range(1, 59)] + ["token=***", "token=***"]
+        install = ScriptedJobs(
+            [
+                make_job("8888888888888888", "install", "running", "2026-12-30T08:30:00Z", name="Long.dmg", steps=previous),
+                make_job("8888888888888888", "install", "done", "2026-12-30T08:30:00Z", name="Long.dmg", steps=shifted, app={"id": "abcdef012345", "name": "Long App"}),
+            ]
+        )
+        context = FakeContext(install, FakeJobs([]))
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "8888888888888888", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("token=***"), 2)
+        self.assertEqual(json.loads(out)["job"]["status"], "done")
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_redacts_steps_and_errors(self):
+        (self.home / "config.json").write_text(
+            json.dumps(
+                {
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "WAIT-PROXY-SECRET",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        local_path = str(self.home / "Private Folder" / "Secret.dmg")
+        job = make_job(
+            "6666666666666666",
+            "install",
+            "error",
+            "2026-12-30T06:00:00Z",
+            name="Secret.dmg",
+            message="Failed",
+            steps=[
+                f"Reading {local_path}",
+                "Saving token=WAIT-TOKEN-SECRET",
+                "Checking proxy_password=WAIT-PROXY-SECRET",
+            ],
+            error={
+                "code": "install_failed",
+                "message": (
+                    "Failed with key=WAIT-ACCESS-SECRET at C:\\Users\\Alice\\Secret.dmg "
+                    "password=WAIT-PASSWORD-SECRET"
+                ),
+                "status": 500,
+            },
+        )
+        context = FakeContext(FakeJobs([job]), FakeJobs([]))
+        with mock.patch.dict(
+            os.environ,
+            {"MACRUNNER_HOME": str(self.home), "MACRUNNER_TEST_TOKEN": "WAIT-ACCESS-SECRET"},
+        ):
+            with self._patched(context):
+                code, out, err = self._run(["jobs", "wait", "6666666666666666", "--json"])
+        self.assertEqual(code, 1)
+        combined = out + err
+        for secret in (
+            "WAIT-PROXY-SECRET",
+            "WAIT-TOKEN-SECRET",
+            "WAIT-ACCESS-SECRET",
+            "WAIT-PASSWORD-SECRET",
+            local_path,
+            str(self.home),
+            "C:\\Users\\Alice\\Secret.dmg",
+        ):
+            self.assertNotIn(secret, combined)
+        self.assertIn("[local path]", err)
+        self.assertIn("password=***", out)
+        self.assertTrue(context.closed)
+
+    def test_jobs_wait_local_reports_job_that_expires_mid_wait(self):
+        class VanishingJobs(FakeJobs):
+            def __init__(self, first: dict):
+                super().__init__([first])
+                self.status_calls = 0
+
+            def status(self, job_id: str) -> dict | None:
+                self.status_calls += 1
+                if self.status_calls == 1:
+                    return dict(self.jobs[0])
+                return None
+
+        running = make_job(
+            "9999999999999999", "install", "running", "2026-12-30T09:00:00Z", name="Vanishing.dmg"
+        )
+        context = FakeContext(VanishingJobs(running), FakeJobs([]))
+        with mock.patch("macrunner.cli.time.sleep", return_value=None), self._patched(context):
+            code, out, err = self._run(["jobs", "wait", "9999999999999999", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+        self.assertTrue(context.closed)
+
     def test_new_commands_parse_and_help(self):
         parser = cli.build_parser()
         self.assertIn("jobs", cli.COMMANDS)
@@ -900,6 +1312,17 @@ class CliJobsLocalTests(unittest.TestCase):
         show_args = parser.parse_args(["jobs", "show", "0123456789abcdef", "--json"])
         self.assertEqual((show_args.jobs_command, show_args.id, show_args.json), ("show", "0123456789abcdef", True))
         self.assertEqual(show_args.func, cli.cmd_jobs)
+        wait_args = parser.parse_args(["jobs", "wait", "0123456789abcdef", "--timeout", "2.5", "--json"])
+        self.assertEqual(
+            (wait_args.jobs_command, wait_args.id, wait_args.timeout, wait_args.json),
+            ("wait", "0123456789abcdef", 2.5, True),
+        )
+        self.assertEqual(wait_args.func, cli.cmd_jobs)
+        self.assertIsNone(parser.parse_args(["jobs", "wait", "0123456789abcdef"]).timeout)
+        for bad in ("0", "-1", "soon", "inf", "nan"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                parser.parse_args(["jobs", "wait", "0123456789abcdef", "--timeout", bad])
+            self.assertEqual(caught.exception.code, 2)
         completion_args = parser.parse_args(["completion", "zsh"])
         self.assertEqual(completion_args.shell, "zsh")
         self.assertEqual(completion_args.func, cli.cmd_completion)
@@ -919,7 +1342,7 @@ class CliJobsLocalTests(unittest.TestCase):
         with redirect_stdout(jobs_help), self.assertRaises(SystemExit) as caught:
             parser.parse_args(["jobs", "--help"])
         self.assertEqual(caught.exception.code, 0)
-        for marker in ("list", "show", "clear", "retry", "cancel", "Uses the running MacRunner server when it is up."):
+        for marker in ("list", "show", "wait", "clear", "retry", "cancel", "Uses the running MacRunner server when it is up."):
             self.assertIn(marker, jobs_help.getvalue())
         queue_help = io.StringIO()
         with redirect_stdout(queue_help), self.assertRaises(SystemExit) as caught:

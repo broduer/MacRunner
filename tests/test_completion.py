@@ -112,7 +112,7 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertIn("completion", complete.complete(["macrunner", "c"], 1))
         self.assertEqual(
             complete.complete(["macrunner", "jobs", ""], 2),
-            ["list", "show", "clear", "retry", "cancel"],
+            ["list", "show", "wait", "clear", "retry", "cancel"],
         )
         self.assertEqual(complete.complete(["macrunner", "jobs", "cl"], 2), ["clear"])
         self.assertIn("remove", complete.complete(["macrunner", "queue", ""], 2))
@@ -198,6 +198,24 @@ class CompletionHelperTests(unittest.TestCase):
         )
         self.assertEqual(complete.complete(["macrunner", "jobs", "show", "3"], 3), ["3333333333333333"])
         self.assertEqual(complete.complete(["macrunner", "jobs", "show", "--"], 3), ["--json", "--help"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "wait", "--"], 3),
+            ["--timeout", "--json", "--help"],
+        )
+        self.assertEqual(complete.complete(["macrunner", "jobs", "wait", "3"], 3), ["3333333333333333"])
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "wait", ""], 3),
+            [
+                "1111111111111111",
+                "2222222222222222",
+                "3333333333333333",
+                "4444444444444444",
+                "5555555555555555",
+                "6666666666666666",
+                "7777777777777777",
+                "8888888888888888",
+            ],
+        )
         self.assertEqual(
             complete.complete(["macrunner", "jobs", "cancel", ""], 3),
             ["4444444444444444", "5555555555555555"],

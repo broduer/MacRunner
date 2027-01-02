@@ -1696,6 +1696,274 @@ class CliServerTests(unittest.TestCase):
             finally:
                 gate.set()
 
+    def test_jobs_wait_uses_server_streams_and_reports_results(self):
+        (self.data_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "WAIT-SERVER-PROXY",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        access_key = self.server.access_key
+
+        def wait_install(path, *, log=None, progress=None, cancel=None, **kwargs):
+            if callable(log):
+                log(f"Checking {Path(path).name}…")
+                log(f"Key {access_key} proxy_password=WAIT-SERVER-PROXY path={Path(path)}")
+            if callable(progress):
+                progress(0.5, "Installing Demo App…")
+            return {"app": dict(self.installer.record), "warnings": ["Sample warning"], "log_id": "e" * 16}
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")):
+            with mock.patch.object(self.installer, "install_path", side_effect=wait_install):
+                session_id = self._upload_session("Wait.dmg", b"wait-data")
+                done_install = self.app.install_jobs.wait(self.app.install_jobs.start(session_id)["id"], 5)
+                self.assertEqual(done_install["status"], "done")
+                code, out, err = self._run(["jobs", "wait", done_install["id"]])
+                self.assertEqual(code, 0, err)
+                for marker in ("Checking Wait.dmg…", "Installing Demo App…"):
+                    self.assertEqual(err.count(marker), 1, marker)
+                self.assertIn("[local path]", err)
+                for marker in (
+                    f"Job {done_install['id']} done: Wait.dmg",
+                    "Installed: Demo App 1.0",
+                    "Warning: Sample warning",
+                    f"Log export: macrunner logs --export {'e' * 16} -o install.log",
+                ):
+                    self.assertIn(marker, out)
+                for secret in (access_key, "WAIT-SERVER-PROXY", str(self.data_dir)):
+                    self.assertNotIn(secret, out + err)
+
+                code, out, err = self._run(["jobs", "wait", done_install["id"], "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertTrue(payload["ok"])
+                job = payload["job"]
+                self.assertEqual(job["kind"], "install")
+                self.assertEqual(job["result"]["app"]["name"], "Demo App")
+                self.assertEqual(job["result"]["warnings"], ["Sample warning"])
+                self.assertIn("Installing Demo App…", job["steps"])
+                self.assertTrue(any("[local path]" in step for step in job["steps"]))
+                self.assertEqual(err.count("Installing Demo App…"), 1)
+                for secret in (access_key, "WAIT-SERVER-PROXY", str(self.data_dir)):
+                    self.assertNotIn(secret, out + err)
+
+            def wait_launch(app_id, *, progress=None, cancel_event=None):
+                progress({"phase": "checking", "message": "Checking the Mac connection…"})
+                progress({"phase": "launching", "message": "Opening App One on the Mac…"})
+                return {"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+
+            with mock.patch.object(self.runtime, "launch", side_effect=wait_launch):
+                done_launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+                self.assertEqual(done_launch["status"], "done")
+            code, out, err = self._run(["jobs", "wait", done_launch["id"]])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err.count("Checking the Mac connection…"), 1)
+            self.assertEqual(err.count("Opening App One on the Mac…"), 1)
+            self.assertIn("done: App One", out)
+            self.assertIn("Launch request accepted for App One.", out)
+            code, out, err = self._run(["jobs", "wait", done_launch["id"], "--json"])
+            self.assertEqual(code, 0, err)
+            job = json.loads(out)["job"]
+            self.assertEqual(job["kind"], "launch")
+            self.assertEqual(job["result"]["app"]["id"], "aaaaaaaaaaaa")
+            self.assertEqual(job["steps"], ["Checking the Mac connection…", "Opening App One on the Mac…"])
+
+            def failing_launch(app_id, *, progress=None, cancel_event=None):
+                progress({"phase": "checking", "message": "Checking the Mac connection…"})
+                raise AppError(
+                    f"Failed with key={access_key} at C:\\Users\\Alice\\Secret.dmg token=WAIT-LAUNCH-TOKEN",
+                    code="launch_failed",
+                    status=502,
+                )
+
+            with mock.patch.object(self.runtime, "launch", side_effect=failing_launch):
+                failed = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+                self.assertEqual(failed["status"], "error")
+            code, out, err = self._run(["jobs", "wait", failed["id"]])
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("Checking the Mac connection…", err)
+            self.assertIn("Error:", err)
+            self.assertIn("key=***", err)
+            for secret in (access_key, "C:\\Users\\Alice\\Secret.dmg", "WAIT-LAUNCH-TOKEN"):
+                self.assertNotIn(secret, out + err)
+            code, out, err = self._run(["jobs", "wait", failed["id"], "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "launch_failed")
+            for secret in (access_key, "C:\\Users\\Alice\\Secret.dmg", "WAIT-LAUNCH-TOKEN"):
+                self.assertNotIn(secret, out + err)
+
+            reached = threading.Event()
+
+            def cancelable(path, *, log=None, progress=None, cancel=None, **kwargs):
+                if callable(log):
+                    log("Working on the install…")
+                reached.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if callable(cancel):
+                        cancel()
+                    time.sleep(0.01)
+                return {"app": dict(self.installer.record), "warnings": [], "log_id": "f" * 16}
+
+            with mock.patch.object(self.installer, "install_path", side_effect=cancelable):
+                cancel_session = self._upload_session("Cancel.dmg", b"cancel-data")
+                cancel_job = self.app.install_jobs.start(cancel_session)
+                self.assertTrue(reached.wait(3))
+                self.assertTrue(self.app.install_jobs.cancel(cancel_job["id"]))
+                canceled = self.app.install_jobs.wait(cancel_job["id"], 5)
+            self.assertEqual(canceled["status"], "canceled")
+            code, out, err = self._run(["jobs", "wait", cancel_job["id"], "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "install_canceled")
+            self.assertIn("Working on the install…", err)
+
+            launch_reached = threading.Event()
+            launch_gate = threading.Event()
+
+            def slow_launch(app_id, *, progress=None, cancel_event=None):
+                progress({"phase": "checking", "message": "Checking the Mac connection…"})
+                launch_reached.set()
+                launch_gate.wait(5)
+                progress({"phase": "launching", "message": "Opening App One on the Mac…"})
+                return {"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+
+            slow_id = ""
+            try:
+                with mock.patch.object(self.runtime, "launch", side_effect=slow_launch):
+                    slow = self.app.launch_jobs.start("bbbbbbbbbbbb")
+                    slow_id = slow["id"]
+                    self.assertTrue(launch_reached.wait(3))
+                    code, out, err = self._run(["jobs", "wait", slow_id, "--timeout", "0.1", "--json"])
+                    self.assertEqual(code, 1)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["error"]["code"], "job_wait_timeout")
+                    self.assertIn("still running", payload["error"]["message"])
+                    self.assertIn("Checking the Mac connection…", err)
+                    still = self.app.launch_jobs.status(slow_id)
+                    self.assertEqual(still["status"], "running")
+                    self.assertFalse(still["cancel_requested"])
+            finally:
+                launch_gate.set()
+            finished = self.app.launch_jobs.wait(slow_id, 5)
+            self.assertEqual(finished["status"], "done")
+
+            code, out, err = self._run(["jobs", "wait", "0000000000000000", "--json"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["error"]["code"], "job_not_found")
+
+    def test_jobs_wait_server_polls_and_streams_new_steps(self):
+        snapshots = [
+            {
+                "id": "abababababababab",
+                "kind": "install",
+                "name": "Scripted.dmg",
+                "status": "running",
+                "message": "Step one",
+                "steps": ["Step one"],
+            },
+            {
+                "id": "abababababababab",
+                "kind": "install",
+                "name": "Scripted.dmg",
+                "status": "running",
+                "message": "Step two",
+                "steps": ["Step one", "Step two"],
+            },
+            {
+                "id": "abababababababab",
+                "kind": "install",
+                "name": "Scripted.dmg",
+                "status": "done",
+                "message": "Installed",
+                "steps": ["Step one", "Step two", "Step three"],
+                "app": {"id": "abcdef012345", "name": "Demo App", "version": "1.0"},
+                "warnings": [],
+                "log_id": "a" * 16,
+            },
+        ]
+        calls: list[str] = []
+
+        def scripted(server, method, path, body=None, *, timeout=15.0):
+            calls.append(path)
+            index = min(len(calls) - 1, len(snapshots) - 1)
+            return {"ok": True, "job": dict(snapshots[index])}
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
+            "macrunner.cli._server_api", side_effect=scripted
+        ), mock.patch("macrunner.cli.time.sleep", return_value=None):
+            code, out, err = self._run(["jobs", "wait", "abababababababab"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls, ["/api/install/jobs/abababababababab"] * 3)
+        for step in ("Step one", "Step two", "Step three"):
+            self.assertEqual(err.count(step), 1, step)
+        self.assertLess(err.index("Step one"), err.index("Step two"))
+        self.assertLess(err.index("Step two"), err.index("Step three"))
+        self.assertIn("Job abababababababab done: Scripted.dmg", out)
+        self.assertIn("Installed: Demo App 1.0", out)
+
+    def test_jobs_wait_server_timeout_caps_slow_polls(self):
+        calls: list[float] = []
+
+        def slow_poll(server, method, path, body=None, *, timeout=15.0):
+            calls.append(timeout)
+            if len(calls) == 1:
+                return {
+                    "ok": True,
+                    "job": {
+                        "id": "cdcdcdcdcdcdcdcd",
+                        "kind": "install",
+                        "name": "Slow.dmg",
+                        "status": "running",
+                        "steps": ["First step"],
+                        "message": "First step",
+                    },
+                }
+            time.sleep(timeout + 0.01)
+            raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
+            "macrunner.cli._server_api", side_effect=slow_poll
+        ):
+            started = time.monotonic()
+            code, out, err = self._run(["jobs", "wait", "cdcdcdcdcdcdcdcd", "--timeout", "1", "--json"])
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_wait_timeout")
+        self.assertIn("Stopped waiting after 1 second.", json.loads(out)["error"]["message"])
+        self.assertIn("First step", err)
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(calls[0], 1.0)
+        self.assertLess(calls[1], 1.5)
+        self.assertLess(elapsed, 3.0)
+
+        hang_calls: list[float] = []
+
+        def hang(server, method, path, body=None, *, timeout=15.0):
+            hang_calls.append(timeout)
+            time.sleep(timeout + 0.01)
+            raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
+
+        with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
+            "macrunner.cli._server_api", side_effect=hang
+        ):
+            started = time.monotonic()
+            code, out, err = self._run(["jobs", "wait", "0000000000000000", "--timeout", "0.2", "--json"])
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"]["code"], "job_wait_timeout")
+        self.assertEqual(len(hang_calls), 1)
+        self.assertLessEqual(hang_calls[0], 0.25)
+        self.assertLess(elapsed, 2.0)
+
     def test_jobs_show_uses_server_redacts_and_shows_details(self):
         (self.data_dir / "config.json").write_text(
             json.dumps(
