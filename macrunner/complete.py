@@ -50,6 +50,7 @@ COMMAND_OPTIONS = {
     ("completion",): ("--help",),
     ("jobs", "list"): ("--kind", "--json", "--help"),
     ("jobs", "show"): ("--json", "--help"),
+    ("jobs", "wait"): ("--timeout", "--json", "--help"),
     ("jobs", "clear"): ("--kind", "--yes", "-y", "--json", "--help"),
     ("jobs", "retry"): ("--json", "--help"),
     ("jobs", "cancel"): ("--yes", "-y", "--json", "--help"),
@@ -148,7 +149,7 @@ def job_ids(action: str) -> list[str]:
     """Return saved job ids that the given jobs action can use."""
     install_jobs = _records("install_jobs.json", "jobs")
     launch_jobs = _records("launch_jobs.json", "jobs")
-    if action == "show":
+    if action in ("show", "wait"):
         ids = {
             str(job.get("id") or "").strip()
             for job in install_jobs + launch_jobs
@@ -268,7 +269,7 @@ def complete(words: list[str], cword: int) -> list[str]:
             return _matching(SUBCOMMANDS[command], current)
         sub = positionals[1]
         if len(positionals) == 2:
-            if command == "jobs" and sub in ("show", "retry", "cancel"):
+            if command == "jobs" and sub in ("show", "retry", "cancel", "wait"):
                 return _matching(job_ids(sub), current)
             if command == "queue" and sub in QUEUE_ID_STATUSES:
                 return _matching(queue_ids(sub), current)
