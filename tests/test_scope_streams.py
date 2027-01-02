@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import http.client
+import inspect
 import io
 import json
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -19,7 +21,7 @@ from unittest import mock
 
 from macrunner import cli, jobwait
 import macrunner.server as server_module
-from macrunner.access import load_scoped_keys
+from macrunner.access import load_key_store, load_scoped_keys, write_key_store
 from macrunner.installqueue import InstallQueueManager
 from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
 from macrunner.util import AppError
@@ -132,6 +134,9 @@ class FakeLibrary:
     def get_app(self, app_id: str):
         app = self.apps.get(app_id)
         return dict(app) if app else None
+
+    def list_apps(self):
+        return [dict(app) for app in self.apps.values()]
 
 
 class FakeJobStore:
@@ -255,14 +260,13 @@ class ScopeStreamTests(unittest.TestCase):
         self.data_dir = Path(self._tmp.name)
         self._env = mock.patch.dict(os.environ, {"MACRUNNER_HOME": str(self.data_dir)})
         self._env.start()
-        keys = {
-            "keys": [
+        self._write_keys(
+            [
                 {"key": TEAM_A_KEY, "scope": "team-a"},
                 {"key": TEAM_B_KEY, "scope": "team-b"},
-                {"key": "bad-scope-key", "scope": "not a valid scope!"},
-            ]
-        }
-        (self.data_dir / "access_keys.json").write_text(json.dumps(keys), encoding="utf-8")
+            ],
+            mode=0o600,
+        )
         (self.data_dir / "config.json").write_text(
             json.dumps({"secrets": {"x9": OPAQUE_SECRET}}), encoding="utf-8"
         )
@@ -330,6 +334,12 @@ class ScopeStreamTests(unittest.TestCase):
                 self._env.stop()
                 time.sleep(0.05)
                 self._tmp.cleanup()
+
+    def _write_keys(self, entries: list[dict], *, mode: int = 0o600) -> Path:
+        path = self.data_dir / "access_keys.json"
+        path.write_text(json.dumps({"keys": entries}), encoding="utf-8")
+        os.chmod(path, mode)
+        return path
 
     def _stream(self, path: str, key: str, last_event_id: str = ""):
         conn, response = open_stream(self.port, path, key, last_event_id)
@@ -1277,6 +1287,574 @@ class ScopeStreamTests(unittest.TestCase):
         self.assertEqual(err_stream.getvalue(), err_poll.getvalue())
         self.assertIn(f"Queue item {item['id']} done: Demo App", out_stream.getvalue())
         self.assertIn("Step one", err_stream.getvalue())
+
+    # ---- key management, roles, shared stream runner, audit -----------
+
+    def _run_access_cli(self, args: list[str]):
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["access", *args])
+        text = out.getvalue()
+        payload = json.loads(text) if text.strip() and text.lstrip().startswith("{") else None
+        return code, payload, text, err.getvalue()
+
+    def test_key_management_cli_live_reload_rotate_revoke(self):
+        code, listed, text, _err = self._run_access_cli(["list", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(listed["keys"]), 2)
+        self.assertEqual({entry["scope"] for entry in listed["keys"]}, {"team-a", "team-b"})
+        self.assertTrue(all(entry["role"] == "operator" for entry in listed["keys"]))
+        self.assertTrue(all(entry["id"] for entry in listed["keys"]))
+        self.assertNotIn(TEAM_A_KEY, text)
+        self.assertNotIn(TEAM_B_KEY, text)
+
+        code, added, text, _err = self._run_access_cli(
+            ["add", "--scope", "team-c", "--role", "read-only", "--json"]
+        )
+        self.assertEqual(code, 0)
+        entry = added["key"]
+        new_key = entry["key"]
+        new_id = entry["id"]
+        self.assertNotEqual(new_key, TEAM_A_KEY)
+        self.assertEqual((entry["scope"], entry["role"]), ("team-c", "read-only"))
+        key_path = self.data_dir / "access_keys.json"
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode) & 0o077, 0)
+        self.assertIn("team-c", [item["scope"] for item in load_key_store(self.data_dir)])
+
+        code, listed, text, _err = self._run_access_cli(["list", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(listed["keys"]), 3)
+        self.assertNotIn(new_key, text)
+
+        # Live reload for new key on the running server; read-only role is enforced.
+        status, health = json_request(self.port, "GET", "/api/health", key=new_key)
+        self.assertEqual(status, 200)
+        self.assertEqual((health["scope"], health["role"]), ("team-c", "read-only"))
+        self.assertTrue(health["read_only"])
+        status, payload = json_request(
+            self.port,
+            "POST",
+            "/api/install/queue",
+            key=new_key,
+            body=json.dumps({"app_id": "app-demo"}).encode(),
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"]["code"], "access_denied")
+
+        # Rotation keeps the id and scope, changes the secret, and reloads live.
+        code, rotated, _text, _err = self._run_access_cli(
+            ["rotate", new_id, "--role", "operator", "--json"]
+        )
+        self.assertEqual(code, 0)
+        rotated_entry = rotated["key"]
+        rotated_key = rotated_entry["key"]
+        self.assertNotEqual(rotated_key, new_key)
+        self.assertEqual(rotated_entry["id"], new_id)
+        self.assertEqual((rotated_entry["scope"], rotated_entry["role"]), ("team-c", "operator"))
+        status, _payload = json_request(self.port, "GET", "/api/health", key=new_key)
+        self.assertEqual(status, 401)
+        status, health = json_request(self.port, "GET", "/api/health", key=rotated_key)
+        self.assertEqual(status, 200)
+        self.assertEqual((health["scope"], health["role"]), ("team-c", "operator"))
+
+        # Revoke by unique scope; old key stops at once and owner key still works.
+        code, revoked, _text, _err = self._run_access_cli(["revoke", "team-c", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(revoked["revoked"]["id"], new_id)
+        status, _payload = json_request(self.port, "GET", "/api/health", key=rotated_key)
+        self.assertEqual(status, 401)
+        status, health = json_request(self.port, "GET", "/api/health", key=self.full_key)
+        self.assertEqual(status, 200)
+        self.assertEqual((health["scope"], health["role"]), ("*", "owner"))
+
+    def test_key_file_permissions_and_bad_file_fail_closed(self):
+        self.assertEqual(self._health(TEAM_A_KEY)["scope"], "team-a")
+        path = self.data_dir / "access_keys.json"
+        if os.name == "posix":
+            self._write_keys(
+                [
+                    {"key": TEAM_A_KEY, "scope": "team-a"},
+                    {"key": TEAM_B_KEY, "scope": "team-b"},
+                ],
+                mode=0o644,
+            )
+            status, payload = json_request(self.port, "GET", "/api/health", key=TEAM_A_KEY)
+            self.assertEqual(status, 401)
+            self.assertEqual(payload["error"]["code"], "access_key_required")
+            status, health = json_request(self.port, "GET", "/api/health", key=self.full_key)
+            self.assertEqual(status, 200)
+            self.assertEqual((health["scope"], health["role"]), ("*", "owner"))
+
+            # A safe permission fix reloads the key without a restart.
+            os.chmod(path, 0o600)
+            self.assertEqual(self._health(TEAM_A_KEY)["scope"], "team-a")
+
+        path.write_text("{not valid json", encoding="utf-8")
+        os.chmod(path, 0o600)
+        status, _payload = json_request(self.port, "GET", "/api/health", key=TEAM_A_KEY)
+        self.assertEqual(status, 401)
+        self.assertEqual(self._health(self.full_key)["scope"], "*")
+
+        # One bad entry rejects the whole file, not just that entry.
+        self._write_keys(
+            [
+                {"key": TEAM_A_KEY, "scope": "team-a"},
+                {"key": "bad-scope-key", "scope": "*"},
+            ],
+            mode=0o600,
+        )
+        status, _payload = json_request(self.port, "GET", "/api/health", key=TEAM_A_KEY)
+        self.assertEqual(status, 401)
+        self.assertEqual(self._health(self.full_key)["scope"], "*")
+
+        code, _payload, text, err = self._run_access_cli(["list"])
+        self.assertEqual(code, 1)
+        self.assertIn("Error:", err)
+        self.assertNotIn(TEAM_A_KEY, text + err)
+
+        if os.name == "posix":
+            self._write_keys(
+                [{"key": TEAM_A_KEY, "scope": "team-a"}],
+                mode=0o644,
+            )
+            code, _payload, text, err = self._run_access_cli(["list"])
+            self.assertEqual(code, 1)
+            self.assertIn("permissions", err)
+            self.assertNotIn(TEAM_A_KEY, text + err)
+
+    def test_open_stream_stops_on_revoke_rotate_and_bad_key_file(self):
+        self.install_jobs.set(
+            {
+                "id": JOB_A,
+                "scope": "team-a",
+                "status": "running",
+                "steps": ["one"],
+                "started_at": "2026-01-01T00:00:01",
+            }
+        )
+        conn, response = self._stream(f"/api/jobs/stream?all=1", TEAM_A_KEY)
+        self.assertEqual(response.status, 200)
+        read_event(response, "job")
+        wait_until(lambda: self._health()["streams"]["active"] == 1, label="open team-a stream")
+
+        code, _revoked, _text, _err = self._run_access_cli(["revoke", "team-a", "--json"])
+        self.assertEqual(code, 0)
+        frame = read_frame(response)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame[0], "closed")
+        self.assertEqual(json.loads(frame[2])["reason"], "key_revoked")
+        self.assertIsNone(read_frame(response))
+        response.close()
+        conn.close()
+        wait_until(lambda: self._health()["streams"]["active"] == 0, label="revoked stream closed")
+        closed = self._health(self.full_key)["streams"]["streams"]
+        self.assertTrue(any(row["reason"] == "key_revoked" for row in closed if not row["active"]))
+        status, _payload = json_request(self.port, "GET", "/api/health", key=TEAM_A_KEY)
+        self.assertEqual(status, 401)
+
+        # Rotation also ends an open stream using the old key.
+        self.install_jobs.set(
+            {
+                "id": JOB_B,
+                "scope": "team-b",
+                "status": "running",
+                "steps": ["b"],
+                "started_at": "2026-01-01T00:00:01",
+            }
+        )
+        conn, response = self._stream(f"/api/jobs/stream?all=1", TEAM_B_KEY)
+        self.assertEqual(response.status, 200)
+        read_event(response, "job")
+        wait_until(lambda: self._health()["streams"]["active"] == 1, label="open team-b stream")
+        code, rotated, _text, _err = self._run_access_cli(["rotate", "team-b", "--json"])
+        self.assertEqual(code, 0)
+        rotated_key = rotated["key"]["key"]
+        frame = read_frame(response)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame[0], "closed")
+        self.assertEqual(json.loads(frame[2])["reason"], "key_revoked")
+        self.assertIsNone(read_frame(response))
+        response.close()
+        conn.close()
+        status, _payload = json_request(self.port, "GET", "/api/health", key=TEAM_B_KEY)
+        self.assertEqual(status, 401)
+        self.assertEqual(self._health(rotated_key)["scope"], "team-b")
+
+        # Changing the same key's role ends its open stream with key_changed.
+        conn, response = self._stream(f"/api/jobs/stream?all=1", rotated_key)
+        self.assertEqual(response.status, 200)
+        read_event(response, "job")
+        wait_until(lambda: self._health()["streams"]["active"] == 1, label="open changed-role stream")
+        entries = load_key_store(self.data_dir)
+        for entry in entries:
+            if entry["key"] == rotated_key:
+                entry["role"] = "read-only"
+        write_key_store(self.data_dir, entries)
+        frame = read_frame(response)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame[0], "closed")
+        self.assertEqual(json.loads(frame[2])["reason"], "key_changed")
+        self.assertIsNone(read_frame(response))
+        response.close()
+        conn.close()
+        status, health = json_request(self.port, "GET", "/api/health", key=rotated_key)
+        self.assertEqual(status, 200)
+        self.assertEqual((health["scope"], health["role"]), ("team-b", "read-only"))
+
+        # A bad key file also closes its open stream.
+        code, added, _text, _err = self._run_access_cli(
+            ["add", "--scope", "team-c", "--role", "operator", "--json"]
+        )
+        self.assertEqual(code, 0)
+        key_c = added["key"]["key"]
+        job_c = "1111111111111111"
+        self.install_jobs.set(
+            {
+                "id": job_c,
+                "scope": "team-c",
+                "status": "running",
+                "steps": ["c"],
+                "started_at": "2026-01-01T00:00:01",
+            }
+        )
+        conn, response = self._stream(f"/api/jobs/stream?all=1", key_c)
+        self.assertEqual(response.status, 200)
+        read_event(response, "job")
+        wait_until(lambda: self._health()["streams"]["active"] == 1, label="open team-c stream")
+        key_path = self.data_dir / "access_keys.json"
+        key_path.write_text("{not valid json", encoding="utf-8")
+        os.chmod(key_path, 0o600)
+        frame = read_frame(response)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame[0], "closed")
+        self.assertEqual(json.loads(frame[2])["reason"], "key_revoked")
+        response.close()
+        conn.close()
+        status, _payload = json_request(self.port, "GET", "/api/health", key=key_c)
+        self.assertEqual(status, 401)
+        self.assertEqual(self._health(self.full_key)["scope"], "*")
+
+    def test_read_only_role_cannot_start_cancel_or_retry(self):
+        code, added, _text, _err = self._run_access_cli(
+            ["add", "--scope", "team-a", "--role", "read-only", "--json"]
+        )
+        self.assertEqual(code, 0)
+        read_only_key = added["key"]["key"]
+        self.install_jobs.set(
+            {"id": JOB_A, "scope": "team-a", "status": "running", "name": "A", "started_at": "2026-01-01T00:00:01"}
+        )
+        self.install_jobs.set(
+            {"id": JOB_B, "scope": "team-b", "status": "done", "name": "B", "started_at": "2026-01-01T00:00:01"}
+        )
+        self.launch_jobs.set(
+            {"id": LAUNCH_A, "scope": "team-a", "status": "running", "name": "LA", "started_at": "2026-01-01T00:00:01"}
+        )
+        queue_item = self.queue.add("app-demo", scope="team-a")
+        queue_item["status"] = "running"
+
+        for path in (
+            "/api/health",
+            "/api/apps",
+            "/api/install/jobs",
+            f"/api/install/jobs/{JOB_A}",
+            "/api/launch/jobs",
+            "/api/install/queue",
+            "/api/install/logs",
+        ):
+            status, _headers, _raw = http_request(self.port, "GET", path, key=read_only_key)
+            self.assertEqual(status, 200, path)
+
+        mutations = (
+            ("POST", "/api/apps/abcdefabcdef/launch", {"background": True}),
+            ("POST", f"/api/install/jobs/{JOB_A}/cancel", {}),
+            ("POST", f"/api/install/jobs/{JOB_A}/retry", {}),
+            ("POST", f"/api/launch/jobs/{LAUNCH_A}/cancel", {}),
+            ("POST", f"/api/launch/jobs/{LAUNCH_A}/retry", {}),
+            ("POST", "/api/install/queue", {"app_id": "app-demo"}),
+            ("POST", f"/api/install/queue/{queue_item['id']}/cancel", {}),
+            ("POST", f"/api/install/queue/{queue_item['id']}/retry", {}),
+            ("POST", f"/api/install/queue/{queue_item['id']}/move", {"direction": "up"}),
+            ("DELETE", f"/api/install/queue/{queue_item['id']}", None),
+        )
+        for method, path, body in mutations:
+            status, payload = json_request(
+                self.port,
+                method,
+                path,
+                key=read_only_key,
+                body=json.dumps(body).encode() if body is not None else None,
+            )
+            self.assertEqual(status, 403, (method, path))
+            self.assertEqual(payload["error"]["code"], "access_denied", (method, path))
+        for key in (read_only_key, TEAM_A_KEY):
+            status, payload = json_request(self.port, "GET", "/ws/vnc", key=key)
+            self.assertEqual(status, 403)
+            self.assertEqual(payload["error"]["code"], "access_denied")
+        self.assertEqual(self.install_jobs.canceled, [])
+        self.assertEqual(self.install_jobs.retried, [])
+        self.assertEqual(self.launch_jobs.canceled, [])
+        self.assertEqual(self.launch_jobs.retried, [])
+        self.assertEqual(self.queue.cancel_calls, [])
+        self.assertEqual(self.queue.retry_calls, [])
+        self.assertEqual(self.queue.move_calls, [])
+        self.assertEqual(self.queue.remove_calls, [])
+        self.assertEqual(self.queue.counter, 1)
+        self.assertEqual(self.launch_jobs.jobs[LAUNCH_A]["status"], "running")
+
+        # Operator can queue in the same scope; read-only can still read a stream.
+        status, payload = json_request(
+            self.port,
+            "POST",
+            "/api/install/queue",
+            key=TEAM_A_KEY,
+            body=json.dumps({"app_id": "app-demo"}).encode(),
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(payload["item"]["scope"], "team-a")
+        self.install_jobs.set(
+            {"id": JOB_A, "scope": "team-a", "status": "done", "name": "A", "started_at": "2026-01-01T00:00:01"}
+        )
+        conn, response = self._stream(f"/api/jobs/stream?ids={JOB_A}", read_only_key)
+        self.assertEqual(response.status, 200)
+        event, _eid, _data = read_event(response, "end", skip=("job",))
+        self.assertEqual(event, "end")
+        response.close()
+        conn.close()
+
+        # Static UI wiring: scoped boot checks role, hides admin navigation,
+        # renders the scoped workspace, and gates action buttons with canWrite.
+        static_root = Path(__file__).resolve().parents[1] / "macrunner" / "static"
+        js = (static_root / "app.js").read_text(encoding="utf-8")
+        html = (static_root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-route-link="workspace"', html)
+        self.assertIn('api("/api/health")', js)
+        self.assertIn("function bootScoped", js)
+        self.assertIn("function scopedWorkspaceHtml", js)
+        self.assertIn("function scopedCanWrite", js)
+        self.assertIn('state.access?.role === "operator"', js)
+        self.assertIn("scoped-access", js)
+
+    def test_shared_stream_runner_counts_and_single_runner(self):
+        self.install_jobs.set(
+            {"id": JOB_A, "scope": "team-a", "status": "running", "name": "A", "started_at": "2026-01-01T00:00:01"}
+        )
+        self.launch_jobs.set(
+            {"id": LAUNCH_A, "scope": "team-a", "status": "running", "name": "LA", "started_at": "2026-01-01T00:00:01"}
+        )
+        self.install_jobs.set(
+            {"id": JOB_B, "scope": "team-b", "status": "running", "name": "B", "started_at": "2026-01-01T00:00:01"}
+        )
+        conn, response = self._stream("/api/jobs/stream?all=1", TEAM_A_KEY)
+        self.assertEqual(response.status, 200)
+        read_event(response, "job")
+        read_event(response, "job")
+        wait_until(
+            lambda: any(
+                row["active"] and row["kind"] == "job" and row["job_count"] == 2
+                and row["item_count"] == 0
+                for row in self._health()["streams"]["streams"]
+            ),
+            label="job stream counts",
+        )
+        for job_id in (JOB_A, LAUNCH_A):
+            store = self.install_jobs if job_id == JOB_A else self.launch_jobs
+            job = store.status(job_id)
+            job["status"] = "done"
+            store.set(job)
+        while True:
+            frame = read_frame(response)
+            self.assertIsNotNone(frame)
+            if frame[0] == "end":
+                break
+        response.close()
+        conn.close()
+        wait_until(
+            lambda: any(
+                not row["active"] and row["kind"] == "job" and row["reason"] == "done"
+                and row["job_count"] == 2 and row["item_count"] == 0
+                for row in self._health()["streams"]["streams"]
+            ),
+            label="closed job stream counts",
+        )
+
+        item1 = self.queue.add("app-demo", scope="team-a")
+        item2 = self.queue.add("app-demo", scope="team-a")
+        self.queue.add("app-demo", scope="team-b")
+        conn, response = self._stream("/api/queue/stream?all=1", TEAM_A_KEY)
+        self.assertEqual(response.status, 200)
+        read_event(response, "queue")
+        read_event(response, "queue")
+        wait_until(
+            lambda: any(
+                row["active"] and row["kind"] == "queue" and row["item_count"] == 2
+                and row["job_count"] == 0
+                for row in self._health()["streams"]["streams"]
+            ),
+            label="queue stream counts",
+        )
+        for item in (item1, item2):
+            item["status"] = "done"
+        while True:
+            frame = read_frame(response)
+            self.assertIsNotNone(frame)
+            if frame[0] == "end":
+                break
+        response.close()
+        conn.close()
+        wait_until(
+            lambda: any(
+                not row["active"] and row["kind"] == "queue" and row["reason"] == "done"
+                and row["item_count"] == 2 and row["job_count"] == 0
+                for row in self._health()["streams"]["streams"]
+            ),
+            label="closed queue stream counts",
+        )
+        source = inspect.getsource(server_module.MacRunnerHandler)
+        self.assertEqual(source.count("def _stream_events("), 1)
+        self.assertEqual(source.count("def _handle_stream("), 1)
+        for old_name in (
+            "def _stream_job_events",
+            "def _stream_queue_events",
+            "def _handle_job_stream",
+            "def _handle_queue_stream",
+        ):
+            self.assertNotIn(old_name, source)
+
+    def test_scoped_audit_log_records_scope_action_result_and_no_secrets(self):
+        code, added, _text, _err = self._run_access_cli(
+            ["add", "--scope", "team-a", "--role", "read-only", "--json"]
+        )
+        self.assertEqual(code, 0)
+        read_only_key = added["key"]["key"]
+        self.install_jobs.set(
+            {"id": JOB_A, "scope": "team-a", "status": "running", "name": "A", "started_at": "2026-01-01T00:00:01"}
+        )
+        self.install_jobs.set(
+            {"id": JOB_B, "scope": "team-b", "status": "done", "name": "B", "started_at": "2026-01-01T00:00:01"}
+        )
+
+        status, _payload = json_request(
+            self.port,
+            "POST",
+            "/api/install/queue",
+            key=TEAM_A_KEY,
+            body=json.dumps({"app_id": "app-demo"}).encode(),
+        )
+        self.assertEqual(status, 202)
+        status, _payload = json_request(
+            self.port, "POST", f"/api/install/jobs/{JOB_A}/cancel", key=TEAM_A_KEY
+        )
+        self.assertEqual(status, 200)
+        status, _payload = json_request(
+            self.port, "GET", f"/api/install/jobs/{JOB_B}", key=TEAM_A_KEY
+        )
+        self.assertEqual(status, 404)
+        status, _payload = json_request(
+            self.port,
+            "POST",
+            "/api/install/queue",
+            key=read_only_key,
+            body=json.dumps({"app_id": "app-demo"}).encode(),
+        )
+        self.assertEqual(status, 403)
+
+        # Owner actions are not scoped actions and must not add audit entries.
+        before_owner = len(self.app.audit_log.list(1000))
+        status, _payload = json_request(
+            self.port,
+            "POST",
+            "/api/install/queue",
+            key=self.full_key,
+            body=json.dumps({"app_id": "app-demo"}).encode(),
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(len(self.app.audit_log.list(1000)), before_owner)
+
+        self.install_jobs.set(
+            {"id": JOB_A, "scope": "team-a", "status": "done", "name": "A", "started_at": "2026-01-01T00:00:01"}
+        )
+        conn, response = self._stream(f"/api/jobs/stream?ids={JOB_A}", TEAM_A_KEY)
+        self.assertEqual(response.status, 200)
+        read_event(response, "end", skip=("job",))
+        response.close()
+        conn.close()
+        wait_until(
+            lambda: any(
+                entry["action"] == "GET /api/jobs/stream" and entry["result"] == "done"
+                for entry in self.app.audit_log.list(1000)
+            ),
+            label="stream audit entry",
+        )
+
+        status, payload = json_request(
+            self.port, "GET", "/api/audit?limit=100", key=self.full_key
+        )
+        self.assertEqual(status, 200)
+        entries = payload["entries"]
+        self.assertTrue(entries)
+        self.assertTrue(all(entry["scope"] == "team-a" for entry in entries))
+        self.assertTrue(all(entry.get("key_id") for entry in entries))
+        signatures = {
+            (entry["scope"], entry["action"], entry["result"], entry["role"], entry["status"])
+            for entry in entries
+        }
+        self.assertIn(("team-a", "POST /api/install/queue", "ok", "operator", 202), signatures)
+        self.assertIn(
+            ("team-a", f"POST /api/install/jobs/{JOB_A}/cancel", "ok", "operator", 200),
+            signatures,
+        )
+        self.assertIn(
+            ("team-a", f"GET /api/install/jobs/{JOB_B}", "install_job_not_found", "operator", 404),
+            signatures,
+        )
+        self.assertIn(("team-a", "POST /api/install/queue", "access_denied", "read-only", 403), signatures)
+        self.assertIn(("team-a", "GET /api/jobs/stream", "done", "operator", 200), signatures)
+
+        status, payload = json_request(self.port, "GET", "/api/audit", key=TEAM_A_KEY)
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"]["code"], "access_denied")
+        self.assertNotIn("team-b", json.dumps(payload))
+        self.assertNotIn(TEAM_A_KEY, json.dumps(payload))
+
+        for key, forbidden in (
+            (TEAM_A_KEY, "team-b"),
+            (TEAM_B_KEY, "team-a"),
+        ):
+            status, _headers, raw = http_request(self.port, "GET", "/api/health", key=key)
+            self.assertEqual(status, 200)
+            text = raw.decode("utf-8")
+            self.assertNotIn(forbidden, text)
+            for secret in (TEAM_A_KEY, TEAM_B_KEY, self.full_key, read_only_key):
+                self.assertNotIn(secret, text)
+
+        audit_path = self.data_dir / "access_audit.json"
+        self.assertTrue(audit_path.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(audit_path.stat().st_mode) & 0o077, 0)
+        raw_audit = audit_path.read_text(encoding="utf-8")
+        for secret in (TEAM_A_KEY, TEAM_B_KEY, self.full_key, read_only_key):
+            self.assertNotIn(secret, raw_audit)
+        self.assertNotIn(self.full_key, json.dumps(payload))
+
+        code, audit_cli, text, err = self._run_access_cli(["audit", "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(audit_cli["entries"])
+        for secret in (TEAM_A_KEY, TEAM_B_KEY, self.full_key, read_only_key):
+            self.assertNotIn(secret, text + err)
+
+        # Server log lines from scoped or rejected requests do not show a key
+        # value or another scope name to a key that does not own it.
+        with self.assertLogs("macrunner.server", level="DEBUG") as captured:
+            json_request(self.port, "GET", "/api/health", key="wrong-secret-value")
+            json_request(self.port, "GET", f"/api/install/jobs/{JOB_B}", key=TEAM_A_KEY)
+            json_request(self.port, "GET", "/api/health", key=TEAM_A_KEY)
+            json_request(self.port, "GET", "/api/audit", key=TEAM_A_KEY)
+        logs = "\n".join(captured.output)
+        self.assertNotIn("team-b", logs)
+        for secret in (TEAM_A_KEY, TEAM_B_KEY, self.full_key, read_only_key, "wrong-secret-value"):
+            self.assertNotIn(secret, logs)
 
     def test_batch_ingest_server_and_local_parity(self):
         self._seed_scoped_jobs()

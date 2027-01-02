@@ -24,12 +24,22 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, startup
 from .access import (
+    KEY_FILE_NAME,
+    ROLE_OPERATOR,
+    ROLE_OWNER,
+    ROLE_READ_ONLY,
     SCOPE_FULL,
+    KeyFileError,
+    key_fingerprint,
+    key_id_for,
+    load_key_store,
     load_scoped_keys,
+    normalize_role,
     normalize_scope,
     record_scope,
     scope_allows,
 )
+from .audit import AuditLog, DEFAULT_AUDIT_LIMIT
 from .backups import BACKUP_ID_RE, VMBackupManager
 from .clipboard import clipboard_status_for_bundle, handle_clipboard_api
 from .config import ConfigError, ConfigStore
@@ -261,6 +271,7 @@ class AppContext:
         ensure_dir(self.data_dir)
         ensure_dir(self.data_dir / "tmp")
         self.config_store = ConfigStore(self.data_dir)
+        self.audit_log = AuditLog(self.data_dir)
         self.tray_sync: Callable[[bool, int], None] | None = None
         self.library = Library(self.data_dir)
         self.install_logs = InstallLogStore(self.data_dir)
@@ -627,15 +638,22 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
     ):
         self.app = app_context
         self.access_key = access_key or secrets.token_urlsafe(32)
-        self.access_grants: dict[str, str] = {self.access_key: SCOPE_FULL}
-        extra_keys = scoped_keys if scoped_keys is not None else load_scoped_keys(app_context.data_dir)
-        for entry in extra_keys:
-            if not isinstance(entry, dict):
-                continue
-            key = str(entry.get("key") or "").strip()
-            scope = normalize_scope(entry.get("scope"), default="")
-            if key and len(key) <= 512 and scope:
-                self.access_grants.setdefault(key, scope)
+        self.primary_key_fingerprint = key_fingerprint(self.access_key)
+        self._access_lock = threading.Lock()
+        self._access_path = Path(app_context.data_dir) / KEY_FILE_NAME
+        self._access_use_file = scoped_keys is None
+        self._access_file_signature: Any = None
+        self.access_error = ""
+        self._known_secret_keys: set[str] = {self.access_key}
+        self.access_grants: dict[str, str] = {}
+        self.access_roles: dict[str, str] = {}
+        self.access_ids: dict[str, str] = {}
+        self.access_fingerprints: dict[str, tuple[str, str, str]] = {}
+        self._replace_access_locked([])
+        if scoped_keys is not None:
+            self._replace_access_locked(list(scoped_keys))
+        else:
+            self.refresh_access(force=True)
         self.allow_remote = bool(allow_remote)
         self.bind_host = str(bind_host or "").strip()
         self.max_streams = max(1, int(max_streams)) if max_streams is not None else JOB_STREAM_MAX_CONCURRENT
@@ -657,8 +675,108 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         self.stream_replay_age: float | None = None
         super().__init__(server_address, handler)
 
+    def _build_access_maps(
+        self, entries: list[dict[str, Any]]
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, tuple[str, str, str]], set[str]]:
+        grants: dict[str, str] = {self.access_key: SCOPE_FULL}
+        roles: dict[str, str] = {self.access_key: ROLE_OWNER}
+        ids: dict[str, str] = {self.access_key: "primary"}
+        fingerprints: dict[str, tuple[str, str, str]] = {
+            self.primary_key_fingerprint: (SCOPE_FULL, ROLE_OWNER, "primary")
+        }
+        known = set(self._known_secret_keys)
+        known.add(self.access_key)
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            key = str(raw.get("key") or "").strip()
+            if not key or len(key) > 512 or key in grants or key == self.access_key:
+                continue
+            scope = normalize_scope(raw.get("scope"), default="")
+            role = normalize_role(raw.get("role"), default=ROLE_OPERATOR)
+            if not scope or scope == SCOPE_FULL or role not in (ROLE_OPERATOR, ROLE_READ_ONLY):
+                continue
+            key_id = str(raw.get("id") or "").strip() or key_id_for(key)
+            grants[key] = scope
+            roles[key] = role
+            ids[key] = key_id
+            fingerprints[key_fingerprint(key)] = (scope, role, key_id)
+            known.add(key)
+        return grants, roles, ids, fingerprints, known
+
+    def _replace_access_locked(self, entries: list[dict[str, Any]]) -> None:
+        grants, roles, ids, fingerprints, known = self._build_access_maps(entries)
+        self.access_grants = grants
+        self.access_roles = roles
+        self.access_ids = ids
+        self.access_fingerprints = fingerprints
+        self._known_secret_keys = known
+
+    def refresh_access(self, force: bool = False) -> None:
+        """Reload the scoped-key file when it changes. Bad files fail closed."""
+        if not self._access_use_file:
+            return
+        with self._access_lock:
+            path = self._access_path
+            try:
+                info = os.lstat(path)
+                signature: Any = (
+                    info.st_mode,
+                    getattr(info, "st_uid", 0),
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ino,
+                    info.st_ctime_ns,
+                )
+            except FileNotFoundError:
+                signature = None
+            except OSError:
+                signature = ("unreadable",)
+            if not force and signature == self._access_file_signature:
+                return
+            entries: list[dict[str, str]] = []
+            error = ""
+            if signature is None:
+                entries = []
+            elif signature == ("unreadable",):
+                error = "The access key file could not be read."
+            else:
+                try:
+                    entries = load_key_store(path.parent)
+                except KeyFileError as exc:
+                    entries = []
+                    error = str(exc)
+            self._replace_access_locked(entries)
+            self._access_file_signature = signature
+            changed = error != self.access_error
+            self.access_error = error
+            if error and changed:
+                LOG.warning("MacRunner rejected the access key file: %s", error)
+
+    def match_access_key(self, candidate: Any) -> tuple[str, str, str, str] | None:
+        if not isinstance(candidate, str) or not candidate:
+            return None
+        encoded = candidate.encode("utf-8")
+        with self._access_lock:
+            for key, scope in self.access_grants.items():
+                try:
+                    if secrets.compare_digest(encoded, str(key).encode("utf-8")):
+                        role = self.access_roles.get(key, ROLE_OPERATOR)
+                        key_id = self.access_ids.get(key, "")
+                        return (scope, role, key_id, key_fingerprint(key))
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    def grant_for_fingerprint(self, fingerprint: str) -> tuple[str, str, str] | None:
+        if not fingerprint:
+            return None
+        with self._access_lock:
+            return self.access_fingerprints.get(fingerprint)
+
     def secret_keys(self) -> tuple[str, ...]:
-        return tuple(str(key) for key in self.access_grants if key)
+        with self._access_lock:
+            return tuple(str(key) for key in self._known_secret_keys if key)
 
     def begin_stream(self, kind: str = "job") -> str | None:
         """Reserve a stream slot and return a stream id, or None when full."""
@@ -674,8 +792,28 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
                 "kind": str(kind or "job"),
                 "started": now,
                 "reason": "",
+                "job_count": 0,
+                "item_count": 0,
             }
             return stream_id
+
+    def update_stream_counts(
+        self,
+        stream_id: str | None,
+        *,
+        job_count: int | None = None,
+        item_count: int | None = None,
+    ) -> None:
+        if stream_id is None:
+            return
+        with self.stream_lock:
+            active = self._stream_active.get(stream_id)
+            if active is None:
+                return
+            if job_count is not None:
+                active["job_count"] = max(0, int(job_count))
+            if item_count is not None:
+                active["item_count"] = max(0, int(item_count))
 
     def refuse_stream(self, reason: str, kind: str = "job") -> None:
         label = str(reason or "refused")[:60]
@@ -695,6 +833,8 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
                             "active": False,
                             "wait_seconds": round(max(0.0, now - float(active.get("started") or now)), 3),
                             "reason": str(reason or "closed")[:60],
+                            "job_count": int(active.get("job_count") or 0),
+                            "item_count": int(active.get("item_count") or 0),
                         }
                     )
             self.stream_count = max(0, self.stream_count - 1)
@@ -710,6 +850,8 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
                     "active": True,
                     "wait_seconds": round(max(0.0, now - float(item["started"])), 3),
                     "reason": "",
+                    "job_count": int(item.get("job_count") or 0),
+                    "item_count": int(item.get("item_count") or 0),
                 }
                 for item in self._stream_active.values()
             ]
@@ -867,6 +1009,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         cache: str = "no-store",
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        self._last_status = int(status)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -890,6 +1033,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, body, "application/json; charset=utf-8")
 
     def _send_error_json(self, status: int, message: str, code: str = "error", detail: str = "", data: Any = None) -> None:
+        self._last_error_code = str(code or "error")
         payload: dict[str, Any] = {"error": {"code": code, "message": message}}
         if detail:
             payload["error"]["detail"] = detail
@@ -1013,26 +1157,37 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     # ---- access scope ---------------------------------------------------
 
     _request_scope: str = ""
+    _request_role: str = ""
+    _request_key_id: str = ""
+    _request_key_fingerprint: str = ""
+    _request_is_owner: bool = False
+    _last_status: int = 0
+    _last_error_code: str = ""
+
+    def _apply_request_grant(self, grant: tuple[str, str, str, str]) -> None:
+        scope, role, key_id, fingerprint = grant
+        self._request_scope = scope
+        self._request_role = role
+        self._request_key_id = key_id
+        self._request_key_fingerprint = fingerprint
+        self._request_is_owner = bool(scope == SCOPE_FULL and role == ROLE_OWNER)
+
+    def _clear_request_grant(self) -> None:
+        self._request_scope = ""
+        self._request_role = ""
+        self._request_key_id = ""
+        self._request_key_fingerprint = ""
+        self._request_is_owner = False
 
     def _scope_for_key(self, candidate: Any) -> str | None:
-        if not isinstance(candidate, str) or not candidate:
-            return None
-        matched: str | None = None
-        encoded = candidate.encode("utf-8")
-        for key, scope in self.server.access_grants.items():
-            try:
-                if secrets.compare_digest(encoded, str(key).encode("utf-8")):
-                    if matched is None:
-                        matched = scope
-            except (TypeError, ValueError):
-                continue
-        return matched
+        grant = self.server.match_access_key(candidate)
+        return grant[0] if grant is not None else None
 
     def _key_matches(self, candidate: Any) -> bool:
         return self._scope_for_key(candidate) is not None
 
     def _is_full_scope(self) -> bool:
-        return self._request_scope == SCOPE_FULL
+        return self._request_is_owner
 
     def _can_scope(self, scope: str) -> bool:
         return scope_allows(self._request_scope, scope)
@@ -1050,15 +1205,45 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         )
 
     def _scoped_api_allowed(self, method: str, path: str) -> bool:
-        if path == "/api/health":
-            return method in ("GET", "HEAD")
         if method in ("GET", "HEAD"):
+            if path == "/api/health":
+                return True
             return any(pattern.fullmatch(path) for pattern in SCOPED_API_GET_PATTERNS)
+        if self._request_role != ROLE_OPERATOR:
+            return False
         if method == "POST":
             return any(pattern.fullmatch(path) for pattern in SCOPED_API_POST_PATTERNS)
         if method == "DELETE":
             return any(pattern.fullmatch(path) for pattern in SCOPED_API_DELETE_PATTERNS)
         return False
+
+    def _stream_access_reason(self) -> str:
+        """Return why an open stream must stop, or '' when its key is still valid."""
+        if self._request_is_owner and self._request_key_fingerprint == self.server.primary_key_fingerprint:
+            return ""
+        self.server.refresh_access()
+        grant = self.server.grant_for_fingerprint(self._request_key_fingerprint)
+        if grant is None:
+            return "key_revoked"
+        scope, role, _key_id = grant
+        if scope != self._request_scope or role != self._request_role:
+            return "key_changed"
+        return ""
+
+    def _record_scoped_audit(self, action: str, result: str, status: int = 0) -> None:
+        if self._request_role not in (ROLE_OPERATOR, ROLE_READ_ONLY):
+            return
+        try:
+            self.app.audit_log.record(
+                scope=self._request_scope,
+                role=self._request_role,
+                key_id=self._request_key_id,
+                action=action,
+                result=result,
+                status=status,
+            )
+        except Exception:
+            LOG.warning("MacRunner could not write the access audit log.")
 
     # ---- dispatch -------------------------------------------------------
 
@@ -1106,20 +1291,25 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel is not None else None
 
     def _has_access_key(self) -> bool:
-        return self._request_access_scope() is not None
+        return self._request_access_grant() is not None
+
+    def _request_access_grant(self) -> tuple[str, str, str, str] | None:
+        grant = self.server.match_access_key(self.headers.get(ACCESS_KEY_HEADER))
+        if grant is not None:
+            return grant
+        return self.server.match_access_key(self._cookie_key())
 
     def _request_access_scope(self) -> str | None:
-        scope = self._scope_for_key(self.headers.get(ACCESS_KEY_HEADER))
-        if scope is not None:
-            return scope
-        return self._scope_for_key(self._cookie_key())
+        grant = self._request_access_grant()
+        return grant[0] if grant is not None else None
 
     def _require_access_key(self) -> None:
-        scope = self._request_access_scope()
-        if scope is not None:
-            self._request_scope = scope
+        self.server.refresh_access()
+        grant = self._request_access_grant()
+        if grant is not None:
+            self._apply_request_grant(grant)
             return
-        self._request_scope = ""
+        self._clear_request_grant()
         LOG.warning("Blocked request without a valid MacRunner access key.")
         raise AppError(
             "MacRunner needs its access key. Open the full link printed in the MacRunner console.",
@@ -1142,15 +1332,17 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if path not in ("/", "/index.html") or ACCESS_KEY_PARAM not in query:
             return False
         candidate = query[ACCESS_KEY_PARAM][0]
-        scope = self._scope_for_key(candidate)
-        if scope is None:
+        self.server.refresh_access()
+        grant = self.server.match_access_key(candidate)
+        if grant is None:
+            self._clear_request_grant()
             LOG.warning("Rejected a request with a wrong MacRunner access key.")
             raise AppError(
                 "The MacRunner access key is not valid. Copy the full link from the MacRunner console.",
                 code="access_key_invalid",
                 status=403,
             )
-        self._request_scope = scope
+        self._apply_request_grant(grant)
         self._send_access_cookie(candidate)
         return True
 
@@ -1192,7 +1384,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        self._request_scope = ""
+        self._clear_request_grant()
+        self._last_status = 0
+        self._last_error_code = ""
         try:
             self._require_allowed_host()
             if method in ("GET", "HEAD") and self._bootstrap_access(path, query):
@@ -1209,6 +1403,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     )
                 self._handle_api(method, path, query)
             elif path == "/ws/vnc":
+                if not self._is_full_scope():
+                    raise AppError(
+                        "This access key is not allowed to use this resource.",
+                        code="access_denied",
+                        status=403,
+                    )
                 if method != "GET":
                     raise AppError("WebSocket connections require GET.", code="method_not_allowed", status=405)
                 self._handle_websocket()
@@ -1228,12 +1428,21 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception:
-            LOG.error("Unhandled request error for %s %s\n%s", method, self.path, traceback.format_exc())
+            LOG.error("Unhandled request error for %s %s\n%s", method, path, traceback.format_exc())
             try:
                 self._send_error_json(500, "An unexpected error happened inside MacRunner. Check the MacRunner console for details.", code="internal_error")
             except OSError:
                 pass
             self.close_connection = True
+        finally:
+            audit_path = path.startswith("/api/") or path == "/ws/vnc"
+            if audit_path and self._request_role in (ROLE_OPERATOR, ROLE_READ_ONLY):
+                if method not in ("GET", "HEAD") or self._last_status >= 400:
+                    if self._last_status and self._last_status < 400 and not self._last_error_code:
+                        result = "ok"
+                    else:
+                        result = self._last_error_code or f"http_{self._last_status or 500}"
+                    self._record_scoped_audit(f"{method} {path}", result, self._last_status)
 
     # ---- API ------------------------------------------------------------
 
@@ -1252,15 +1461,25 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                         "name": "MacRunner",
                         "version": __version__,
                         "scope": self._request_scope,
+                        "role": self._request_role,
+                        "read_only": self._request_role == ROLE_READ_ONLY,
                         "streams": self.server.stream_metrics(),
                     },
                 )
                 return
+            if path == "/api/audit":
+                try:
+                    limit = int(query.get("limit", [str(DEFAULT_AUDIT_LIMIT)])[0])
+                except (TypeError, ValueError):
+                    limit = DEFAULT_AUDIT_LIMIT
+                limit = max(1, min(limit, 1000))
+                self._send_json(200, {"ok": True, "entries": app.audit_log.list(limit)})
+                return
             if path == "/api/jobs/stream":
-                self._handle_job_stream(query)
+                self._handle_stream("job", query)
                 return
             if path == "/api/queue/stream":
-                self._handle_queue_stream(query)
+                self._handle_stream("queue", query)
                 return
             if path == "/api/overview":
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -2034,67 +2253,114 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if callable(release):
                 release(session_id)
 
-    def _handle_job_stream(self, query: dict[str, list[str]]) -> None:
+    def _handle_stream(self, kind: str, query: dict[str, list[str]]) -> None:
+        stream_kind = "queue" if kind == "queue" else "job"
+        noun = "Queue item" if stream_kind == "queue" else "Job"
+        plural_noun = "queue item" if stream_kind == "queue" else "job"
+        endpoint = "/api/queue/stream" if stream_kind == "queue" else "/api/jobs/stream"
         if self.command != "GET":
-            raise AppError("Job streams require GET.", code="method_not_allowed", status=405)
+            raise AppError(f"{noun} streams require GET.", code="method_not_allowed", status=405)
         self._require_same_origin()
         app = self.app
+        config, secrets = self._redaction_material()
         raw_all = (query.get("all") or [""])[0].strip().lower()
-        all_jobs = raw_all in ("1", "true", "yes")
+        all_selected = raw_all in ("1", "true", "yes")
         requested: list[str] = []
         for chunk in query.get("ids") or []:
             for part in str(chunk).split(","):
                 text = part.strip()
                 if text:
                     requested.append(text)
-        if all_jobs and requested:
-            raise AppError("Choose job ids or all, not both.", code="bad_request", status=400)
-        if not all_jobs and not requested:
-            raise AppError("Choose one or more job ids, or all.", code="bad_request", status=400)
+        if all_selected and requested:
+            raise AppError(f"Choose {plural_noun} ids or all, not both.", code="bad_request", status=400)
+        if not all_selected and not requested:
+            raise AppError(f"Choose one or more {plural_noun} ids, or all.", code="bad_request", status=400)
         if len(requested) > JOB_STREAM_MAX_IDS:
-            raise AppError("Too many job ids for one stream.", code="bad_request", status=400)
+            raise AppError(f"Too many {plural_noun} ids for one stream.", code="bad_request", status=400)
         ids: list[str] = []
         for value in requested:
             if not JOB_ID_RE.fullmatch(value):
-                raise AppError("Job ids must be 16 lowercase hex characters.", code="bad_request", status=400)
+                raise AppError(f"{noun} ids must be 16 lowercase hex characters.", code="bad_request", status=400)
             if value not in ids:
                 ids.append(value)
 
-        def resolve(job_id: str) -> dict[str, Any] | None:
-            job = app.install_jobs.status(job_id)
-            if job is None:
-                job = app.launch_jobs.status(job_id)
-            if job is not None and not self._can_record(job):
+        if stream_kind == "job":
+            def fetch_all() -> list[tuple[str, dict[str, Any]]]:
+                entries: list[tuple[str, dict[str, Any]]] = []
+                for job in app.install_jobs.list():
+                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
+                        entries.append((str(job["id"]), job))
+                for job in app.launch_jobs.list():
+                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
+                        entries.append((str(job["id"]), job))
+                return entries
+
+            def fetch_one(identifier: str) -> dict[str, Any] | None:
+                job = app.install_jobs.status(identifier)
+                if job is None:
+                    job = app.launch_jobs.status(identifier)
+                if job is not None and not self._can_record(job):
+                    return None
+                return job
+
+            def clean_record(raw: Any) -> dict[str, Any] | None:
+                clean = redact_job_json(raw, config=config, extra_secrets=secrets)
+                return clean if isinstance(clean, dict) else None
+
+            def is_active(current: list[tuple[str, dict[str, Any]]]) -> bool:
+                return any(str(record.get("status") or "") == "running" for _id, record in current)
+
+            missing_code = "job_not_found"
+            missing_message = "This job was not found. It may have expired."
+            too_many_message = "Too many job streams are open. Close a stream and try again."
+        else:
+            def snapshot_items() -> list[tuple[str, dict[str, Any]]]:
+                items = app.install_queue.snapshot().get("items") or []
+                return [
+                    (str(item["id"]), item)
+                    for item in items
+                    if isinstance(item, dict) and item.get("id") and self._can_record(item)
+                ]
+
+            fetch_all = snapshot_items
+
+            def fetch_one(identifier: str) -> dict[str, Any] | None:
+                for item_id, item in snapshot_items():
+                    if item_id == identifier:
+                        return item
                 return None
-            return job
 
-        if not all_jobs:
-            for job_id in ids:
-                if resolve(job_id) is None:
-                    raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+            def clean_record(raw: Any) -> dict[str, Any] | None:
+                clean = redact_queue_json({"item": raw}, config=config, extra_secrets=secrets)
+                item = clean.get("item") if isinstance(clean, dict) else None
+                return item if isinstance(item, dict) else None
+
+            def is_active(current: list[tuple[str, dict[str, Any]]]) -> bool:
+                return any(str(record.get("status") or "") in ("waiting", "running") for _id, record in current)
+
+            missing_code = "queue_item_not_found"
+            missing_message = "This queue item was not found. It may have been removed."
+            too_many_message = "Too many streams are open. Close a stream and try again."
+
+        if not all_selected:
+            for identifier in ids:
+                if fetch_one(identifier) is None:
+                    raise AppError(missing_message, code=missing_code, status=404)
 
         last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
         replay: list[dict[str, Any]] = []
         anchor: dict[str, Any] | None = None
         if last_event_id:
-            try:
-                replay, anchor = self.server.replay_stream_events(
-                    last_event_id,
-                    ids=ids,
-                    all_jobs=all_jobs,
-                    kind="job",
-                    grant_scope=self._request_scope,
-                )
-            except AppError:
-                raise
-        config, secrets = self._redaction_material()
-        stream_id = self.server.begin_stream("job")
-        if stream_id is None:
-            raise AppError(
-                "Too many job streams are open. Close a stream and try again.",
-                code="too_many_streams",
-                status=429,
+            replay, anchor = self.server.replay_stream_events(
+                last_event_id,
+                ids=ids,
+                all_jobs=all_selected,
+                kind=stream_kind,
+                grant_scope=self._request_scope,
             )
+        stream_id = self.server.begin_stream(stream_kind)
+        if stream_id is None:
+            raise AppError(too_many_message, code="too_many_streams", status=429)
         reason = "closed"
         try:
             try:
@@ -2103,6 +2369,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             try:
+                self._last_status = 200
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -2117,13 +2384,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 reason = "client_closed"
                 return
             try:
-                reason = self._stream_job_events(
-                    app,
+                reason = self._stream_events(
+                    stream_id,
+                    stream_kind,
                     ids,
-                    all_jobs,
-                    resolve,
-                    config,
-                    secrets,
+                    all_selected,
+                    fetch_all,
+                    fetch_one,
+                    clean_record,
+                    is_active,
                     replay=replay,
                     anchor=anchor,
                 )
@@ -2136,109 +2405,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         finally:
             self.server.end_stream(stream_id, reason)
             self.close_connection = True
-
-    def _handle_queue_stream(self, query: dict[str, list[str]]) -> None:
-        if self.command != "GET":
-            raise AppError("Queue streams require GET.", code="method_not_allowed", status=405)
-        self._require_same_origin()
-        app = self.app
-        raw_all = (query.get("all") or [""])[0].strip().lower()
-        all_items = raw_all in ("1", "true", "yes")
-        requested: list[str] = []
-        for chunk in query.get("ids") or []:
-            for part in str(chunk).split(","):
-                text = part.strip()
-                if text:
-                    requested.append(text)
-        if all_items and requested:
-            raise AppError("Choose queue item ids or all, not both.", code="bad_request", status=400)
-        if not all_items and not requested:
-            raise AppError("Choose one or more queue item ids, or all.", code="bad_request", status=400)
-        if len(requested) > JOB_STREAM_MAX_IDS:
-            raise AppError("Too many queue item ids for one stream.", code="bad_request", status=400)
-        ids: list[str] = []
-        for value in requested:
-            if not JOB_ID_RE.fullmatch(value):
-                raise AppError("Queue item ids must be 16 lowercase hex characters.", code="bad_request", status=400)
-            if value not in ids:
-                ids.append(value)
-
-        def snapshot_items() -> list[dict[str, Any]]:
-            items = app.install_queue.snapshot().get("items") or []
-            return [item for item in items if isinstance(item, dict) and self._can_record(item)]
-
-        if not all_items:
-            visible = {str(item.get("id") or "") for item in snapshot_items()}
-            for item_id in ids:
-                if item_id not in visible:
-                    raise AppError(
-                        "This queue item was not found. It may have been removed.",
-                        code="queue_item_not_found",
-                        status=404,
-                    )
-
-        last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
-        replay: list[dict[str, Any]] = []
-        anchor: dict[str, Any] | None = None
-        if last_event_id:
-            try:
-                replay, anchor = self.server.replay_stream_events(
-                    last_event_id,
-                    ids=ids,
-                    all_jobs=all_items,
-                    kind="queue",
-                    grant_scope=self._request_scope,
-                )
-            except AppError:
-                raise
-        config, secrets = self._redaction_material()
-        stream_id = self.server.begin_stream("queue")
-        if stream_id is None:
-            raise AppError(
-                "Too many streams are open. Close a stream and try again.",
-                code="too_many_streams",
-                status=429,
-            )
-        reason = "closed"
-        try:
-            try:
-                self.connection.settimeout(JOB_STREAM_WRITE_TIMEOUT_SECONDS)
-                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, JOB_STREAM_SEND_BUFFER_BYTES)
-            except OSError:
-                pass
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.close_connection = True
-                self.wfile.flush()
-            except OSError:
-                reason = "client_closed"
-                return
-            try:
-                reason = self._stream_queue_events(
-                    ids,
-                    all_items,
-                    snapshot_items,
-                    config,
-                    secrets,
-                    replay=replay,
-                    anchor=anchor,
-                )
-            except (TimeoutError, socket.timeout):
-                reason = "slow_reader"
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                reason = "client_closed"
-            except OSError:
-                reason = "client_closed"
-        finally:
-            self.server.end_stream(stream_id, reason)
-            self.close_connection = True
+            self._record_scoped_audit(f"GET {endpoint}", reason, 200)
 
     def _stream_client_gone(self) -> bool:
         try:
@@ -2249,18 +2416,22 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return True
 
-    def _stream_job_events(
+    def _stream_events(
         self,
-        app: AppContext,
+        stream_id: str,
+        kind: str,
         ids: list[str],
-        all_jobs: bool,
-        resolve: Callable[[str], dict[str, Any] | None],
-        config: dict[str, Any] | None,
-        secrets: tuple[str, ...],
+        all_selected: bool,
+        fetch_all: Callable[[], list[tuple[str, dict[str, Any]]]],
+        fetch_one: Callable[[str], dict[str, Any] | None],
+        clean_record: Callable[[Any], dict[str, Any] | None],
+        is_active: Callable[[list[tuple[str, dict[str, Any]]]], bool],
         *,
         replay: list[dict[str, Any]] | None = None,
         anchor: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> str:
+        event_name = "queue" if kind == "queue" else "job"
+
         def emit(event: str, data: Any) -> None:
             text = (
                 f"event: {event}\n"
@@ -2269,190 +2440,83 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             self.wfile.write(text.encode("utf-8"))
             self.wfile.flush()
 
-        def emit_job(event_id: str, encoded: str) -> None:
-            text = f"id: {event_id}\nevent: job\ndata: {encoded}\n\n"
+        def emit_record(event_id: str, encoded: str) -> None:
+            text = f"id: {event_id}\nevent: {event_name}\ndata: {encoded}\n\n"
             self.wfile.write(text.encode("utf-8"))
             self.wfile.flush()
 
-        sent: dict[str, str] = {}
-        started = time.monotonic()
-        last_write = started
         def clean_replay_data(raw_text: str) -> str:
             try:
                 parsed = json.loads(raw_text)
             except (TypeError, ValueError):
                 return ""
-            safe = redact_job_json(parsed, config=config, extra_secrets=secrets)
+            safe = clean_record(parsed)
             if not isinstance(safe, dict):
                 return ""
             return json.dumps(safe, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
+        sent: dict[str, str] = {}
+        started = time.monotonic()
+        last_write = started
+        if self._stream_client_gone():
+            return "client_closed"
+        access_reason = self._stream_access_reason()
+        if access_reason:
+            emit("closed", {"ok": True, "reason": access_reason})
+            return access_reason
         if isinstance(anchor, dict):
-            anchor_job = str(anchor.get("job_id") or "")
+            anchor_id = str(anchor.get("job_id") or "")
             anchor_data = clean_replay_data(str(anchor.get("data") or ""))
-            if anchor_job and anchor_data:
-                sent[anchor_job] = anchor_data
+            if anchor_id and anchor_data:
+                sent[anchor_id] = anchor_data
         for entry in replay or []:
-            replay_job = str(entry.get("job_id") or "")
+            replay_id = str(entry.get("job_id") or "")
             replay_data = clean_replay_data(str(entry.get("data") or ""))
-            replay_id = str(entry.get("id") or "")
-            if not replay_job or not replay_data or not replay_id:
+            replay_event_id = str(entry.get("id") or "")
+            if not replay_id or not replay_data or not replay_event_id:
                 continue
-            emit_job(replay_id, replay_data)
-            sent[replay_job] = replay_data
+            emit_record(replay_event_id, replay_data)
+            sent[replay_id] = replay_data
             last_write = time.monotonic()
         while True:
             if self._stream_client_gone():
                 return "client_closed"
+            access_reason = self._stream_access_reason()
+            if access_reason:
+                emit("closed", {"ok": True, "reason": access_reason})
+                return access_reason
             if self.server.stopping.is_set():
                 return "server_stopping"
-            current: list[tuple[str, dict[str, Any]]] = []
-            if all_jobs:
-                for job in app.install_jobs.list():
-                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
-                        current.append((str(job["id"]), job))
-                for job in app.launch_jobs.list():
-                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
-                        current.append((str(job["id"]), job))
+            if all_selected:
+                current = fetch_all()
             else:
-                for job_id in ids:
-                    job = resolve(job_id)
-                    if job is None:
-                        emit("missing", {"id": job_id})
+                current = []
+                for identifier in ids:
+                    record = fetch_one(identifier)
+                    if record is None:
+                        emit("missing", {"id": identifier})
                         return "missing"
-                    current.append((job_id, job))
-            for job_id, job in current:
-                safe = redact_job_json(job, config=config, extra_secrets=secrets)
+                    current.append((identifier, record))
+            if kind == "queue":
+                self.server.update_stream_counts(stream_id, job_count=0, item_count=len(current))
+            else:
+                self.server.update_stream_counts(stream_id, job_count=len(current), item_count=0)
+            for identifier, record in current:
+                safe = clean_record(record)
                 if not isinstance(safe, dict):
                     continue
                 encoded = json.dumps(
                     safe, sort_keys=True, ensure_ascii=False, separators=(",", ":")
                 )
-                if sent.get(job_id) == encoded:
+                if sent.get(identifier) == encoded:
                     continue
                 event_id = self.server.record_stream_event(
-                    job_id, encoded, kind="job", scope=record_scope(job)
+                    identifier, encoded, kind=kind, scope=record_scope(record)
                 )
-                emit_job(event_id, encoded)
-                sent[job_id] = encoded
+                emit_record(event_id, encoded)
+                sent[identifier] = encoded
                 last_write = time.monotonic()
-            running = any(
-                str(job.get("status") or "") == "running" for _job_id, job in current
-            )
-            if not running:
-                emit("end", {"ok": True})
-                return "done"
-            now = time.monotonic()
-            if now - started >= JOB_STREAM_MAX_SECONDS:
-                emit("closed", {"ok": True, "reason": "stream_limit"})
-                return "stream_limit"
-            if self.server.stopping.is_set():
-                return "server_stopping"
-            if now - last_write >= JOB_STREAM_HEARTBEAT_SECONDS:
-                self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
-                last_write = time.monotonic()
-            time.sleep(JOB_STREAM_POLL_SECONDS)
-            if self.server.stopping.is_set():
-                return "server_stopping"
-            if self._stream_client_gone():
-                return "client_closed"
-
-    def _stream_queue_events(
-        self,
-        ids: list[str],
-        all_items: bool,
-        snapshot_items: Callable[[], list[dict[str, Any]]],
-        config: dict[str, Any] | None,
-        secrets: tuple[str, ...],
-        *,
-        replay: list[dict[str, Any]] | None = None,
-        anchor: dict[str, Any] | None = None,
-    ) -> str:
-        def emit(event: str, data: Any) -> None:
-            text = (
-                f"event: {event}\n"
-                f"data: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            )
-            self.wfile.write(text.encode("utf-8"))
-            self.wfile.flush()
-
-        def emit_item(event_id: str, encoded: str) -> None:
-            text = f"id: {event_id}\nevent: queue\ndata: {encoded}\n\n"
-            self.wfile.write(text.encode("utf-8"))
-            self.wfile.flush()
-
-        def clean_item(raw: Any) -> dict[str, Any] | None:
-            clean = redact_queue_json(
-                {"item": raw}, config=config, extra_secrets=secrets
-            )
-            item = clean.get("item") if isinstance(clean, dict) else None
-            return item if isinstance(item, dict) else None
-
-        def clean_replay_data(raw_text: str) -> str:
-            try:
-                parsed = json.loads(raw_text)
-            except (TypeError, ValueError):
-                return ""
-            safe = clean_item(parsed)
-            if safe is None:
-                return ""
-            return json.dumps(safe, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-
-        sent: dict[str, str] = {}
-        started = time.monotonic()
-        last_write = started
-        if isinstance(anchor, dict):
-            anchor_item = str(anchor.get("job_id") or "")
-            anchor_data = clean_replay_data(str(anchor.get("data") or ""))
-            if anchor_item and anchor_data:
-                sent[anchor_item] = anchor_data
-        for entry in replay or []:
-            replay_item = str(entry.get("job_id") or "")
-            replay_data = clean_replay_data(str(entry.get("data") or ""))
-            replay_id = str(entry.get("id") or "")
-            if not replay_item or not replay_data or not replay_id:
-                continue
-            emit_item(replay_id, replay_data)
-            sent[replay_item] = replay_data
-            last_write = time.monotonic()
-        while True:
-            if self._stream_client_gone():
-                return "client_closed"
-            if self.server.stopping.is_set():
-                return "server_stopping"
-            visible = snapshot_items()
-            by_id = {str(item.get("id") or ""): item for item in visible}
-            if all_items:
-                current = [(item_id, item) for item_id, item in by_id.items() if item_id]
-            else:
-                current = []
-                for item_id in ids:
-                    item = by_id.get(item_id)
-                    if item is None:
-                        emit("missing", {"id": item_id})
-                        return "missing"
-                    current.append((item_id, item))
-            for item_id, item in current:
-                safe = clean_item(item)
-                if safe is None:
-                    continue
-                encoded = json.dumps(
-                    safe, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-                )
-                if sent.get(item_id) == encoded:
-                    continue
-                event_id = self.server.record_stream_event(
-                    item_id, encoded, kind="queue", scope=record_scope(item)
-                )
-                emit_item(event_id, encoded)
-                sent[item_id] = encoded
-                last_write = time.monotonic()
-            active = any(
-                str(item.get("status") or "") in ("waiting", "running")
-                for _item_id, item in current
-            )
-            if not active:
+            if not is_active(current):
                 emit("end", {"ok": True})
                 return "done"
             now = time.monotonic()

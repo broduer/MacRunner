@@ -18,7 +18,17 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
 from . import APP_NAME, __version__, jobwait, startup
-from .access import load_scoped_keys
+from .access import (
+    ROLE_OPERATOR,
+    KeyFileError,
+    add_scoped_key,
+    load_key_store,
+    load_scoped_keys,
+    public_key_entry,
+    revoke_scoped_key,
+    rotate_scoped_key,
+)
+from .audit import AuditLog, DEFAULT_AUDIT_LIMIT
 from .commands import COMMANDS
 from .complete import completion_script
 from .config import ConfigStore
@@ -4001,6 +4011,86 @@ def cmd_vm(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_access(args: argparse.Namespace) -> int:
+    data_dir = default_data_dir()
+    action = args.access_command
+    try:
+        if action == "list":
+            keys = [public_key_entry(entry) for entry in load_key_store(data_dir)]
+            if args.json:
+                print(json.dumps({"ok": True, "keys": keys}, indent=2))
+                return 0
+            if not keys:
+                print("No scoped keys.")
+                return 0
+            for entry in keys:
+                rotated = entry.get("rotated_at") or "-"
+                print(
+                    f"{entry['id']}  scope={entry['scope']}  role={entry['role']}  "
+                    f"created={entry.get('created_at') or '-'}  rotated={rotated}"
+                )
+            return 0
+        if action == "add":
+            entry = add_scoped_key(data_dir, scope=args.scope, role=args.role)
+            payload = public_key_entry(entry)
+            payload["key"] = entry["key"]
+            if args.json:
+                print(json.dumps({"ok": True, "key": payload}, indent=2))
+                return 0
+            print("Added scoped key.")
+            print(f"  ID: {entry['id']}")
+            print(f"  Scope: {entry['scope']}")
+            print(f"  Role: {entry['role']}")
+            print(f"  Key: {entry['key']}")
+            print("  Save this key now. MacRunner does not show it again.")
+            return 0
+        if action == "rotate":
+            entry = rotate_scoped_key(
+                data_dir, args.target, scope=args.scope, role=args.role
+            )
+            payload = public_key_entry(entry)
+            payload["key"] = entry["key"]
+            if args.json:
+                print(json.dumps({"ok": True, "key": payload}, indent=2))
+                return 0
+            print("Rotated scoped key. The old key stops working on new requests and open streams.")
+            print(f"  ID: {entry['id']}")
+            print(f"  Scope: {entry['scope']}")
+            print(f"  Role: {entry['role']}")
+            print(f"  Key: {entry['key']}")
+            print("  Save this key now. MacRunner does not show it again.")
+            return 0
+        if action == "revoke":
+            revoked = revoke_scoped_key(data_dir, args.target)
+            if args.json:
+                print(json.dumps({"ok": True, "revoked": revoked}, indent=2))
+                return 0
+            print(
+                f"Revoked scoped key {revoked['id']} (scope {revoked['scope']}, role {revoked['role']}). "
+                "New requests and open streams with this key stop."
+            )
+            return 0
+        if action == "audit":
+            entries = AuditLog(data_dir).list(args.limit)
+            if args.json:
+                print(json.dumps({"ok": True, "entries": entries}, indent=2))
+                return 0
+            if not entries:
+                print("No scoped actions in the audit log.")
+                return 0
+            for entry in entries:
+                print(
+                    f"{entry.get('time') or '-'}  scope={entry.get('scope') or '-'}  "
+                    f"role={entry.get('role') or '-'}  action={entry.get('action') or '-'}  "
+                    f"result={entry.get('result') or '-'}  status={entry.get('status') or 0}  "
+                    f"key={entry.get('key_id') or '-'}"
+                )
+            return 0
+    except KeyFileError as exc:
+        raise AppError(str(exc), code=exc.code) from None
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="macrunner",
@@ -4206,6 +4296,31 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_cancel.add_argument("--yes", "-y", action="store_true", help="Confirm canceling the running job")
     jobs_cancel.add_argument("--json", action="store_true", help="Print JSON")
     jobs_cancel.set_defaults(func=cmd_jobs)
+
+    access = sub.add_parser("access", help="Manage scoped access keys and view the scoped-action audit log")
+    access_sub = access.add_subparsers(dest="access_command", required=True)
+    access_list = access_sub.add_parser("list", help="List scoped key ids, scopes, and roles without showing key values")
+    access_list.add_argument("--json", action="store_true", help="Print the scoped keys as JSON")
+    access_list.set_defaults(func=cmd_access)
+    access_add = access_sub.add_parser("add", help="Add a scoped key; the new key value is shown once")
+    access_add.add_argument("--scope", required=True, help="Named scope for the new key")
+    access_add.add_argument("--role", choices=("operator", "read-only"), default=ROLE_OPERATOR, help="Key role (default: operator)")
+    access_add.add_argument("--json", action="store_true", help="Print the new key entry as JSON")
+    access_add.set_defaults(func=cmd_access)
+    access_rotate = access_sub.add_parser("rotate", help="Replace the key value for a key id or unique scope")
+    access_rotate.add_argument("target", help="Key id from `macrunner access list`, or a unique scope")
+    access_rotate.add_argument("--scope", default=None, help="Also change the scope of the rotated key")
+    access_rotate.add_argument("--role", choices=("operator", "read-only"), default=None, help="Also change the role of the rotated key")
+    access_rotate.add_argument("--json", action="store_true", help="Print the rotated key entry as JSON")
+    access_rotate.set_defaults(func=cmd_access)
+    access_revoke = access_sub.add_parser("revoke", help="Remove a key by key id or unique scope")
+    access_revoke.add_argument("target", help="Key id from `macrunner access list`, or a unique scope")
+    access_revoke.add_argument("--json", action="store_true", help="Print the revoked key metadata as JSON")
+    access_revoke.set_defaults(func=cmd_access)
+    access_audit = access_sub.add_parser("audit", help="Show the scoped-action audit log (newest first)")
+    access_audit.add_argument("--limit", type=int, default=DEFAULT_AUDIT_LIMIT, help="Number of recent entries to show")
+    access_audit.add_argument("--json", action="store_true", help="Print the audit entries as JSON")
+    access_audit.set_defaults(func=cmd_access)
 
     completion = sub.add_parser("completion", help="Print a bash, zsh, or PowerShell completion script")
     completion.add_argument("shell", choices=("bash", "zsh", "powershell"), help="Shell to print the completion script for")

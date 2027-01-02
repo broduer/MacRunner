@@ -27,6 +27,7 @@ COMMANDS = (
     "cleanup",
     "queue",
     "jobs",
+    "access",
     "completion",
     "logs",
     "version",
@@ -35,6 +36,7 @@ COMMANDS = (
 SUBCOMMANDS = {
     "completion": ("bash", "zsh", "powershell"),
     "jobs": ("list", "show", "wait", "clear", "retry", "cancel"),
+    "access": ("list", "add", "rotate", "revoke", "audit"),
     "queue": ("list", "add", "wait", "retry", "cancel", "remove", "prune", "pause", "move"),
     "runtime": ("test", "status", "ssh-key"),
     "vm": (

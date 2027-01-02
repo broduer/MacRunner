@@ -91,6 +91,9 @@ const CATEGORY_LABELS = {
 
 const state = {
   route: "overview",
+  access: null,
+  scopedView: false,
+  scopedWorkspace: { apps: [], installJobs: [], launchJobs: [], loaded: false, loading: false, error: "" },
   overview: null,
   settings: null,
   doctor: null,
@@ -861,9 +864,23 @@ function updateSidebar() {
 
 function updateNav() {
   document.querySelectorAll("[data-route-link]").forEach((link) => {
+    if (state.scopedView) link.hidden = link.dataset.routeLink !== "workspace";
+    else link.hidden = link.dataset.routeLink === "workspace";
     if (link.dataset.routeLink === state.route) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
+}
+
+function updateScopedChrome() {
+  document.body.classList.toggle("scoped-access", state.scopedView);
+  const mini = document.getElementById("runtime-mini");
+  if (mini) mini.hidden = Boolean(state.scopedView);
+  const brand = document.querySelector(".brand");
+  if (brand) brand.setAttribute("href", state.scopedView ? "#/workspace" : "#/overview");
+  const version = document.getElementById("sidebar-version");
+  if (version && state.scopedView) {
+    version.textContent = `Scope: ${state.access?.scope || ""} · ${state.access?.role || "scoped"}`;
+  }
 }
 
 /* ---------- Runtime summary ---------- */
@@ -1901,6 +1918,7 @@ chmod 600 ~/.ssh/authorized_keys</pre></li>
 /* ---------- Page rendering and live sync ---------- */
 
 function parseRoute() {
+  if (state.scopedView) return "workspace";
   const raw = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0].trim().toLowerCase();
   return ROUTES.includes(raw) ? raw : "overview";
 }
@@ -1921,6 +1939,18 @@ function bootErrorHtml() {
 
 function renderRoute({ preserveFocus = false } = {}) {
   updateNav();
+  if (state.scopedView) {
+    const scopedPage = document.getElementById("page");
+    if (!scopedPage) return;
+    updateScopedChrome();
+    scopedPage.innerHTML = scopedWorkspaceHtml();
+    bindAppIcons(scopedPage);
+    if (!preserveFocus) {
+      const main = document.getElementById("main");
+      if (main) main.scrollTop = 0;
+    }
+    return;
+  }
   updateSidebar();
   const page = document.getElementById("page");
   if (!page) return;
@@ -2260,6 +2290,10 @@ async function handleDocumentClick(event) {
   const action = actionEl.dataset.action;
   const appId = actionEl.dataset.appId;
   const backupId = actionEl.dataset.backupId;
+  if (state.scopedView) {
+    await handleScopedAction(action, actionEl);
+    return;
+  }
   if (clipboard.handleAction(action, actionEl)) return;
   switch (action) {
     case "install":
@@ -2619,10 +2653,10 @@ function bindGlobalEvents() {
   document.addEventListener("change", handleDocumentChange);
   document.addEventListener("submit", handleDocumentSubmit);
   document.addEventListener("keydown", handleDocumentKeydown);
-  window.addEventListener("dragenter", handleDragEnter);
-  window.addEventListener("dragover", handleDragOver);
-  window.addEventListener("dragleave", handleDragLeave);
-  window.addEventListener("drop", handleDrop);
+  window.addEventListener("dragenter", (event) => { if (!state.scopedView) handleDragEnter(event); });
+  window.addEventListener("dragover", (event) => { if (!state.scopedView) handleDragOver(event); });
+  window.addEventListener("dragleave", (event) => { if (!state.scopedView) handleDragLeave(event); });
+  window.addEventListener("drop", (event) => { if (!state.scopedView) handleDrop(event); });
   window.addEventListener("hashchange", handleHashChange);
   window.addEventListener("beforeunload", (event) => {
     if (state.install.running) {
@@ -2640,6 +2674,17 @@ function bindGlobalEvents() {
 
 function handleHashChange() {
   const next = parseRoute();
+  if (state.scopedView) {
+    if (state.modal) closeModal();
+    state.route = "workspace";
+    if (window.location.hash !== "#/workspace") {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#/workspace`);
+    }
+    renderRoute();
+    window.scrollTo({ top: 0, behavior: "auto" });
+    void loadScopedWorkspace({ silent: true });
+    return;
+  }
   if (state.modal) closeModal();
   if (state.route === "overview" && next !== "overview" && state.vnc.status !== "idle") {
     cleanupVNC();
@@ -2658,9 +2703,250 @@ function handleHashChange() {
   if (state.route === "runtime") loadVmLogs();
 }
 
+/* ---------- Scoped workspace ---------- */
+
+function scopedCanWrite() {
+  return state.access?.role === "operator";
+}
+
+function scopedJobTitle(kind, job) {
+  if (kind === "install") return String(job.app?.name || job.name || "Install job");
+  return String(job.result?.app?.name || job.app_id || "Launch job");
+}
+
+function scopedJobError(job) {
+  const error = job.error;
+  const message = typeof error === "string" ? error : error?.message || "";
+  return String(message || job.message || "");
+}
+
+function scopedStatusLabel(kind, status) {
+  if (status === "done") return kind === "install" ? "Installed" : "Launched";
+  return { running: "Running", error: "Failed", canceled: "Canceled" }[status] || titleCase(status);
+}
+
+function scopedJobListHtml(kind, jobs) {
+  const canWrite = scopedCanWrite();
+  if (!jobs.length) return `<p class="job-history-empty">No ${kind} jobs in this scope.</p>`;
+  return `<ul class="backup-list job-history-list">${jobs.map((job) => {
+    const id = String(job.id || "");
+    const status = String(job.status || "");
+    const title = scopedJobTitle(kind, job);
+    const detail = [fmtDateTime(job.finished_at || job.started_at), scopedJobError(job)].filter(Boolean).join(" · ");
+    const cancelBusy = isBusy(`scoped-job:${kind}:${id}:cancel`);
+    const retryBusy = isBusy(`scoped-job:${kind}:${id}:retry`);
+    let actions = "";
+    if (canWrite && status === "running") {
+      actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="scoped-${kind}-cancel" data-job-id="${esc(id)}" ${cancelBusy ? "disabled" : ""}>${cancelBusy ? `<span class="spinner"></span>Canceling…` : `${icon("x")}Cancel`}</button>`;
+    }
+    if (canWrite && (status === "error" || (kind === "launch" && status === "canceled"))) {
+      actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="scoped-${kind}-retry" data-job-id="${esc(id)}" ${retryBusy ? "disabled" : ""}>${retryBusy ? `<span class="spinner"></span>Retrying…` : `${icon("refresh")}Retry`}</button>`;
+    }
+    return `
+      <li class="backup-row job-history-row" data-job-id="${esc(id)}" data-job-kind="${kind}" data-job-status="${esc(status)}">
+        <div class="backup-main job-history-main">
+          <strong>${esc(title)}</strong>
+          <span>${esc(detail)}</span>
+        </div>
+        <span class="status-pill job-history-status ${status === "done" ? "is-ok" : status === "running" ? "is-live" : status === "error" ? "is-warn" : "is-off"}">${esc(scopedStatusLabel(kind, status))}</span>
+        ${actions ? `<div class="backup-actions">${actions}</div>` : ""}
+      </li>`;
+  }).join("")}</ul>`;
+}
+
+function scopedWorkspaceHtml() {
+  const access = state.access || {};
+  const workspace = state.scopedWorkspace;
+  const queue = state.installQueue || { items: [] };
+  const canWrite = scopedCanWrite();
+  const apps = workspace.apps || [];
+  const items = queue.items || [];
+  const waitingItems = items.filter((item) => (item.status || "waiting") === "waiting");
+  const errorNote = workspace.error ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(workspace.error)}</span></div>` : "";
+  const loadingNote = workspace.loading && !workspace.loaded ? `<p class="job-history-empty"><span class="spinner"></span>Loading your scope…</p>` : "";
+  const roleLabel = access.role === "read-only" ? "Read-only workspace" : "Operator workspace";
+  const note = access.readOnly
+    ? `<p class="hint">Read-only key: launch, install, cancel, retry, move, and remove actions are hidden.</p>`
+    : "";
+  const appsHtml = apps.length
+    ? `<div class="app-grid" data-scoped-apps>${apps.map((app) => {
+        const launchBusy = isBusy(`scoped-launch:${app.id}`);
+        const queueBusy = isBusy(`scoped-queue:${app.id}`);
+        const actions = canWrite
+          ? `<button class="btn btn-primary btn-sm" type="button" data-action="scoped-launch" data-app-id="${esc(app.id)}" ${launchBusy ? "disabled" : ""}>${launchBusy ? `<span class="spinner"></span>Launching…` : `${icon("play")}Launch`}</button>
+             <button class="btn btn-ghost btn-sm" type="button" data-action="scoped-queue" data-app-id="${esc(app.id)}" ${queueBusy ? "disabled" : ""}>${queueBusy ? `<span class="spinner"></span>Adding…` : `${icon("install")}Queue install`}</button>`
+          : "";
+        return `
+          <article class="app-card" data-scoped-app-id="${esc(app.id)}">
+            <div class="app-card-top">
+              <span class="app-open">${appIcon(app)}</span>
+              <div class="app-card-title"><strong>${esc(app.name || "App")}</strong><div class="app-sub">${app.version ? `v${esc(app.version)}` : "Version not declared"}</div></div>
+            </div>
+            <div class="app-tags">${appMetaTags(app)}</div>
+            ${actions ? `<div class="app-actions">${actions}</div>` : ""}
+          </article>`;
+      }).join("")}</div>`
+    : `<p class="job-history-empty">No apps are in this scope.</p>`;
+  const queueHtml = items.length
+    ? `<ol class="backup-list queue-list">${items.map((item, index) => {
+        const id = String(item.id || "");
+        const status = String(item.status || "waiting");
+        const name = item.app_name || "App";
+        const waitingIndex = status === "waiting" ? waitingItems.findIndex((entry) => entry.id === id) : -1;
+        const busyKey = (verb) => `scoped-queue:${verb}:${id}`;
+        const moveButtons = canWrite && status === "waiting"
+          ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="scoped-queue-move" data-item-id="${esc(id)}" data-direction="up" aria-label="Move ${esc(name)} up" ${waitingIndex <= 0 || isBusy(busyKey("up")) ? "disabled" : ""}>${icon("chevron", "queue-move-up")}</button>
+             <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="scoped-queue-move" data-item-id="${esc(id)}" data-direction="down" aria-label="Move ${esc(name)} down" ${waitingIndex < 0 || waitingIndex >= waitingItems.length - 1 || isBusy(busyKey("down")) ? "disabled" : ""}>${icon("chevron", "queue-move-down")}</button>`
+          : "";
+        const cancelButton = canWrite && status === "running"
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-action="scoped-queue-cancel" data-item-id="${esc(id)}" ${isBusy(busyKey("cancel")) ? "disabled" : ""}>${icon("x")}Cancel</button>` : "";
+        const retryButton = canWrite && (status === "failed" || status === "canceled")
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-action="scoped-queue-retry" data-item-id="${esc(id)}" ${isBusy(busyKey("retry")) ? "disabled" : ""}>${icon("refresh")}Retry</button>` : "";
+        const removeButton = canWrite && status !== "running"
+          ? `<button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="scoped-queue-remove" data-item-id="${esc(id)}" aria-label="Remove ${esc(name)} from the queue" ${isBusy(busyKey("remove")) ? "disabled" : ""}>${icon("x")}</button>` : "";
+        return `
+          <li class="backup-row queue-row is-${esc(status)}" data-queue-id="${esc(id)}" data-queue-status="${esc(status)}">
+            <span class="queue-order" aria-hidden="true">${index + 1}</span>
+            <div class="backup-main queue-main"><strong>${esc(name)}<span class="queue-status is-${esc(status)}">${esc(queueStatusLabel(status))}</span></strong><span class="queue-reason">${esc(item.reason || "")}</span></div>
+            <div class="backup-actions">${moveButtons}${cancelButton}${retryButton}${removeButton}</div>
+          </li>`;
+      }).join("")}</ol>`
+    : `<div class="backup-empty">${icon("install")}<div><strong>No queue items in this scope.</strong><span>Operators can queue an app from the list above.</span></div></div>`;
+  const pauseNote = queue.paused ? `<div class="queue-paused-note" role="status">${icon("pause")}<span>The queue is paused. Running installs finish, but no new app starts until a full-access owner resumes it.</span></div>` : "";
+  return `
+    <section class="scoped-workspace" data-scoped-workspace data-scoped-role="${esc(access.role || "")}" data-scoped-scope="${esc(access.scope || "")}">
+      <section class="page-head compact">
+        <div>
+          <p class="eyebrow">Scoped access · ${esc(access.scope || "")}</p>
+          <h1>${esc(roleLabel)}</h1>
+          <p class="lede">${canWrite ? "Launch apps and manage installs and jobs for your scope." : "View apps, queue items, and jobs for your scope."}</p>
+        </div>
+        <div class="page-head-actions">
+          <span class="status-pill ${access.readOnly ? "is-warn" : "is-ok"}">${esc(access.role || "scoped")}</span>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="scoped-refresh" ${workspace.loading ? "disabled" : ""}>${icon("refresh")}Refresh</button>
+        </div>
+      </section>
+      ${note}
+      ${errorNote}
+      ${loadingNote}
+      <section class="form-card backup-card"><div class="backup-card-head"><div><h2>Apps in your scope</h2><p>Apps shared with this scope. Admin settings and machine panels are hidden for scoped keys.</p></div></div>${appsHtml}</section>
+      <section class="form-card backup-card"><div class="backup-card-head"><div><h2>Mac install queue</h2><p>Queue items in your scope.${canWrite ? " Move waiting items, cancel a running install, retry a failed item, or remove a waiting item." : " Actions are hidden for read-only keys."}</p></div></div>${pauseNote}${queueHtml}</section>
+      <section class="form-card backup-card"><div class="backup-card-head"><div><h2>Install jobs</h2><p>Install jobs in your scope.${canWrite ? " Cancel a running job or retry a failed job." : " Actions are hidden for read-only keys."}</p></div></div>${scopedJobListHtml("install", workspace.installJobs || [])}</section>
+      <section class="form-card backup-card"><div class="backup-card-head"><div><h2>Launch jobs</h2><p>Launch jobs in your scope.${canWrite ? " Cancel a running launch or retry a failed launch." : " Actions are hidden for read-only keys."}</p></div></div>${scopedJobListHtml("launch", workspace.launchJobs || [])}</section>
+    </section>`;
+}
+
+function renderScopedWorkspace() {
+  if (!state.scopedView) return;
+  const page = document.getElementById("page");
+  if (!page) return;
+  page.innerHTML = scopedWorkspaceHtml();
+  bindAppIcons(page);
+}
+
+let scopedLoadSeq = 0;
+
+async function loadScopedWorkspace({ silent = false } = {}) {
+  const seq = ++scopedLoadSeq;
+  state.scopedWorkspace.loading = true;
+  if (!state.scopedWorkspace.loaded) renderScopedWorkspace();
+  try {
+    const [appsData, installData, launchData, queueData] = await Promise.all([
+      api("/api/apps"),
+      api("/api/install/jobs"),
+      api("/api/launch/jobs"),
+      api("/api/install/queue"),
+    ]);
+    if (seq !== scopedLoadSeq) return;
+    state.scopedWorkspace.apps = Array.isArray(appsData?.apps) ? appsData.apps : [];
+    state.scopedWorkspace.installJobs = Array.isArray(installData?.jobs) ? installData.jobs : [];
+    state.scopedWorkspace.launchJobs = Array.isArray(launchData?.jobs) ? launchData.jobs : [];
+    if (!applyQueueSnapshot(queueData)) {
+      state.installQueue.items = [];
+      state.installQueue.active = false;
+      state.installQueue.paused = false;
+    }
+    state.scopedWorkspace.loaded = true;
+    state.scopedWorkspace.error = "";
+  } catch (error) {
+    if (seq !== scopedLoadSeq) return;
+    state.scopedWorkspace.error = error.message || "Could not load the scoped workspace.";
+    if (!silent) showError(error, "Could not load the scoped workspace.");
+  } finally {
+    if (seq === scopedLoadSeq) {
+      state.scopedWorkspace.loading = false;
+      renderScopedWorkspace();
+    }
+  }
+}
+
+async function runScopedAction(busyKey, task, okMessage, fallback) {
+  if (!scopedCanWrite() || isBusy(busyKey)) return;
+  setBusy(busyKey, true);
+  renderScopedWorkspace();
+  try {
+    const result = await task();
+    if (result && result.canceled === false && result.message) toast(result.message, "warn", 4000);
+    else if (okMessage) toast(okMessage, "success", 3000);
+  } catch (error) {
+    showError(error, fallback);
+  } finally {
+    setBusy(busyKey, false);
+    await loadScopedWorkspace({ silent: true });
+  }
+}
+
+async function handleScopedAction(action, target) {
+  if (!action.startsWith("scoped-")) return;
+  if (action === "scoped-refresh") {
+    await loadScopedWorkspace();
+    return;
+  }
+  if (!scopedCanWrite()) return;
+  const appId = target.dataset.appId || "";
+  const itemId = target.dataset.itemId || "";
+  const jobId = target.dataset.jobId || "";
+  if (action === "scoped-launch" && appId) {
+    await runScopedAction(`scoped-launch:${appId}`, () => api(`/api/apps/${encodeURIComponent(appId)}/launch`, { method: "POST", json: { background: true } }), "Launch started.", "The app could not be launched.");
+  } else if (action === "scoped-queue" && appId) {
+    await runScopedAction(`scoped-queue:${appId}`, () => api("/api/install/queue", { method: "POST", json: { app_id: appId } }), "Added the app to the install queue.", "The app could not be added to the install queue.");
+  } else if (action === "scoped-queue-cancel" && itemId) {
+    await runScopedAction(`scoped-queue:cancel:${itemId}`, () => api(`/api/install/queue/${encodeURIComponent(itemId)}/cancel`, { method: "POST", json: {} }), "Cancel requested.", "The queue item could not be canceled.");
+  } else if (action === "scoped-queue-retry" && itemId) {
+    await runScopedAction(`scoped-queue:retry:${itemId}`, () => api(`/api/install/queue/${encodeURIComponent(itemId)}/retry`, { method: "POST", json: {} }), "The queue item was retried.", "The queue item could not be retried.");
+  } else if (action === "scoped-queue-move" && itemId) {
+    const direction = target.dataset.direction || "up";
+    await runScopedAction(`scoped-queue:${direction}:${itemId}`, () => api(`/api/install/queue/${encodeURIComponent(itemId)}/move`, { method: "POST", json: { direction } }), `Moved the queue item ${direction}.`, "The queue item could not be moved.");
+  } else if (action === "scoped-queue-remove" && itemId) {
+    await runScopedAction(`scoped-queue:remove:${itemId}`, () => api(`/api/install/queue/${encodeURIComponent(itemId)}`, { method: "DELETE" }), "Removed the queue item.", "The queue item could not be removed.");
+  } else if ((action === "scoped-install-cancel" || action === "scoped-install-retry" || action === "scoped-launch-cancel" || action === "scoped-launch-retry") && jobId) {
+    const kind = action.includes("install") ? "install" : "launch";
+    const verb = action.endsWith("cancel") ? "cancel" : "retry";
+    const base = kind === "install" ? "/api/install/jobs" : "/api/launch/jobs";
+    await runScopedAction(`scoped-job:${kind}:${jobId}:${verb}`, () => api(`${base}/${encodeURIComponent(jobId)}/${verb}`, { method: "POST", json: {} }), verb === "cancel" ? "Cancel requested." : "The job was retried.", verb === "cancel" ? "The job could not be canceled." : "The job could not be retried.");
+  }
+}
+
+async function bootScoped() {
+  state.scopedView = true;
+  state.route = "workspace";
+  state.loading = false;
+  if (window.location.hash !== "#/workspace") {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#/workspace`);
+  }
+  updateNav();
+  updateScopedChrome();
+  renderRoute();
+  await loadScopedWorkspace();
+  window.setInterval(() => {
+    if (!document.hidden) void loadScopedWorkspace({ silent: true });
+  }, 3000);
+}
+
 /* ---------- Polling and boot ---------- */
 
 async function pollQueue() {
+  if (state.scopedView) return;
   if (document.hidden) return;
   await syncServerInstallJobs();
   if (state.route === "runtime" || state.route === "library" || state.installQueue.active) {
@@ -2674,6 +2960,10 @@ async function pollQueue() {
 let pollInFlight = false;
 
 async function poll() {
+  if (state.scopedView) {
+    void loadScopedWorkspace({ silent: true });
+    return;
+  }
   if (document.hidden || pollInFlight) return;
   pollInFlight = true;
   try {
@@ -2701,6 +2991,34 @@ async function boot() {
   updateNav();
   renderRoute();
   bindGlobalEvents();
+  let health = null;
+  try {
+    health = await api("/api/health");
+  } catch (error) {
+    state.bootError = error.message || "The local MacRunner server did not answer.";
+    state.loading = false;
+    renderRoute();
+    return;
+  }
+  const healthScope = typeof health?.scope === "string" ? health.scope : "*";
+  const healthRole = typeof health?.role === "string" && health.role
+    ? health.role
+    : (healthScope === "*" ? "owner" : "operator");
+  const owner = healthRole === "owner" && healthScope === "*";
+  state.access = {
+    scope: healthScope,
+    role: healthRole,
+    readOnly: Boolean(health?.read_only) || healthRole === "read-only",
+    owner,
+  };
+  if (!owner) {
+    await bootScoped();
+    return;
+  }
+  state.scopedView = false;
+  if (window.location.hash === "#/workspace") {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#/overview`);
+  }
   await Promise.all([refreshSettings(), refreshOverview({ refresh: true })]);
   await loadVmSetup({ silent: true });
   state.loading = false;
