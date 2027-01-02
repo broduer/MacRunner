@@ -77,6 +77,7 @@ class SupportRedactionTests(unittest.TestCase):
             "access_token=SECRET-LEAK-2 refresh_token=SECRET-LEAK-3 client_secret=SECRET-LEAK-4\n"
             "C:/Users/Alice/Secret.dmg and C:\\Users\\Alice\\My Folder\\Secret.dmg\n"
             "and /tmp/My Folder/Secret.dmg, done\n"
+            "Remote /Applications/MacRunner and ~/.ssh/authorized_keys stay visible\n"
             "https://example.test/api/route stays visible\n"
         )
         cleaned = redact_job_text(source)
@@ -96,6 +97,7 @@ class SupportRedactionTests(unittest.TestCase):
         self.assertIn("refresh_token=***", cleaned)
         self.assertIn("client_secret=***", cleaned)
         self.assertIn("[local path]", cleaned)
+        self.assertIn("Remote /Applications/MacRunner and ~/.ssh/authorized_keys stay visible", cleaned)
         self.assertIn("https://example.test/api/route stays visible", cleaned)
 
     def test_redact_job_value_masks_prefixed_and_camel_case_secret_keys(self):

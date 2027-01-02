@@ -776,6 +776,94 @@ class InstallQueueTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in finished["items"]], ["done", "done"])
         self.assertEqual(self.host.calls, ["bbbbbbbbbbbb", "aaaaaaaaaaaa"])
 
+    def test_queue_steps_follow_progress_and_reset_on_retry(self):
+        queue = self._manager()
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        item = queue.add("aaaaaaaaaaaa")
+        self.assertTrue(reached.wait(5))
+        wait_until(
+            lambda: next(entry for entry in queue.items() if entry["id"] == item["id"])["status"] == "running",
+            label="queue item running with steps",
+        )
+        running = next(entry for entry in queue.snapshot()["items"] if entry["id"] == item["id"])
+        self.assertEqual(running["steps"][0], "Starting the install…")
+        self.assertTrue(any("Copying App One to the Mac… 50%" in step for step in running["steps"]))
+        gate.set()
+        finished = queue.wait(10)
+        final = next(entry for entry in finished["items"] if entry["id"] == item["id"])
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["steps"], running["steps"])
+
+        reloaded = self._manager()
+        saved = next(entry for entry in reloaded.snapshot()["items"] if entry["id"] == item["id"])
+        self.assertEqual(saved["steps"], final["steps"])
+
+        self.preflight.fail_reasons["bbbbbbbbbbbb"] = "SSH login failed."
+        failed = queue.add("bbbbbbbbbbbb")
+        failed_done = queue.wait(10)
+        failed_item = next(entry for entry in failed_done["items"] if entry["id"] == failed["id"])
+        self.assertEqual(failed_item["status"], "failed")
+        self.assertTrue(failed_item["steps"])
+        self.preflight.fail_reasons.clear()
+        queue.set_paused(True)
+        retried = queue.retry(failed["id"])
+        self.assertEqual(retried["steps"], [])
+        self.assertEqual(retried["status"], "waiting")
+
+    def test_queue_refuses_unknown_apps_and_skips_items_removed_from_library(self):
+        queue = self._manager()
+        with self.assertRaises(AppError) as caught:
+            queue.add("000000000000")
+        self.assertEqual(caught.exception.code, "app_not_found")
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(queue.snapshot()["items"], [])
+
+        self.preflight.fail_reasons["aaaaaaaaaaaa"] = "SSH login failed."
+        failed = queue.add("aaaaaaaaaaaa")
+        finished = queue.wait(10)
+        self.assertEqual(finished["items"][0]["status"], "failed")
+        self.library.records.pop("aaaaaaaaaaaa")
+        with self.assertRaises(AppError) as caught:
+            queue.retry(failed["id"])
+        self.assertEqual(caught.exception.code, "app_not_found")
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(queue.snapshot()["items"][0]["status"], "failed")
+
+        (self.data_dir / "install_queue.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "paused": False,
+                    "items": [
+                        {
+                            "id": "1111111111111111",
+                            "app_id": "999999999999",
+                            "app_name": "Ghost App",
+                            "bundle_name": "Ghost.app",
+                            "status": "waiting",
+                            "reason": "Waiting to start.",
+                            "steps": ["Starting the install…"],
+                            "created_at": "2026-12-30T00:00:00Z",
+                            "started_at": "",
+                            "finished_at": "",
+                            "updated_at": "2026-12-30T00:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        tampered = self._manager()
+        tampered.start()
+        finished = tampered.wait(10)
+        self.assertEqual(finished["items"][0]["status"], "failed")
+        self.assertEqual(finished["items"][0]["reason"], "The app is no longer in the library.")
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.runtime.get_host_calls, 0)
+
     def test_snapshot_survives_corrupt_queue_file(self):
         (self.data_dir / "install_queue.json").write_text("{not json", encoding="utf-8")
         queue = self._manager()
@@ -865,14 +953,26 @@ class CliQueueTests(unittest.TestCase):
         self.assertTrue(parser.parse_args(["queue", "pause", "--resume"]).off)
         move_args = parser.parse_args(["queue", "move", "0123456789abcdef", "down"])
         self.assertEqual((move_args.queue_command, move_args.item, move_args.direction), ("move", "0123456789abcdef", "down"))
+        wait_args = parser.parse_args(["queue", "wait", "0123456789abcdef", "--timeout", "2.5", "--json"])
+        self.assertEqual(
+            (wait_args.queue_command, wait_args.item, wait_args.timeout, wait_args.json),
+            ("wait", "0123456789abcdef", 2.5, True),
+        )
+        self.assertEqual(wait_args.func, cli.cmd_queue)
         self.assertEqual(parser.parse_args(["queue", "list"]).func, cli.cmd_queue)
         help_out = io.StringIO()
         with redirect_stdout(help_out), self.assertRaises(SystemExit) as caught:
             parser.parse_args(["queue", "--help"])
         self.assertEqual(caught.exception.code, 0)
         help_text = help_out.getvalue()
-        for marker in ("list", "add", "retry", "cancel", "remove", "prune", "pause", "move", "--off"):
+        for marker in ("list", "add", "retry", "cancel", "remove", "prune", "pause", "move", "wait", "--off"):
             self.assertIn(marker, help_text)
+        wait_help = io.StringIO()
+        with redirect_stdout(wait_help), self.assertRaises(SystemExit) as caught:
+            cli.build_parser().parse_args(["queue", "wait", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        for marker in ("Queue item id", "--timeout", "Stop waiting", "--json"):
+            self.assertIn(marker, wait_help.getvalue())
         pause_help = io.StringIO()
         with redirect_stdout(pause_help), self.assertRaises(SystemExit) as caught:
             cli.build_parser().parse_args(["queue", "pause", "--help"])
@@ -1065,6 +1165,281 @@ class CliQueueTests(unittest.TestCase):
         code, out = self._run(["queue", "remove", "0000000000000000", "--yes", "--json"])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["error"]["code"], "queue_item_not_found")
+
+    def test_cli_queue_add_unknown_app_is_rejected_without_starting_install(self):
+        code, out = self._run(["queue", "add", "App That Does Not Exist", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["error"]["code"], "app_not_found")
+        self.assertEqual(self.queue.snapshot()["items"], [])
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.preflight.calls, [])
+
+    def test_cli_queue_wait_follows_queued_item_through_server(self):
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["aaaaaaaaaaaa"] = gate
+        self.host.reached["aaaaaaaaaaaa"] = reached
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        first_id = payload["item"]["id"]
+        self.assertTrue(reached.wait(5))
+        payload = json.loads(self._run(["queue", "add", "App Two", "--json"])[1])
+        second_id = payload["item"]["id"]
+        self.assertEqual(payload["item"]["status"], "waiting")
+        result: dict[str, object] = {}
+
+        def run_wait() -> None:
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["queue", "wait", second_id, "--json"])
+            result.update(code=code, out=out.getvalue(), err=err.getvalue())
+
+        worker = threading.Thread(target=run_wait)
+        worker.start()
+        time.sleep(0.1)
+        self.assertTrue(worker.is_alive())
+        gate.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result.get("code"), 0, result)
+        payload = json.loads(str(result.get("out")))
+        self.assertTrue(payload["ok"])
+        item = payload["item"]
+        self.assertEqual(item["id"], second_id)
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["reason"], "Installed on the Mac.")
+        self.assertIn("Starting the install…", item["steps"])
+        self.assertTrue(any("Copying App Two to the Mac… 50%" in step for step in item["steps"]))
+        self.assertTrue(str(result.get("out")).lstrip().startswith("{"))
+        finished = self.queue.wait(10)
+        statuses = {entry["id"]: entry["status"] for entry in finished["items"]}
+        self.assertEqual(statuses[first_id], "done")
+        self.assertEqual(statuses[second_id], "done")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["queue", "wait", second_id])
+        self.assertEqual(code, 0)
+        self.assertIn(f"Queue item {second_id} done: App Two", out.getvalue())
+        self.assertIn("Starting the install…", err.getvalue())
+
+    def test_cli_queue_wait_fails_with_redacted_reason_and_json_error(self):
+        secret = "QUEUE-WAIT-SECRET"
+        local_path = str(self.data_dir / "Private Folder" / "Broken.dmg")
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError(
+            f"Install failed at {local_path} token={secret}", code="remote_error", status=500
+        )
+        payload = json.loads(self._run(["queue", "add", "App Two", "--json"])[1])
+        item_id = payload["item"]["id"]
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["queue", "wait", item_id])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn(secret, err.getvalue())
+        self.assertNotIn(local_path, err.getvalue())
+        self.assertIn("token=***", err.getvalue())
+        self.assertIn("[local path]", err.getvalue())
+
+        code, out_text = self._run(["queue", "wait", item_id, "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out_text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "install_failed")
+        self.assertNotIn(secret, out_text + err.getvalue())
+        self.assertNotIn(local_path, out_text + err.getvalue())
+
+        code, snapshot_text = self._run(["queue", "list", "--json"])
+        self.assertEqual(code, 0)
+        self.assertNotIn(secret, snapshot_text)
+        self.assertNotIn(local_path, snapshot_text)
+        failed = next(item for item in json.loads(snapshot_text)["items"] if item["id"] == item_id)
+        self.assertTrue(failed["steps"])
+        self.assertTrue(all(secret not in step and local_path not in step for step in failed["steps"]))
+
+    def test_cli_queue_wait_times_out_without_stopping_the_install(self):
+        self._run(["queue", "pause", "--json"])
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        item_id = payload["item"]["id"]
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            started = time.monotonic()
+            code = cli.main(["queue", "wait", item_id, "--timeout", "0.1", "--json"])
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["error"]["code"], "queue_wait_timeout")
+        self.assertIn("still waiting", payload["error"]["message"])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(self.queue.snapshot()["items"][0]["status"], "waiting")
+
+        self._run(["queue", "pause", "--resume", "--json"])
+        gate = threading.Event()
+        reached = threading.Event()
+        self.host.gates["bbbbbbbbbbbb"] = gate
+        self.host.reached["bbbbbbbbbbbb"] = reached
+        payload = json.loads(self._run(["queue", "add", "App Two", "--json"])[1])
+        running_id = payload["item"]["id"]
+        try:
+            self.assertTrue(reached.wait(5))
+            wait_until(
+                lambda: next(item for item in self.queue.items() if item["id"] == running_id)["status"] == "running",
+                label="App Two running before wait timeout",
+            )
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["queue", "wait", running_id, "--timeout", "0.1", "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["error"]["code"], "queue_wait_timeout")
+            self.assertIn("still running", payload["error"]["message"])
+            self.assertIn("Copying App Two to the Mac… 50%", err.getvalue())
+            running = next(item for item in self.queue.items() if item["id"] == running_id)
+            self.assertEqual(running["status"], "running")
+        finally:
+            gate.set()
+        finished = self.queue.wait(10)
+        self.assertEqual(next(item for item in finished["items"] if item["id"] == running_id)["status"], "done")
+
+    def test_cli_queue_wait_server_timeout_caps_slow_polls(self):
+        self._run(["queue", "pause", "--json"])
+        payload = json.loads(self._run(["queue", "add", "App One", "--json"])[1])
+        item_id = payload["item"]["id"]
+        calls: list[float] = []
+        original_api = cli._server_api
+
+        def slow_get(server, method, path, body=None, *, timeout=15.0):
+            calls.append(timeout)
+            if len(calls) == 1:
+                return original_api(server, method, path, body, timeout=timeout)
+            time.sleep(timeout)
+            raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch("macrunner.cli._server_api", side_effect=slow_get), redirect_stdout(out), redirect_stderr(err):
+            started = time.monotonic()
+            code = cli.main(["queue", "wait", item_id, "--timeout", "0.3", "--json"])
+            elapsed = time.monotonic() - started
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["error"]["code"], "queue_wait_timeout")
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(calls[1], 0.16)
+
+    def test_cli_queue_wait_local_fallback_reports_done_failed_and_timeout(self):
+        local_context = SimpleNamespace(install_queue=self.queue, closed=False)
+
+        def close():
+            local_context.closed = True
+
+        local_context.close = close
+        self.queue.set_paused(True)
+        first = self.queue.add("aaaaaaaaaaaa")["id"]
+        self.host.fail_errors["bbbbbbbbbbbb"] = AppError("The disk is full.", code="remote_error")
+        second = self.queue.add("bbbbbbbbbbbb")["id"]
+        try:
+            with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MACRUNNER_HOME": other}), mock.patch(
+                "macrunner.cli._context", return_value=local_context
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = cli.main(["queue", "wait", first, "--timeout", "0.05", "--json"])
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out.getvalue())["error"]["code"], "queue_wait_timeout")
+                self.assertTrue(local_context.closed)
+
+                local_context.closed = False
+                self.queue.set_paused(False)
+                result: dict[str, object] = {}
+
+                def wait_first() -> None:
+                    out_stream = io.StringIO()
+                    err_stream = io.StringIO()
+                    with redirect_stdout(out_stream), redirect_stderr(err_stream):
+                        wait_code = cli.main(["queue", "wait", first, "--json"])
+                    result.update(code=wait_code, out=out_stream.getvalue(), err=err_stream.getvalue())
+
+                worker = threading.Thread(target=wait_first)
+                worker.start()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(result.get("code"), 0, result)
+                payload = json.loads(str(result.get("out")))
+                self.assertEqual(payload["item"]["id"], first)
+                self.assertEqual(payload["item"]["status"], "done")
+                self.assertTrue(payload["item"]["steps"])
+                self.assertTrue(local_context.closed)
+
+                self.queue.wait(10)
+                local_context.closed = False
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = cli.main(["queue", "wait", second, "--json"])
+                self.assertEqual(code, 1)
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["error"]["code"], "install_failed")
+                self.assertEqual(payload["error"]["message"], "The disk is full.")
+                self.assertTrue(local_context.closed)
+        finally:
+            self.queue.set_paused(False)
+
+    def test_cli_queue_wait_local_starts_saved_queue_and_finishes_item(self):
+        local_dir = self.data_dir / "local-wait"
+        local_dir.mkdir()
+        paused_queue = InstallQueueManager(local_dir, self.library, self.runtime, self.preflight)
+        self.host.queue = paused_queue
+        try:
+            paused_queue.set_paused(True)
+            item_id = paused_queue.add("aaaaaaaaaaaa")["id"]
+        finally:
+            paused_queue.close()
+        raw_path = local_dir / "install_queue.json"
+        saved = json.loads(raw_path.read_text(encoding="utf-8"))
+        saved["paused"] = False
+        raw_path.write_text(json.dumps(saved), encoding="utf-8")
+
+        local_queue = InstallQueueManager(local_dir, self.library, self.runtime, self.preflight)
+        self.host.queue = local_queue
+        local_context = SimpleNamespace(install_queue=local_queue, closed=False)
+
+        def close():
+            local_context.closed = True
+            local_queue.close()
+
+        local_context.close = close
+        try:
+            with tempfile.TemporaryDirectory() as other, mock.patch.dict(
+                os.environ, {"MACRUNNER_HOME": other}
+            ), mock.patch("macrunner.cli._context", return_value=local_context):
+                result: dict[str, object] = {}
+
+                def wait_local() -> None:
+                    out_stream = io.StringIO()
+                    err_stream = io.StringIO()
+                    with redirect_stdout(out_stream), redirect_stderr(err_stream):
+                        wait_code = cli.main(["queue", "wait", item_id, "--json"])
+                    result.update(code=wait_code, out=out_stream.getvalue(), err=err_stream.getvalue())
+
+                worker = threading.Thread(target=wait_local)
+                worker.start()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual(result.get("code"), 0, result)
+            payload = json.loads(str(result.get("out")))
+            self.assertEqual(payload["item"]["status"], "done")
+            self.assertIn("Copying App One to the Mac… 50%", " ".join(payload["item"]["steps"]))
+            self.assertTrue(local_context.closed)
+            self.assertEqual(self.host.calls, ["aaaaaaaaaaaa"])
+        finally:
+            local_queue.close()
+            self.host.queue = self.queue
 
     def test_cli_queue_prune_requires_yes_and_finished_flag(self):
         self._run(["queue", "pause", "--json"])

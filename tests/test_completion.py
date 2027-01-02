@@ -117,6 +117,7 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(complete.complete(["macrunner", "jobs", "cl"], 2), ["clear"])
         self.assertIn("remove", complete.complete(["macrunner", "queue", ""], 2))
         self.assertIn("prune", complete.complete(["macrunner", "queue", ""], 2))
+        self.assertIn("wait", complete.complete(["macrunner", "queue", ""], 2))
         self.assertIn("backup", complete.complete(["macrunner", "vm", ""], 2))
         self.assertEqual(
             complete.complete(["macrunner", "vm", "backup", ""], 3),
@@ -200,7 +201,7 @@ class CompletionHelperTests(unittest.TestCase):
         self.assertEqual(complete.complete(["macrunner", "jobs", "show", "--"], 3), ["--json", "--help"])
         self.assertEqual(
             complete.complete(["macrunner", "jobs", "wait", "--"], 3),
-            ["--timeout", "--json", "--help"],
+            ["--all", "--timeout", "--json", "--help"],
         )
         self.assertEqual(complete.complete(["macrunner", "jobs", "wait", "3"], 3), ["3333333333333333"])
         self.assertEqual(
@@ -216,6 +217,29 @@ class CompletionHelperTests(unittest.TestCase):
                 "8888888888888888",
             ],
         )
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "wait", "1111111111111111", "3"], 4),
+            ["3333333333333333"],
+        )
+        self.assertEqual(
+            complete.complete(["macrunner", "jobs", "wait", "1111111111111111", "--"], 4),
+            ["--all", "--timeout", "--json", "--help"],
+        )
+        self.assertEqual(
+            complete.complete(["macrunner", "queue", "wait", "--"], 3),
+            ["--timeout", "--json", "--help"],
+        )
+        self.assertEqual(
+            complete.complete(["macrunner", "queue", "wait", ""], 3),
+            [
+                "aaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbb",
+                "cccccccccccccccc",
+                "dddddddddddddddd",
+                "eeeeeeeeeeeeeeee",
+            ],
+        )
+        self.assertEqual(complete.complete(["macrunner", "queue", "wait", "e"], 3), ["eeeeeeeeeeeeeeee"])
         self.assertEqual(
             complete.complete(["macrunner", "jobs", "cancel", ""], 3),
             ["4444444444444444", "5555555555555555"],

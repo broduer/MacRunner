@@ -1046,7 +1046,7 @@ class CliServerTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["summary"]["ok"], 1)
 
-        self.app.diagnostics = lambda: {"version": "9.9", "marker": "from-server"}
+        self.app.diagnostics = lambda extra_secrets=(): {"version": "9.9", "marker": "from-server"}
         code, out, err = self._run(["diagnostics"])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {"version": "9.9", "marker": "from-server"})
@@ -1696,6 +1696,177 @@ class CliServerTests(unittest.TestCase):
             finally:
                 gate.set()
 
+    def test_jobs_wait_server_all_timeout_before_first_event_reports_jobs_and_timeout(self):
+        def wait_launch(app_id, *, progress=None, cancel_event=None):
+            return {"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+
+        with mock.patch.object(self.runtime, "launch", side_effect=wait_launch):
+            done = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+        self.assertEqual(done["status"], "done")
+
+        def late_stream(*_args, **_kwargs):
+            time.sleep(0.02)
+            raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
+
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=late_stream):
+            code, out, err = self._run(["jobs", "wait", "--all", "--timeout", "0.001", "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "job_wait_timeout")
+        self.assertEqual([job["id"] for job in payload["jobs"]], [done["id"]])
+        self.assertEqual(payload["failures"], [])
+
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=late_stream):
+            code, out, err = self._run(["jobs", "wait", "--all", "--timeout", "0.001"])
+        self.assertEqual(code, 1)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, out)
+        self.assertIn(f"Job {done['id']} done:", out)
+        self.assertIn("Stopped waiting after 0.001 seconds.", err)
+
+    def test_jobs_wait_server_multi_handles_missing_job_and_polling_fallback(self):
+        with mock.patch.object(
+            self.runtime, "launch", return_value={"app": dict(self.records[0]), "installed_now": False, "started_vm": False}
+        ):
+            done = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+        self.assertEqual(done["status"], "done")
+
+        def no_stream(*_args, **_kwargs):
+            raise AppError("API endpoint not found.", code="not_found", status=404)
+
+        unknown = "abcdefabcdefabcd"
+        for patch_stream in (True, False):
+            context = (
+                mock.patch("macrunner.cli._open_job_event_stream", side_effect=no_stream)
+                if patch_stream
+                else mock.patch("macrunner.cli._open_job_event_stream", wraps=cli._open_job_event_stream)
+            )
+            with context:
+                code, out, err = self._run(["jobs", "wait", done["id"], unknown, "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual([job["id"] for job in payload["jobs"]], [done["id"]])
+            self.assertEqual(
+                [(entry["id"], entry["code"]) for entry in payload["failures"]],
+                [(unknown, "job_not_found")],
+            )
+
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=no_stream):
+            code, out, err = self._run(["jobs", "wait", "--all", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual([job["id"] for job in payload["jobs"]], [done["id"]])
+
+    def test_jobs_wait_server_multi_and_all_stream_in_parallel(self):
+        def wait_launch(app_id, *, progress=None, cancel_event=None):
+            progress({"phase": "launching", "message": f"Opening {app_id} on the Mac…"})
+            return {"app": dict(self.records[0] if app_id == "aaaaaaaaaaaa" else self.records[1]), "installed_now": False, "started_vm": False}
+
+        with mock.patch.object(self.runtime, "launch", side_effect=wait_launch):
+            done_launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("aaaaaaaaaaaa")["id"], 5)
+            self.assertEqual(done_launch["status"], "done")
+        with mock.patch.object(
+            self.runtime, "launch", side_effect=AppError("The Mac did not answer.", code="launch_failed", status=502)
+        ):
+            failed_launch = self.app.launch_jobs.wait(self.app.launch_jobs.start("bbbbbbbbbbbb")["id"], 5)
+            self.assertEqual(failed_launch["status"], "error")
+
+        gate = threading.Event()
+        reached = threading.Event()
+
+        def slow_install(path, *, log=None, progress=None, cancel=None, **kwargs):
+            if callable(log):
+                log("Working on Slow.dmg…")
+            reached.set()
+            gate.wait(10)
+            return {"app": dict(self.installer.record), "warnings": [], "log_id": "a" * 16}
+
+        try:
+            with mock.patch.object(self.installer, "install_path", side_effect=slow_install), mock.patch(
+                "macrunner.cli._context", side_effect=AssertionError("local context must not open")
+            ):
+                slow = self.app.install_jobs.start(self._upload_session("Slow.dmg", b"slow"))
+                self.assertTrue(reached.wait(5))
+                opened: list[tuple[list[str], bool]] = []
+                original_open = cli._open_job_event_stream
+
+                def recording_open(server, ids, all_jobs, **kwargs):
+                    opened.append((list(ids), bool(all_jobs)))
+                    return original_open(server, ids, all_jobs, **kwargs)
+
+                with mock.patch("macrunner.cli._open_job_event_stream", side_effect=recording_open):
+                    code, out, err = self._run(
+                        [
+                            "jobs",
+                            "wait",
+                            done_launch["id"],
+                            failed_launch["id"],
+                            slow["id"],
+                            "--timeout",
+                            "0.15",
+                            "--json",
+                        ]
+                    )
+                    self.assertEqual(code, 1)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["error"]["code"], "job_wait_timeout")
+                    self.assertEqual(
+                        [job["id"] for job in payload["jobs"]],
+                        [done_launch["id"], failed_launch["id"], slow["id"]],
+                    )
+                    self.assertEqual([job["status"] for job in payload["jobs"]], ["done", "error", "running"])
+                    self.assertEqual(
+                        {(entry["id"], entry["code"]) for entry in payload["failures"]},
+                        {(failed_launch["id"], "launch_failed"), (slow["id"], "job_wait_timeout")},
+                    )
+                    self.assertEqual(opened, [([done_launch["id"], failed_launch["id"], slow["id"]], False)])
+                    self.assertIn(f"[{slow['id']}] Working on Slow.dmg…", err)
+                    self.assertNotIn(f"[{slow['id']}]", out)
+                    self.assertTrue(out.lstrip().startswith("{"))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and self.server.stream_count > 0:
+                        time.sleep(0.02)
+                    self.assertEqual(self.server.stream_count, 0)
+
+                    opened.clear()
+                    code, out, err = self._run(["jobs", "wait", "--all", "--timeout", "0.15", "--json"])
+                    self.assertEqual(code, 1)
+                    all_payload = json.loads(out)
+                    self.assertEqual(opened, [([], True)])
+                    self.assertEqual(
+                        {job["id"] for job in all_payload["jobs"]},
+                        {done_launch["id"], failed_launch["id"], slow["id"]},
+                    )
+                    self.assertEqual(all_payload["error"]["code"], "job_wait_timeout")
+        finally:
+            gate.set()
+        finished = self.app.install_jobs.wait(slow["id"], 5)
+        self.assertEqual(finished["status"], "done")
+
+    def test_install_and_launch_fall_back_to_polling_when_stream_is_unavailable(self):
+        def no_stream(*_args, **_kwargs):
+            raise AppError("API endpoint not found.", code="not_found", status=404)
+
+        self.installer.step_delay = 0.2
+        source = self.data_dir / "Fallback.dmg"
+        source.write_bytes(b"fallback")
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=no_stream):
+            code, out, err = self._run(["install", str(source)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Installed Demo App 1.0", out)
+        self.assertIn("Checking Fallback.dmg", err)
+
+        self.runtime.step_delay = 0.2
+        with mock.patch("macrunner.cli._open_job_event_stream", side_effect=no_stream):
+            code, out, err = self._run(["launch", "App One"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Launching App One on the Mac…", out)
+        self.assertIn("Launch request accepted for App One.", out)
+        self.assertIn("Copying App to the Mac…", out)
+
     def test_jobs_wait_uses_server_streams_and_reports_results(self):
         (self.data_dir / "config.json").write_text(
             json.dumps(
@@ -1897,9 +2068,14 @@ class CliServerTests(unittest.TestCase):
             index = min(len(calls) - 1, len(snapshots) - 1)
             return {"ok": True, "job": dict(snapshots[index])}
 
+        def no_stream(*_args, **_kwargs):
+            raise AppError("API endpoint not found.", code="not_found", status=404)
+
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
-            "macrunner.cli._server_api", side_effect=scripted
-        ), mock.patch("macrunner.cli.time.sleep", return_value=None):
+            "macrunner.cli._open_job_event_stream", side_effect=no_stream
+        ), mock.patch("macrunner.cli._server_api", side_effect=scripted), mock.patch(
+            "macrunner.cli.time.sleep", return_value=None
+        ):
             code, out, err = self._run(["jobs", "wait", "abababababababab"])
         self.assertEqual(code, 0, err)
         self.assertEqual(calls, ["/api/install/jobs/abababababababab"] * 3)
@@ -1930,9 +2106,12 @@ class CliServerTests(unittest.TestCase):
             time.sleep(timeout + 0.01)
             raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
 
+        def no_stream(*_args, **_kwargs):
+            raise AppError("API endpoint not found.", code="not_found", status=404)
+
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
-            "macrunner.cli._server_api", side_effect=slow_poll
-        ):
+            "macrunner.cli._open_job_event_stream", side_effect=no_stream
+        ), mock.patch("macrunner.cli._server_api", side_effect=slow_poll):
             started = time.monotonic()
             code, out, err = self._run(["jobs", "wait", "cdcdcdcdcdcdcdcd", "--timeout", "1", "--json"])
             elapsed = time.monotonic() - started
@@ -1953,8 +2132,8 @@ class CliServerTests(unittest.TestCase):
             raise AppError("MacRunner did not answer: timed out", code="server_unreachable", status=503)
 
         with mock.patch("macrunner.cli._context", side_effect=AssertionError("local context must not open")), mock.patch(
-            "macrunner.cli._server_api", side_effect=hang
-        ):
+            "macrunner.cli._open_job_event_stream", side_effect=no_stream
+        ), mock.patch("macrunner.cli._server_api", side_effect=hang):
             started = time.monotonic()
             code, out, err = self._run(["jobs", "wait", "0000000000000000", "--timeout", "0.2", "--json"])
             elapsed = time.monotonic() - started
