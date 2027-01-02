@@ -223,13 +223,16 @@ class InstallQueueManager:
         if record is None:
             raise AppError("That app is not in the library.", code="app_not_found", status=404)
         canonical_id = str(record.get("id") or app_id)
+        item_scope = record_scope({"scope": scope})
         with self._lock:
             self._recover_if_idle_locked()
             duplicate = next(
                 (
                     item
                     for item in self._items
-                    if item.get("app_id") == canonical_id and item.get("status") in ("waiting", "running")
+                    if item.get("app_id") == canonical_id
+                    and item.get("status") in ("waiting", "running")
+                    and record_scope(item) == item_scope
                 ),
                 None,
             )
@@ -253,7 +256,7 @@ class InstallQueueManager:
                 "steps": [],
                 "job_id": "",
                 "log_id": "",
-                "scope": record_scope({"scope": scope}),
+                "scope": item_scope,
                 "created_at": now,
                 "started_at": "",
                 "finished_at": "",
@@ -361,6 +364,7 @@ class InstallQueueManager:
                 record = self.library.find_app(item["app_id"])
             if self.library is not None and record is None:
                 raise AppError("The app is no longer in the library.", code="app_not_found", status=404)
+            item_scope = record_scope(item)
             duplicate = next(
                 (
                     entry
@@ -368,6 +372,7 @@ class InstallQueueManager:
                     if entry is not item
                     and entry.get("app_id") == item["app_id"]
                     and entry.get("status") in ("waiting", "running")
+                    and record_scope(entry) == item_scope
                 ),
                 None,
             )

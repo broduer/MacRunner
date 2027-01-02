@@ -20,6 +20,7 @@ from unittest import mock
 from macrunner import cli, jobwait
 import macrunner.server as server_module
 from macrunner.access import load_scoped_keys
+from macrunner.installqueue import InstallQueueManager
 from macrunner.server import ACCESS_KEY_HEADER, AppContext, make_server
 from macrunner.util import AppError
 
@@ -628,6 +629,76 @@ class ScopeStreamTests(unittest.TestCase):
         )
         self.assertGreaterEqual(after, before + 7)
 
+    def test_cross_scope_duplicate_queue_is_allowed_and_private(self):
+        manager = InstallQueueManager(
+            self.data_dir / "queue-scope",
+            FakeLibrary(
+                {
+                    "app-demo": {
+                        "id": "app-demo",
+                        "name": "Demo",
+                        "bundle_name": "Demo.app",
+                    }
+                }
+            ),
+            SimpleNamespace(),
+            SimpleNamespace(),
+        )
+        manager.set_paused(True)
+        try:
+            first = manager.add("app-demo", scope="team-a")
+            second = manager.add("app-demo", scope="team-b")
+            self.assertNotEqual(first["id"], second["id"])
+            self.assertEqual((first["scope"], second["scope"]), ("team-a", "team-b"))
+            with self.assertRaises(AppError) as caught:
+                manager.add("app-demo", scope="team-a")
+            self.assertEqual(caught.exception.code, "already_queued")
+            error_data = getattr(caught.exception, "data", None)
+            self.assertEqual(error_data["item"]["scope"], "team-a")
+            self.assertEqual(error_data["item"]["id"], first["id"])
+
+            for item in manager._items:
+                if item["id"] == second["id"]:
+                    item["status"] = "canceled"
+            retried = manager.retry(second["id"])
+            self.assertEqual(retried["status"], "waiting")
+            self.assertEqual(retried["scope"], "team-b")
+
+            for item in manager._items:
+                if item["id"] == second["id"]:
+                    item["status"] = "canceled"
+            third = manager.add("app-demo", scope="team-b")
+            self.assertEqual(third["scope"], "team-b")
+            with self.assertRaises(AppError) as caught_retry:
+                manager.retry(second["id"])
+            self.assertEqual(caught_retry.exception.code, "already_queued")
+            retry_data = getattr(caught_retry.exception, "data", None)
+            self.assertEqual(retry_data["item"]["scope"], "team-b")
+            self.assertEqual(retry_data["item"]["id"], third["id"])
+        finally:
+            manager.close()
+
+    def test_scoped_logs_limit_counts_own_logs(self):
+        own = self.app.install_logs.start(source_name="Own log", scope="team-a")
+        self.app.install_logs.append(own, "own line")
+        self.app.install_logs.finish(own, status="done")
+        newest_other = ""
+        for index in range(25):
+            newest_other = self.app.install_logs.start(
+                source_name=f"Other {index}", scope="team-b"
+            )
+            self.app.install_logs.finish(newest_other, status="done")
+        status, payload = json_request(
+            self.port, "GET", "/api/install/logs?limit=1", key=TEAM_A_KEY
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in payload["logs"]], [own])
+        status, payload = json_request(
+            self.port, "GET", "/api/install/logs?limit=1", key=self.full_key
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in payload["logs"]], [newest_other])
+
     def test_crafted_request_cannot_widen_scope(self):
         self._seed_scoped_jobs()
         queue_a = self.queue.add("app-demo", scope="team-a")
@@ -954,6 +1025,72 @@ class ScopeStreamTests(unittest.TestCase):
         scoped_health = self._health(TEAM_A_KEY)
         self.assertEqual(scoped_health["scope"], "team-a")
         self.assertIn("streams", scoped_health)
+
+    def test_stream_metrics_counts_all_refused_reasons(self):
+        before = self._health()["streams"]
+        cases = [
+            ("GET", "/api/jobs/stream?ids=" + JOB_A, None, None, 401, "access_key_required"),
+            ("GET", "/api/jobs/stream?ids=" + JOB_A, "wrong-key", None, 401, "access_key_required"),
+            (
+                "GET",
+                "/api/jobs/stream?ids=" + JOB_A,
+                self.full_key,
+                {"Origin": "http://evil.test"},
+                403,
+                "cross_origin_blocked",
+            ),
+            ("GET", "/api/jobs/stream", self.full_key, None, 400, "bad_request"),
+            (
+                "GET",
+                f"/api/jobs/stream?all=1&ids={JOB_A}",
+                self.full_key,
+                None,
+                400,
+                "bad_request",
+            ),
+            ("POST", "/api/jobs/stream", self.full_key, None, 405, "method_not_allowed"),
+            (
+                "POST",
+                "/api/jobs/stream",
+                TEAM_A_KEY,
+                None,
+                403,
+                "access_denied",
+            ),
+            (
+                "GET",
+                "/api/jobs/stream?ids=" + UNKNOWN,
+                TEAM_A_KEY,
+                None,
+                404,
+                "job_not_found",
+            ),
+            (
+                "GET",
+                "/api/queue/stream?ids=0123456789abcdef",
+                TEAM_A_KEY,
+                None,
+                404,
+                "queue_item_not_found",
+            ),
+        ]
+        expected: dict[str, int] = {}
+        for method, path, key, headers, status_code, reason in cases:
+            status, _payload = json_request(
+                self.port, method, path, key=key, headers=headers
+            )
+            self.assertEqual(status, status_code, (method, path, reason))
+            expected[reason] = expected.get(reason, 0) + 1
+        after = self._health()["streams"]
+        for reason, count in expected.items():
+            self.assertGreaterEqual(
+                after["refused_reasons"].get(reason, 0),
+                before["refused_reasons"].get(reason, 0) + count,
+                reason,
+            )
+        self.assertGreaterEqual(
+            after["refused_total"], before["refused_total"] + len(cases)
+        )
 
     def test_slow_reader_times_out_and_releases_slot(self):
         huge = "x" * 200000

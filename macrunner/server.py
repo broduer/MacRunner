@@ -664,7 +664,6 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         """Reserve a stream slot and return a stream id, or None when full."""
         with self.stream_lock:
             if self.stream_count >= self.max_streams:
-                self.stream_refused["too_many_streams"] = self.stream_refused.get("too_many_streams", 0) + 1
                 return None
             stream_id = secrets.token_hex(6)
             now = time.monotonic()
@@ -1218,6 +1217,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             else:
                 raise AppError("Method not allowed.", code="method_not_allowed", status=405)
         except AppError as exc:
+            if path in ("/api/jobs/stream", "/api/queue/stream"):
+                kind = "queue" if path.startswith("/api/queue/") else "job"
+                self.server.refuse_stream(str(exc.code or "refused"), kind)
             data = getattr(exc, "data", None)
             if isinstance(data, dict) and ("item" in data or "items" in data):
                 config, secrets = self._redaction_material()
@@ -1237,6 +1239,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
         app = self.app
+        if path in ("/api/jobs/stream", "/api/queue/stream") and method not in ("GET", "HEAD"):
+            raise AppError("Streams require GET.", code="method_not_allowed", status=405)
         if handle_clipboard_api(self, method, path, app):
             return
         if method == "GET":
@@ -1325,12 +1329,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     limit = 20
                 config, secrets = self._redaction_material()
+                want = max(1, limit)
                 logs = []
-                for item in app.install_logs.list_logs(limit):
+                for item in app.install_logs.list_logs(10**6):
                     if not self._can_record(item):
                         continue
                     item["export_url"] = f"/api/install/logs/{item['id']}/export"
                     logs.append(redact_log_meta(item, config=config, extra_secrets=secrets))
+                    if len(logs) >= want:
+                        break
                 self._send_json(200, {"ok": True, "logs": logs})
                 return
             match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})/export", path)
@@ -2064,7 +2071,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if not all_jobs:
             for job_id in ids:
                 if resolve(job_id) is None:
-                    self.server.refuse_stream("job_not_found", "job")
                     raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
 
         last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
@@ -2080,7 +2086,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     grant_scope=self._request_scope,
                 )
             except AppError:
-                self.server.refuse_stream("invalid_last_event_id", "job")
                 raise
         config, secrets = self._redaction_material()
         stream_id = self.server.begin_stream("job")
@@ -2166,7 +2171,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             visible = {str(item.get("id") or "") for item in snapshot_items()}
             for item_id in ids:
                 if item_id not in visible:
-                    self.server.refuse_stream("queue_item_not_found", "queue")
                     raise AppError(
                         "This queue item was not found. It may have been removed.",
                         code="queue_item_not_found",
@@ -2186,7 +2190,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     grant_scope=self._request_scope,
                 )
             except AppError:
-                self.server.refuse_stream("invalid_last_event_id", "queue")
                 raise
         config, secrets = self._redaction_material()
         stream_id = self.server.begin_stream("queue")
