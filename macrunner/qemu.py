@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import re
 import shlex
@@ -12,15 +13,20 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from . import power
 from .config import ConfigStore, parse_extra_args
 from .util import AppError, atomic_write_json, is_windows, now_iso, port_free, read_json, truncate
 
+LOG = logging.getLogger("macrunner.qemu")
 QEMU_EXE_NAMES = ("qemu-system-x86_64.exe", "qemu-system-x86_64", "qemu-system-x86_64w.exe")
-OSK_RE = re.compile(r"(osk=)[^,\s]+")
+OSK_RE = re.compile(r"(osk=)[^,\s\"']+")
+DEFAULT_SHUTDOWN_TIMEOUT = 30.0
+MAX_SHUTDOWN_TIMEOUT = 300.0
 
 
 class QemuError(AppError):
@@ -131,6 +137,14 @@ def _is_pid_alive(pid: int) -> bool:
         except Exception:
             return False
     try:
+        waited, _status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
@@ -200,6 +214,18 @@ def _pid_is_qemu(pid: int) -> bool:
         return False
 
 
+def normalize_shutdown_timeout(timeout: Any | None) -> float:
+    """Validate the clean-shutdown wait in seconds and apply the default."""
+    if timeout is None:
+        return DEFAULT_SHUTDOWN_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("timeout must be a number of seconds.")
+    value = float(timeout)
+    if not 0 <= value <= MAX_SHUTDOWN_TIMEOUT:
+        raise ValueError(f"timeout must be between 0 and {MAX_SHUTDOWN_TIMEOUT:g} seconds.")
+    return value
+
+
 def _mask_osk(args: list[str]) -> list[str]:
     return [OSK_RE.sub(r"\1***", arg) for arg in args]
 
@@ -217,6 +243,10 @@ class QemuManager:
         self.state_path = self.data_dir / "vm_state.json"
         self.logs_dir = self.data_dir / "logs"
         self.log_path = self.logs_dir / "qemu.log"
+        self._power_lock = threading.Lock()
+        self._power_thread: threading.Thread | None = None
+        self._power_stop: threading.Event | None = None
+        self._power_pid: int | None = None
 
     # ---- configuration helpers ----------------------------------------
 
@@ -297,7 +327,11 @@ class QemuManager:
         raw = read_json(self.state_path, {})
         return raw if isinstance(raw, dict) else {}
 
-    def _clear_state(self) -> None:
+    def _clear_state(self, pid: int | None = None) -> None:
+        if pid is not None:
+            state = self._load_state()
+            if state and state.get("pid") != pid:
+                return
         try:
             self.state_path.unlink(missing_ok=True)
         except OSError:
@@ -409,9 +443,78 @@ class QemuManager:
                 code="installer_missing",
             )
 
+    def _power_watch_lock_path(self) -> Path:
+        return self.data_dir / "vm" / "power_watch.lock"
+
+    def ensure_power_watcher(self, pid: int | None = None) -> None:
+        if pid is None:
+            state = self.status()
+            if not state.get("running") or not state.get("pid"):
+                return
+            pid = int(state["pid"])
+        self._ensure_power_watcher(int(pid))
+
+    def _ensure_power_watcher(self, pid: int) -> None:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return
+        lock_path = self._power_watch_lock_path()
+        try:
+            power.ensure_process_watcher(pid, power.VM_REASON, lock_path=lock_path)
+        except Exception:
+            LOG.warning("MacRunner could not start the VM power watcher.", exc_info=True)
+        if not is_windows():
+            return
+        with self._power_lock:
+            thread = self._power_thread
+            if thread is not None and thread.is_alive() and self._power_pid == pid:
+                return
+            if self._power_stop is not None:
+                self._power_stop.set()
+            stop = threading.Event()
+            self._power_stop = stop
+            self._power_pid = pid
+            thread = threading.Thread(
+                target=self._power_supervise,
+                args=(pid, lock_path, stop),
+                name="macrunner-vm-power",
+                daemon=True,
+            )
+            self._power_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                LOG.warning("MacRunner could not start the VM power supervisor.", exc_info=True)
+                self._power_thread = None
+                self._power_pid = None
+                self._power_stop = None
+
+    def _power_supervise(self, pid: int, lock_path: Path, stop: threading.Event) -> None:
+        while not stop.wait(2.0):
+            if not _pid_is_qemu(pid):
+                break
+            try:
+                power.ensure_process_watcher(pid, power.VM_REASON, lock_path=lock_path)
+            except Exception:
+                LOG.warning("MacRunner could not repair the VM power watcher.", exc_info=True)
+        with self._power_lock:
+            if self._power_thread is threading.current_thread():
+                self._power_thread = None
+                self._power_pid = None
+                self._power_stop = None
+
+    def _stop_power_supervisor(self) -> None:
+        with self._power_lock:
+            if self._power_stop is not None:
+                self._power_stop.set()
+            self._power_stop = None
+            self._power_thread = None
+            self._power_pid = None
+
     def start(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         current = self.status(config)
         if current["running"]:
+            if current.get("pid"):
+                self._ensure_power_watcher(int(current["pid"]))
             return {"already_running": True, **current}
         q = self._cfg(config)
         self._validate_for_start(q)
@@ -445,6 +548,7 @@ class QemuManager:
                 log_handle.close()
             except Exception:
                 pass
+        self._ensure_power_watcher(proc.pid)
         state = {
             "pid": proc.pid,
             "started_at": now_iso(),
@@ -512,19 +616,51 @@ class QemuManager:
         except (OSError, subprocess.SubprocessError):
             pass
 
-    def stop(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _stop_result(
+        self,
+        config: dict[str, Any] | None,
+        *,
+        was_running: bool,
+        shutdown: str,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        self._stop_power_supervisor()
+        return {
+            "stopped": True,
+            "was_running": was_running,
+            "shutdown": shutdown,
+            "forced": shutdown == "forced",
+            "timeout_seconds": timeout_seconds,
+            **self.status(config),
+        }
+
+    def stop(self, config: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
         q = self._cfg(config)
+        timeout_value = normalize_shutdown_timeout(timeout)
         current = self.status(config)
         if not current["running"] or not current.get("pid"):
             self._clear_state()
-            return {"stopped": True, "was_running": False, **self.status(config)}
+            return self._stop_result(config, was_running=False, shutdown="not_running", timeout_seconds=timeout_value)
         pid = int(current["pid"])
-        self._qmp(int(q["qmp_port"]), ["qmp_capabilities", "quit"], timeout=2.5)
-        if not self._wait_exit(pid, 5.0):
+        # Ask macOS to shut down with an ACPI power button event. QMP quit is a
+        # hard QEMU exit, so use it only after the clean-shutdown wait expires.
+        clean_requested = self._qmp(int(q["qmp_port"]), ["qmp_capabilities", "system_powerdown"], timeout=2.5)
+        if self._wait_exit(pid, timeout_value):
+            self._clear_state(pid)
+            shutdown = "clean" if clean_requested else "exited"
+            return self._stop_result(config, was_running=True, shutdown=shutdown, timeout_seconds=timeout_value)
+        quit_requested = self._qmp(int(q["qmp_port"]), ["qmp_capabilities", "quit"], timeout=2.5)
+        exited = self._wait_exit(pid, 3.0) if quit_requested else False
+        if not exited:
             self._force_kill(pid)
-            self._wait_exit(pid, 3.0)
-        self._clear_state()
-        return {"stopped": True, "was_running": True, **self.status(config)}
+            exited = self._wait_exit(pid, 3.0)
+        if not exited:
+            raise QemuError(
+                "The macOS VM did not stop after a forced shutdown. Close QEMU in Task Manager, then try again.",
+                code="qemu_stop_failed",
+            )
+        self._clear_state(pid)
+        return self._stop_result(config, was_running=True, shutdown="forced", timeout_seconds=timeout_value)
 
     def logs(self, lines: int = 80) -> str:
         lines = max(1, min(int(lines or 80), 500))
@@ -535,4 +671,27 @@ class QemuManager:
         except OSError as exc:
             return f"Could not read the VM log: {exc}"
         text = "\n".join(data.splitlines()[-lines:])
+        return OSK_RE.sub(r"\1***", text)
+
+    def export_log(self, max_bytes: int = 2 * 1024 * 1024) -> str:
+        """Return the newest part of the VM log with the Apple OSK masked."""
+        limit = max(1, int(max_bytes or 0))
+        try:
+            size = self.log_path.stat().st_size
+            with self.log_path.open("rb") as handle:
+                truncated = size > limit
+                if truncated:
+                    handle.seek(size - limit)
+                data = handle.read(limit if truncated else size)
+        except FileNotFoundError:
+            return ""
+        except OSError as exc:
+            return f"Could not read the VM log: {exc}"
+        if truncated:
+            newline = data.find(b"\n")
+            if 0 <= newline < len(data) - 1:
+                data = data[newline + 1 :]
+        text = data.decode("utf-8", errors="replace")
+        if truncated:
+            text = "[Earlier VM log output was omitted.]\n" + text
         return OSK_RE.sub(r"\1***", text)

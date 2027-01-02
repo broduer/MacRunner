@@ -2,53 +2,169 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import platform
 import re
 import secrets
+import select
 import shutil
 import socket
 import threading
 import time
 import traceback
-import uuid
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO
-from urllib.parse import parse_qs, unquote, urlsplit
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__
+from . import __version__, startup
 from .backups import BACKUP_ID_RE, VMBackupManager
-from .config import ConfigStore, ConfigError
+from .clipboard import clipboard_status_for_bundle, handle_clipboard_api
+from .config import ConfigError, ConfigStore
+from .diskmaint import DiskManager
 from .dmg import dmg_tool_label, find_7zip
+from .firstboot import build_first_boot_state
 from .installer import Installer
+from .installjobs import InstallJobManager
+from .installlogs import InstallLogStore
+from .installqueue import InstallQueueManager
+from .launchjobs import LaunchJobManager
 from .library import Library, LibraryError
+from .preflight import PreflightManager
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
-from .qemu import OSK_RE, QemuError, QemuManager
+from .qemu import OSK_RE, QemuError, QemuManager, normalize_shutdown_timeout
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
 from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
-from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path, sanitize_upload_filename
+from .storage import StorageManager
+from .support import (
+    RECENT_INSTALL_LOG_LIMIT,
+    build_setup_log,
+    build_support_bundle,
+    env_secret_values,
+    redact_install_log,
+    redact_job_json,
+    redact_job_text,
+    redact_log_meta,
+    redact_queue_json,
+    support_bundle_entries,
+)
+from .transfer import TransferError, TransferManager
+from .uploads import UploadStore as ResumableUploadStore
+from .util import (
+    AppError,
+    OperationGate,
+    atomic_write_json,
+    default_data_dir,
+    ensure_dir,
+    now_iso,
+    open_folder_in_file_manager,
+    read_json,
+    safe_relative_path,
+)
 from .websocket import accept_key, bridge_websocket
 
 LOG = logging.getLogger("macrunner.server")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_PORT = 3847
-SESSION_RE = re.compile(r"^[a-f0-9]{24}$")
 MAX_JSON_BYTES = 1024 * 1024
-CHUNK = 1024 * 1024
+ACCESS_KEY_HEADER = "X-MacRunner-Key"
+ACCESS_COOKIE = "macrunner_access"
+ACCESS_KEY_PARAM = "key"
+JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+JOB_STREAM_POLL_SECONDS = 0.2
+JOB_STREAM_HEARTBEAT_SECONDS = 5.0
+JOB_STREAM_MAX_SECONDS = 3600.0
+JOB_STREAM_MAX_IDS = 50
 
 
-def _max_upload_bytes() -> int:
-    raw = os.environ.get("MACRUNNER_MAX_UPLOAD_MB", "16384")
+def _strip_host_brackets(host: str) -> str:
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        return raw[1:-1]
+    return raw
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    raw = _strip_host_brackets(host)
+    if raw == "localhost":
+        return True
     try:
-        megabytes = int(raw)
+        return ipaddress.ip_address(raw).is_loopback
     except ValueError:
-        megabytes = 16384
-    megabytes = max(1, min(megabytes, 262144))
-    return megabytes * 1024 * 1024
+        return False
+
+
+def ensure_bind_allowed(host: str, allow_remote: bool = False) -> None:
+    if allow_remote or is_loopback_bind_host(host):
+        return
+    target = str(host).strip() or "all addresses"
+    raise AppError(
+        f"MacRunner will not listen on {target} without --allow-remote. Use 127.0.0.1 for this PC only, "
+        "or add --allow-remote to allow other devices to connect.",
+        code="non_local_bind_blocked",
+    )
+
+
+def _parse_host_header(value: str) -> tuple[str, int] | None:
+    text = str(value or "").strip().lower()
+    if not text or any(char in text for char in "/\\@?#") or any(char.isspace() for char in text):
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            return None
+        hostname = text[1:end]
+        suffix = text[end + 1 :]
+        if suffix == "":
+            port_text = ""
+        elif suffix.startswith(":"):
+            port_text = suffix[1:]
+        else:
+            return None
+    else:
+        if text.count(":") > 1:
+            return None
+        if ":" in text:
+            hostname, port_text = text.rsplit(":", 1)
+        else:
+            hostname, port_text = text, ""
+    if not hostname:
+        return None
+    if port_text == "":
+        port = 80
+    elif port_text.isdigit():
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            return None
+    else:
+        return None
+    return hostname, port
+
+
+def host_is_allowed(value: str, port: int, *, allow_remote: bool = False, bind_host: str = "") -> bool:
+    parsed = _parse_host_header(value)
+    if parsed is None:
+        return False
+    hostname, host_port = parsed
+    if host_port != int(port):
+        return False
+    if is_loopback_bind_host(hostname):
+        return True
+    if not allow_remote:
+        return False
+    bind = _strip_host_brackets(bind_host)
+    if bind and bind not in ("0.0.0.0", "::"):
+        return hostname == bind
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
 
 
 MIME_TYPES = {
@@ -66,145 +182,39 @@ MIME_TYPES = {
 }
 
 
-class UploadStore:
-    def __init__(self, data_dir: Path, max_bytes: int | None = None):
-        self.root = Path(data_dir) / "tmp" / "uploads"
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = max_bytes if max_bytes is not None else _max_upload_bytes()
-        self._lock = threading.RLock()
-        self._totals: dict[str, int] = {}
+def _preflight_app_options(library: Any) -> list[dict[str, str]]:
+    apps: list[dict[str, str]] = []
+    for item in library.list_apps():
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        name = str(item.get("name") or item.get("bundle_name") or item.get("id") or "").strip()
+        apps.append({"id": str(item["id"]), "name": name or str(item["id"])})
+    apps.sort(key=lambda item: item["name"].casefold())
+    return apps
 
-    def cleanup_stale(self, max_age_hours: int = 24) -> None:
-        cutoff = time.time() - max_age_hours * 3600
-        try:
-            children = list(self.root.iterdir())
-        except OSError:
-            return
-        for child in children:
-            try:
-                if child.is_dir() and child.stat().st_mtime < cutoff:
-                    shutil.rmtree(child, ignore_errors=True)
-            except OSError:
-                continue
 
-    def _session_dir(self, session_id: str) -> Path:
-        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
-            raise AppError("This upload session is not valid. Choose the file again.", code="upload_not_found", status=404)
-        directory = self.root / session_id
-        if not (directory / "meta.json").is_file():
-            raise AppError("This upload session expired. Choose the file again.", code="upload_not_found", status=404)
-        return directory
-
-    def _meta(self, session_id: str) -> tuple[Path, dict[str, Any]]:
-        directory = self._session_dir(session_id)
-        meta = read_json(directory / "meta.json", None)
-        if not isinstance(meta, dict) or meta.get("kind") not in ("file", "folder"):
-            raise AppError("This upload session is damaged. Choose the file again.", code="upload_not_found", status=404)
-        return directory, meta
-
-    def create(self, kind: str, filename: str) -> dict[str, Any]:
-        if kind not in ("file", "folder"):
-            raise AppError("Upload kind must be “file” or “folder”.", code="invalid_upload")
-        cleaned = sanitize_upload_filename(filename)
-        session_id = secrets.token_hex(12)
-        directory = self.root / session_id
-        (directory / "files").mkdir(parents=True, exist_ok=False)
-        meta = {"kind": kind, "filename": cleaned, "created_at": now_iso()}
-        atomic_write_json(directory / "meta.json", meta)
-        with self._lock:
-            self._totals[session_id] = 0
-        return {"session_id": session_id, "kind": kind, "filename": cleaned, "max_bytes": self.max_bytes}
-
-    def write_file(self, session_id: str, relative: str | None, rfile: BinaryIO, length: int) -> int:
-        directory, meta = self._meta(session_id)
-        files_root = (directory / "files").resolve()
-        if meta["kind"] == "file":
-            relative_path = Path(meta["filename"])
-        else:
-            if not relative:
-                raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
-            relative_path = safe_relative_path(relative)
-        target = (files_root / relative_path).resolve()
-        if files_root not in target.parents:
-            raise AppError("The upload path is unsafe.", code="invalid_path")
-        if length < 0:
-            raise AppError("A valid Content-Length header is required.", code="length_required", status=411)
-        if length > self.max_bytes:
-            raise AppError(
-                f"This file is larger than the {self.max_bytes // (1024 * 1024)} MB upload limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
-                code="upload_too_large",
-                status=413,
-            )
-        old_size = target.stat().st_size if target.is_file() else 0
-        with self._lock:
-            current_total = self._totals.get(session_id, 0)
-            if current_total - old_size + length > self.max_bytes:
-                raise AppError(
-                    f"This upload is larger than the {self.max_bytes // (1024 * 1024)} MB limit. Raise MACRUNNER_MAX_UPLOAD_MB if needed.",
-                    code="upload_too_large",
-                    status=413,
-                )
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise AppError(f"MacRunner could not create an upload folder: {exc}", code="upload_failed") from None
-        temp = target.with_name(f".{target.name}.part-{uuid.uuid4().hex[:8]}")
-        written = 0
-        try:
-            with temp.open("wb") as output:
-                remaining = length
-                while remaining > 0:
-                    chunk = rfile.read(min(CHUNK, remaining))
-                    if not chunk:
-                        break
-                    output.write(chunk)
-                    written += len(chunk)
-                    remaining -= len(chunk)
-            if written != length:
-                raise AppError("The upload ended early. Try again.", code="upload_incomplete")
-            os.replace(temp, target)
-        except AppError:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        except OSError as exc:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise AppError(f"MacRunner could not save the uploaded file: {exc}", code="upload_failed") from None
-        with self._lock:
-            self._totals[session_id] = self._totals.get(session_id, 0) - old_size + length
-        return written
-
-    def prepare_commit(self, session_id: str) -> tuple[dict[str, Any], Path, Path]:
-        directory, meta = self._meta(session_id)
-        files_root = directory / "files"
-        if meta["kind"] == "file":
-            source = files_root / meta["filename"]
-            if not source.is_file():
-                raise AppError("No file was uploaded for this install. Choose the file again.", code="upload_missing")
-            return meta, source, directory
-        if not files_root.is_dir():
-            raise AppError("No folder was uploaded for this install. Choose the folder again.", code="upload_missing")
-        has_file = False
-        for _root, _dirs, files in os.walk(files_root):
-            if files:
-                has_file = True
-                break
-        if not has_file:
-            raise AppError("The uploaded folder is empty.", code="upload_missing")
-        return meta, files_root, directory
-
-    def discard(self, session_id: str) -> None:
-        if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
-            return
-        directory = self.root / session_id
-        shutil.rmtree(directory, ignore_errors=True)
-        with self._lock:
-            self._totals.pop(session_id, None)
+def redact_setup_state(
+    state: Any,
+    *,
+    config: dict[str, Any] | None,
+    secrets: tuple[str, ...],
+) -> Any:
+    """Redact setup status text and log lines before they leave the server."""
+    if not isinstance(state, dict):
+        return state
+    clean = dict(state)
+    for field in ("message", "error"):
+        if isinstance(clean.get(field), str):
+            clean[field] = redact_job_text(clean[field], config=config, extra_secrets=secrets)
+    logs = clean.get("logs")
+    if isinstance(logs, list):
+        clean["logs"] = [
+            redact_job_text(line, config=config, extra_secrets=secrets)
+            if isinstance(line, str)
+            else line
+            for line in logs
+        ]
+    return clean
 
 
 class AppContext:
@@ -213,20 +223,36 @@ class AppContext:
         ensure_dir(self.data_dir)
         ensure_dir(self.data_dir / "tmp")
         self.config_store = ConfigStore(self.data_dir)
+        self.tray_sync: Callable[[bool, int], None] | None = None
         self.library = Library(self.data_dir)
-        self.installer = Installer(self.library, self.data_dir)
+        self.install_logs = InstallLogStore(self.data_dir)
+        self.installer = Installer(self.library, self.data_dir, log_store=self.install_logs)
         self.qemu = QemuManager(self.data_dir, self.config_store)
-        self.vm_gate = OperationGate()
+        self.vm_gate = OperationGate(self.data_dir)
         self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu, gate=self.vm_gate)
         self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner, gate=self.vm_gate)
         self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
-        self.uploads = UploadStore(self.data_dir, max_upload_bytes)
+        self.uploads = ResumableUploadStore(self.data_dir, max_upload_bytes)
+        self.disk = DiskManager(self.data_dir, self.config_store, self.qemu, gate=self.vm_gate)
+        self.storage = StorageManager(self.data_dir, gate=self.vm_gate, upload_max_age_hours=self.uploads.max_age_hours, uploads=self.uploads)
+        self.transfers = TransferManager(self.data_dir, self.runtime, self.uploads, installer=self.installer)
+        self.install_jobs = InstallJobManager(self.uploads, self.installer, self.data_dir)
+        self.launch_jobs = LaunchJobManager(self.runtime, self.data_dir)
+        self.preflight = PreflightManager(self.data_dir, self.runtime, self.library)
+        self.install_queue = InstallQueueManager(self.data_dir, self.library, self.runtime, self.preflight)
         try:
             self.backups.cleanup_stale()
             self.library.cleanup_staging()
             self.uploads.cleanup_stale()
+            self.transfers.cleanup_stale()
+            self.install_jobs.prune()
+            self.launch_jobs.prune()
         except (OSError, AppError):
             pass
+        try:
+            self.qemu.ensure_power_watcher()
+        except Exception:
+            LOG.warning("MacRunner could not check the VM power watcher.", exc_info=True)
 
     def vm_setup_payload(self, full: bool = True, state: dict[str, Any] | None = None) -> dict[str, Any]:
         state = state if state is not None else self.provisioner.status()
@@ -236,12 +262,53 @@ class AppContext:
         return {key: state.get(key) for key in keys}
 
     def backups_payload(self) -> dict[str, Any]:
-        items = self.backups.list()
+        return self.backups.snapshot()
+
+    def storage_payload(self) -> dict[str, Any]:
+        return self.storage.snapshot(setup_active=self.provisioner.is_running())
+
+    def redaction_material(
+        self, extra_secrets: tuple[str, ...] | list[str] = ()
+    ) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+        """Collect saved config and secrets used to redact job, queue, and log output."""
+        config: dict[str, Any] | None = None
+        raw = read_json(self.data_dir / "config.json", None)
+        if isinstance(raw, dict):
+            config = raw
+        else:
+            try:
+                loaded = self.config_store.load()
+                config = loaded if isinstance(loaded, dict) else None
+            except Exception:
+                config = None
+        values: list[str] = list(env_secret_values())
+        for item in extra_secrets or ():
+            if isinstance(item, str) and item:
+                values.append(item)
+        unique: list[str] = []
+        seen: set[str] = set()
+        for value in sorted(values, key=len, reverse=True):
+            if value and value not in seen:
+                seen.add(value)
+                unique.append(value)
+        return config, tuple(unique)
+
+    def jobs_snapshot(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        config, secrets = self.redaction_material(extra_secrets)
+        install = redact_job_json(self.install_jobs.list(), config=config, extra_secrets=secrets)
+        launch = redact_job_json(self.launch_jobs.list(), config=config, extra_secrets=secrets)
+        queue = redact_queue_json(self.install_queue.snapshot(), config=config, extra_secrets=secrets)
         return {
-            "backups": items,
-            "total_bytes": sum(int(item.get("bytes") or 0) for item in items),
-            "dir": str(self.backups.backups_dir),
+            "generated_at": now_iso(),
+            "install": install if isinstance(install, list) else [],
+            "launch": launch if isinstance(launch, list) else [],
+            "install_queue": queue if isinstance(queue, dict) else {"items": []},
+            "transfers": self.transfers.active_jobs(),
+            "active_uploads": self.uploads.active_sessions(),
         }
+
+    def clean_storage(self, ids: list[str] | None = None) -> dict[str, Any]:
+        return self.storage.clean(ids, setup_active=self.provisioner.is_running())
 
     def ssh_key_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -256,8 +323,26 @@ class AppContext:
             info["saved"] = False
         return info
 
-    def diagnostics(self) -> dict[str, Any]:
+    def first_boot_payload(self, setup_state: dict[str, Any] | None = None, status: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = self.config_store.load()
+        setup_state = setup_state if setup_state is not None else self.provisioner.status(cfg=cfg)
+        status = status if status is not None else self.runtime.status(refresh=False, cfg=cfg, setup=setup_state)
+        try:
+            key_info = self.ssh_key_payload()
+        except AppError as exc:
+            key_info = {
+                "exists": False,
+                "key_path": str(managed_key_path(self.data_dir)),
+                "public_key": "",
+                "configured_key_path": str(cfg["runtime"]["ssh"].get("key_path") or ""),
+                "saved": False,
+                "error": exc.message,
+            }
+        return build_first_boot_state(setup=setup_state, runtime=status, ssh_key=key_info)
+
+    def diagnostics(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        cfg = self.config_store.load()
+        redact_config, redact_secrets = self.redaction_material(extra_secrets)
         setup_state = self.provisioner.status(cfg=cfg)
         runtime_state = self.runtime.status(refresh=False, cfg=cfg, setup=setup_state)
         doctor = self.runtime.doctor(refresh=False)
@@ -274,7 +359,7 @@ class AppContext:
             "generated_at": now_iso(),
             "version": __version__,
             "redacted": True,
-            "note": "The Apple OSK, private SSH key, and uploaded files are not included.",
+            "note": "The Apple OSK, proxy password, private SSH key, and uploaded files are not included.",
             "platform": {
                 "system": platform.system(),
                 "release": platform.release(),
@@ -283,12 +368,79 @@ class AppContext:
             },
             "runtime": runtime_state,
             "settings": settings,
+            "startup": startup.startup_status(),
             "doctor": doctor,
-            "vm_setup": setup_state,
+            "vm_setup": redact_setup_state(setup_state, config=redact_config, secrets=redact_secrets),
             "qemu_command": self.qemu.command_preview(cfg),
-            "qemu_log": self.qemu.logs(120),
+            "qemu_log": redact_job_text(
+                self.qemu.logs(120), config=redact_config, extra_secrets=redact_secrets
+            ),
             "backups": backup_items,
             "ssh_key": key_info,
+            "jobs": self.jobs_snapshot(extra_secrets=extra_secrets),
+        }
+
+    def support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[bytes, str]:
+        """Build one redacted ZIP with diagnostics, setup, VM, launch, and install logs."""
+        cfg = self.config_store.load()
+        secrets = [str(item) for item in extra_secrets if item]
+        saved_state = read_json(self.data_dir / "server_state.json", None)
+        if isinstance(saved_state, dict):
+            saved_key = saved_state.get("access_key")
+            if isinstance(saved_key, str) and saved_key:
+                secrets.append(saved_key)
+        diagnostics = self.diagnostics()
+        diagnostics["note"] = (
+            "The Apple OSK, proxy password, private SSH key, access key, and uploaded files are not included."
+        )
+        install_logs: list[tuple[str, str]] = []
+        for item in self.install_logs.list_logs(RECENT_INSTALL_LOG_LIMIT):
+            log_id = str(item.get("id") or "")
+            if not log_id:
+                continue
+            data = self.install_logs.read(log_id)
+            if data is None:
+                continue
+            log_info = data.get("log") if isinstance(data.get("log"), dict) else item
+            install_logs.append(
+                (str(log_info.get("filename") or f"{log_id}.log"), str(data.get("content") or ""))
+            )
+        all_apps_history, all_apps_comparison = self.preflight.all_apps_snapshot()
+        return build_support_bundle(
+            diagnostics=diagnostics,
+            setup_log=build_setup_log(diagnostics),
+            vm_log=self.qemu.export_log(),
+            launch_log=self.runtime.launch_log_text(),
+            install_logs=install_logs,
+            preflight=self.preflight.last_result(),
+            preflight_history=self.preflight.history(),
+            all_apps_history=all_apps_history,
+            all_apps_comparison=all_apps_comparison,
+            clipboard_status=clipboard_status_for_bundle(self.data_dir),
+            jobs=self.jobs_snapshot(),
+            config=cfg,
+            extra_secrets=tuple(secrets),
+        )
+
+    def save_support_bundle(self, extra_secrets: tuple[str, ...] = ()) -> tuple[Path, Path]:
+        """Save the latest support bundle ZIP in the support folder and return both paths."""
+        data, filename = self.support_bundle(extra_secrets=extra_secrets)
+        folder = ensure_dir(self.data_dir / "support")
+        target = folder / filename
+        target.write_bytes(data)
+        return folder, target
+
+    def support_bundle_preview(self, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Return the file list and sizes shown before the support bundle download."""
+        data, filename = self.support_bundle(extra_secrets=extra_secrets)
+        files = support_bundle_entries(data)
+        return {
+            "filename": filename,
+            "download_url": "/api/support/bundle",
+            "note": "Secrets are hidden. The Apple OSK, proxy password, private keys, access key, and URL key values are masked.",
+            "files": files,
+            "file_count": len(files),
+            "total_bytes": sum(item["size_bytes"] for item in files),
         }
 
     def overview(self, refresh: bool = False) -> dict[str, Any]:
@@ -299,7 +451,9 @@ class AppContext:
         running = set(status.get("running_ids") or [])
         for app in apps:
             app["running"] = app["id"] in running
-        extractor = dmg_tool_label()
+        extractor = dmg_tool_label(data_dir=self.data_dir)
+        first_boot = self.first_boot_payload(setup_state=setup_state, status=status)
+        all_apps_history, comparison = self.preflight.all_apps_snapshot()
         return {
             "version": __version__,
             "platform": platform.system(),
@@ -312,18 +466,68 @@ class AppContext:
             },
             "runtime": status,
             "vm_setup": self.vm_setup_payload(full=False, state=setup_state),
+            "first_boot": first_boot,
             "extractor": extractor or "",
             "dmg_reader_ready": bool(extractor),
+            "preflight": {
+                "latest_all_apps": all_apps_history[0] if all_apps_history else None,
+                "comparison": comparison,
+            },
         }
+
+    def latest_preflight_failed_count(self) -> int:
+        runs = self.preflight.all_apps_history()
+        latest = runs[0] if runs else None
+        summary = latest.get("app_summary") if isinstance(latest, dict) else None
+        try:
+            return max(0, int(summary.get("failed") or 0)) if isinstance(summary, dict) else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def sync_tray(self, enabled: bool) -> None:
+        callback = self.tray_sync
+        if callback is None:
+            return
+        try:
+            callback(bool(enabled), self.latest_preflight_failed_count())
+        except Exception:
+            LOG.warning("MacRunner could not update the tray icon.", exc_info=True)
+
+    def refresh_tray(self) -> None:
+        cfg = self.config_store.load()
+        self.sync_tray(bool(cfg.get("runtime", {}).get("start_at_sign_in")))
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ConfigError("Settings must be a JSON object.")
+        if "runtime" not in payload:
+            raise ConfigError("runtime is required.")
+
+        def apply_sign_in(new_config: dict[str, Any], previous: dict[str, Any]) -> None:
+            old_enabled = bool(previous["runtime"].get("start_at_sign_in"))
+            new_enabled = bool(new_config["runtime"].get("start_at_sign_in"))
+            if new_enabled:
+                if new_enabled != old_enabled or startup.startup_status().get("supported"):
+                    startup.sync_start_at_sign_in(True, strict=True)
+            elif old_enabled:
+                startup.sync_start_at_sign_in(False, strict=True)
+
+        updated = self.config_store.update(payload, after_save=apply_sign_in)
+        self.runtime.config_changed()
+        self.sync_tray(bool(updated["runtime"].get("start_at_sign_in")))
+        return self.settings_payload()
 
     def settings_payload(self) -> dict[str, Any]:
         cfg = self.config_store.load()
+        redacted = self.config_store.redacted()
         setup_state = self.provisioner.status(cfg=cfg)
         return {
-            "runtime": self.config_store.redacted()["runtime"],
+            "runtime": redacted["runtime"],
+            "startup": startup.startup_status(),
+            "network": redacted["network"],
             "tools": {
-                "dmg_reader": dmg_tool_label() or "",
-                "sevenzip": find_7zip() or "",
+                "dmg_reader": dmg_tool_label(data_dir=self.data_dir) or "",
+                "sevenzip": find_7zip(self.data_dir) or "",
                 "ssh": find_ssh_tool("ssh") or "",
                 "scp": find_ssh_tool("scp") or "",
                 "qemu": setup_state["checks"].get("qemu_path") or "",
@@ -338,13 +542,69 @@ class AppContext:
         }
 
 
+    def close(self) -> None:
+        """Stop background helpers started by this context."""
+        try:
+            self.install_queue.close()
+        except Exception:
+            pass
+        try:
+            self.runtime.close()
+        except Exception:
+            pass
+
+
 class MacRunnerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], handler: type[BaseHTTPRequestHandler], app_context: AppContext):
-        super().__init__(server_address, handler)
+    def __init__(
+        self,
+        server_address: tuple[Any, ...],
+        handler: type[BaseHTTPRequestHandler],
+        app_context: AppContext,
+        *,
+        access_key: str | None = None,
+        allow_remote: bool = False,
+        bind_host: str = "",
+    ):
         self.app = app_context
+        self.access_key = access_key or secrets.token_urlsafe(32)
+        self.allow_remote = bool(allow_remote)
+        self.bind_host = str(bind_host or "").strip()
+        self.upload_cleanup_stop: threading.Event | None = None
+        self.stopping = threading.Event()
+        self.stream_lock = threading.Lock()
+        self.stream_count = 0
+        super().__init__(server_address, handler)
+
+    def begin_stream(self) -> None:
+        with self.stream_lock:
+            self.stream_count += 1
+
+    def end_stream(self) -> None:
+        with self.stream_lock:
+            self.stream_count = max(0, self.stream_count - 1)
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.stopping.set()
+        stop = getattr(self, "upload_cleanup_stop", None)
+        if stop is not None:
+            stop.set()
+            self.upload_cleanup_stop = None
+        try:
+            self.app.close()
+        except Exception:
+            pass
+        super().server_close()
+
+
+class MacRunnerHTTPServerV6(MacRunnerHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class MacRunnerHandler(BaseHTTPRequestHandler):
@@ -356,7 +616,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     # ---- basic response helpers ---------------------------------------
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        LOG.debug("%s - %s", self.address_string(), fmt % args)
+        message = re.sub(r"(?i)([?&]key=)[^&\s\"]+", r"\1***", fmt % args)
+        LOG.debug("%s - %s", self.address_string(), message)
 
     def _send_bytes(
         self,
@@ -381,7 +642,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
         self.close_connection = True
 
@@ -389,11 +650,39 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8")
 
-    def _send_error_json(self, status: int, message: str, code: str = "error", detail: str = "") -> None:
+    def _send_error_json(self, status: int, message: str, code: str = "error", detail: str = "", data: Any = None) -> None:
         payload: dict[str, Any] = {"error": {"code": code, "message": message}}
         if detail:
             payload["error"]["detail"] = detail
+        if isinstance(data, dict) and data:
+            payload["error"]["data"] = data
         self._send_json(status, payload)
+
+    def _redaction_material(self) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+        return self.app.redaction_material(extra_secrets=(str(self.server.access_key),))
+
+    def _redact_job(self, job: Any, material: tuple[dict[str, Any] | None, tuple[str, ...]] | None = None) -> Any:
+        config, secrets = material if material is not None else self._redaction_material()
+        return redact_job_json(job, config=config, extra_secrets=secrets)
+
+    def _redact_jobs(self, jobs: Any, material: tuple[dict[str, Any] | None, tuple[str, ...]] | None = None) -> Any:
+        config, secrets = material if material is not None else self._redaction_material()
+        clean = redact_job_json(jobs, config=config, extra_secrets=secrets)
+        return clean if isinstance(clean, list) else []
+
+    def _redact_payload_jobs(self, payload: dict[str, Any]) -> dict[str, Any]:
+        material = self._redaction_material()
+        clean = dict(payload)
+        if "job" in clean and clean["job"] is not None:
+            clean["job"] = self._redact_job(clean["job"], material)
+        if isinstance(clean.get("jobs"), list):
+            clean["jobs"] = self._redact_jobs(clean["jobs"], material)
+        return clean
+
+    def _send_queue_json(self, status: int, payload: dict[str, Any]) -> None:
+        config, secrets = self._redaction_material()
+        clean = redact_queue_json(payload, config=config, extra_secrets=secrets)
+        self._send_json(status, clean if isinstance(clean, dict) else payload)
 
     def _send_file(self, path: Path, *, cache: str = "no-cache", csp: bool = False) -> None:
         try:
@@ -472,6 +761,79 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
+    def _require_allowed_host(self) -> None:
+        raw_host = self.headers.get("Host") or ""
+        if host_is_allowed(
+            raw_host,
+            int(self.server.server_address[1]),
+            allow_remote=self.server.allow_remote,
+            bind_host=self.server.bind_host,
+        ):
+            return
+        LOG.warning("Blocked request with invalid Host header: %r", raw_host)
+        raise AppError(
+            "MacRunner refused a request with a host name that is not allowed.",
+            code="host_not_allowed",
+            status=403,
+        )
+
+    def _key_matches(self, candidate: Any) -> bool:
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        try:
+            return secrets.compare_digest(candidate.encode("utf-8"), str(self.server.access_key).encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
+
+    def _cookie_key(self) -> str | None:
+        raw = "; ".join(self.headers.get_all("Cookie") or [])
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(ACCESS_COOKIE)
+        return morsel.value if morsel is not None else None
+
+    def _has_access_key(self) -> bool:
+        return self._key_matches(self.headers.get(ACCESS_KEY_HEADER)) or self._key_matches(self._cookie_key())
+
+    def _require_access_key(self) -> None:
+        if self._has_access_key():
+            return
+        LOG.warning("Blocked request without a valid MacRunner access key.")
+        raise AppError(
+            "MacRunner needs its access key. Open the full link printed in the MacRunner console.",
+            code="access_key_required",
+            status=401,
+        )
+
+    def _send_access_cookie(self) -> None:
+        cookie = f"{ACCESS_COOKIE}={self.server.access_key}; HttpOnly; SameSite=Lax; Path=/"
+        self._send_bytes(
+            303,
+            b"",
+            "text/plain; charset=utf-8",
+            cache="no-store",
+            extra_headers={"Location": "/", "Set-Cookie": cookie},
+        )
+
+    def _bootstrap_access(self, path: str, query: dict[str, list[str]]) -> bool:
+        if path not in ("/", "/index.html") or ACCESS_KEY_PARAM not in query:
+            return False
+        candidate = query[ACCESS_KEY_PARAM][0]
+        if not self._key_matches(candidate):
+            LOG.warning("Rejected a request with a wrong MacRunner access key.")
+            raise AppError(
+                "The MacRunner access key is not valid. Copy the full link from the MacRunner console.",
+                code="access_key_invalid",
+                status=403,
+            )
+        self._send_access_cookie()
+        return True
+
     def _require_same_origin(self) -> None:
         """Block cross-site browser requests to the local API and WebSocket.
 
@@ -483,11 +845,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site == "cross-site":
             raise AppError("MacRunner refused a request from another site.", code="cross_origin_blocked", status=403)
-        if fetch_site == "same-origin":
-            # Browsers set this header themselves and scripts cannot change
-            # it. It stays "same-origin" behind a reverse proxy that rewrites
-            # the Host header (for example a preview URL).
-            return
         if not origin:
             return
         parsed = urlsplit(origin)
@@ -495,10 +852,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         netloc = (parsed.netloc or "").lower()
         if scheme not in ("http", "https") or not netloc:
             raise AppError("MacRunner refused a request from another site.", code="cross_origin_blocked", status=403)
-        host_header = (self.headers.get("Host") or "").strip().lower()
-        forwarded_host = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
-        if netloc == host_header or (forwarded_host and netloc == forwarded_host):
-            return
         hostname = (parsed.hostname or "").lower()
         try:
             port = parsed.port
@@ -506,14 +859,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             port = None
         if port is None:
             port = 443 if scheme == "https" else 80
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        host_parts = _parse_host_header(host_header)
+        if host_parts is not None and (hostname, port) == host_parts:
+            return
         if hostname in ("127.0.0.1", "localhost", "::1") and port == int(self.server.server_address[1]):
             return
-        LOG.warning(
-            "Blocked cross-origin request: origin=%r host=%r forwarded_host=%r",
-            origin,
-            self.headers.get("Host"),
-            self.headers.get("X-Forwarded-Host"),
-        )
+        LOG.warning("Blocked cross-origin request: origin=%r host=%r", origin, self.headers.get("Host"))
         raise AppError("MacRunner refused a request that came from another site.", code="cross_origin_blocked", status=403)
 
     def _dispatch(self, method: str) -> None:
@@ -521,6 +873,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         try:
+            self._require_allowed_host()
+            if method in ("GET", "HEAD") and self._bootstrap_access(path, query):
+                return
+            self._require_access_key()
             if method not in ("GET", "HEAD"):
                 self._require_same_origin()
             if path.startswith("/api/"):
@@ -534,8 +890,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             else:
                 raise AppError("Method not allowed.", code="method_not_allowed", status=405)
         except AppError as exc:
-            self._send_error_json(exc.status, exc.message, exc.code, exc.detail)
-        except (BrokenPipeError, ConnectionResetError):
+            data = getattr(exc, "data", None)
+            if isinstance(data, dict) and ("item" in data or "items" in data):
+                config, secrets = self._redaction_material()
+                data = redact_queue_json(data, config=config, extra_secrets=secrets)
+            self._send_error_json(exc.status, exc.message, exc.code, exc.detail, data=data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
         except Exception:
             LOG.error("Unhandled request error for %s %s\n%s", method, self.path, traceback.format_exc())
@@ -549,9 +909,14 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
         app = self.app
+        if handle_clipboard_api(self, method, path, app):
+            return
         if method == "GET":
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "name": "MacRunner", "version": __version__})
+                return
+            if path == "/api/jobs/stream":
+                self._handle_job_stream(query)
                 return
             if path == "/api/overview":
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -583,22 +948,141 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     lines = int(query.get("lines", ["80"])[0])
                 except ValueError:
                     lines = 80
-                self._send_json(200, {"logs": app.qemu.logs(lines)})
+                config, secrets = self._redaction_material()
+                self._send_json(
+                    200,
+                    {
+                        "logs": redact_job_text(
+                            app.qemu.logs(lines), config=config, extra_secrets=secrets
+                        )
+                    },
+                )
                 return
             if path == "/api/runtime/qemu/command":
                 self._send_json(200, {"command": app.qemu.command_preview()})
                 return
             if path == "/api/runtime/vm/setup":
-                self._send_json(200, app.vm_setup_payload(full=True))
+                config, secrets = self._redaction_material()
+                self._send_json(
+                    200,
+                    redact_setup_state(
+                        app.vm_setup_payload(full=True), config=config, secrets=secrets
+                    ),
+                )
                 return
             if path == "/api/runtime/vm/backups":
                 self._send_json(200, {"ok": True, **app.backups_payload()})
                 return
+            if path == "/api/runtime/vm/disk":
+                self._send_json(200, {"ok": True, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/storage":
+                self._send_json(200, app.storage_payload())
+                return
+            if path == "/api/install/logs":
+                try:
+                    limit = int(query.get("limit", ["20"])[0])
+                except ValueError:
+                    limit = 20
+                config, secrets = self._redaction_material()
+                logs = []
+                for item in app.install_logs.list_logs(limit):
+                    item["export_url"] = f"/api/install/logs/{item['id']}/export"
+                    logs.append(redact_log_meta(item, config=config, extra_secrets=secrets))
+                self._send_json(200, {"ok": True, "logs": logs})
+                return
+            match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})/export", path)
+            if match:
+                self._handle_install_log_export(match.group(1))
+                return
+            match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})", path)
+            if match:
+                item = app.install_logs.read(match.group(1))
+                if item is None:
+                    raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
+                config, secrets = self._redaction_material()
+                safe_item = redact_install_log(item, config=config, extra_secrets=secrets)
+                self._send_json(200, {"ok": True, **(safe_item if isinstance(safe_item, dict) else {})})
+                return
+            if path == "/api/install/jobs":
+                active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
+                material = self._redaction_material()
+                jobs = self._redact_jobs(app.install_jobs.list(active_only=active_only), material)
+                self._send_json(200, {"ok": True, "jobs": jobs})
+                return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
+            if match:
+                job = app.install_jobs.status(match.group(1))
+                if job is None:
+                    raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
+                self._send_json(200, {"ok": True, "job": self._redact_job(job)})
+                return
+            if path == "/api/launch/jobs":
+                active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
+                material = self._redaction_material()
+                jobs = self._redact_jobs(app.launch_jobs.list(active_only=active_only), material)
+                self._send_json(200, {"ok": True, "jobs": jobs})
+                return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})", path)
+            if match:
+                job = app.launch_jobs.status(match.group(1))
+                if job is None:
+                    raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
+                self._send_json(200, {"ok": True, "job": self._redact_job(job)})
+                return
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
+            if match:
+                relative = (query.get("path") or [None])[0]
+                payload = app.uploads.status(match.group(1), relative)
+                self._send_json(200, {"ok": True, **payload})
+                return
+            match = re.fullmatch(r"/api/transfer/download/([a-f0-9]{24})", path)
+            if match:
+                self._handle_download(match.group(1))
+                return
+            if path == "/api/transfer/mac-apps":
+                self._send_json(200, app.transfers.list_mac_apps())
+                return
             if path == "/api/runtime/ssh-key":
                 self._send_json(200, {"ok": True, **app.ssh_key_payload()})
                 return
+            if path == "/api/runtime/preflight":
+                all_apps_history, comparison = app.preflight.all_apps_snapshot()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "result": app.preflight.last_result(),
+                        "history": app.preflight.history(),
+                        "all_apps_history": all_apps_history,
+                        "comparison": comparison,
+                        "apps": _preflight_app_options(app.library),
+                    },
+                )
+                return
+            if path == "/api/install/queue":
+                self._send_queue_json(200, {"ok": True, **app.install_queue.snapshot()})
+                return
+            if path == "/api/support/bundle/preview":
+                self._send_json(
+                    200,
+                    {"ok": True, **app.support_bundle_preview(extra_secrets=(self.server.access_key,))},
+                )
+                return
             if path == "/api/diagnostics":
-                self._send_json(200, app.diagnostics())
+                self._send_json(200, app.diagnostics(extra_secrets=(str(self.server.access_key),)))
+                return
+            if path == "/api/support/bundle":
+                data, filename = app.support_bundle(extra_secrets=(self.server.access_key,))
+                ascii_name = "".join(
+                    ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename
+                ).strip() or "macrunner-support.zip"
+                self._send_bytes(
+                    200,
+                    data,
+                    "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{ascii_name}"'},
+                )
                 return
             if path == "/api/display":
                 target, reason = app.runtime.display_target()
@@ -607,17 +1091,240 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "POST":
+            if path == "/api/support/bundle/open-folder":
+                folder, target = app.save_support_bundle(extra_secrets=(self.server.access_key,))
+                open_folder_in_file_manager(folder)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "opened": True,
+                        "path": str(folder),
+                        "bundle_path": str(target),
+                        "filename": target.name,
+                    },
+                )
+                return
             if path == "/api/install/begin":
                 body = self._read_json()
                 created = app.uploads.create(body.get("kind", ""), body.get("filename", ""))
                 self._send_json(200, created)
                 return
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})/lease", path)
+            if match:
+                body = self._read_optional_json()
+                job_name = body.get("job_name", "")
+                if not isinstance(job_name, str):
+                    raise AppError("job_name must be text.", code="bad_request")
+                result = app.uploads.acquire_lease(match.group(1), job_name)
+                self._send_json(200, result)
+                return
+            match = re.fullmatch(r"/api/runtime/storage/uploads/([a-f0-9]{24})/cancel", path)
+            if match:
+                session_id = match.group(1)
+                canceled = app.transfers.cancel_send(session_id)
+                if not canceled:
+                    canceled = app.install_jobs.cancel_session(session_id)
+                if not canceled:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "canceled": False,
+                            "message": "MacRunner has no running job to cancel for this upload session.",
+                            "snapshot": app.storage_payload(),
+                        },
+                    )
+                    return
+                self._send_json(200, {"ok": True, "canceled": True, "snapshot": app.storage_payload()})
+                return
+            if path == "/api/install/jobs/cancel-all":
+                result = app.install_jobs.cancel_all()
+                payload: dict[str, Any] = {"ok": True, **result, "snapshot": app.storage_payload()}
+                if not result.get("canceled"):
+                    payload["message"] = "MacRunner has no running install jobs to cancel."
+                self._send_json(200, payload)
+                return
+            if path == "/api/install/jobs/clear":
+                result = app.install_jobs.clear_history()
+                payload = self._redact_payload_jobs({"ok": True, **result, "jobs": app.install_jobs.list()})
+                if not result.get("cleared"):
+                    payload["message"] = "MacRunner has no finished install jobs to clear."
+                self._send_json(200, payload)
+                return
+            if path == "/api/launch/jobs/clear":
+                result = app.launch_jobs.clear_history()
+                payload = self._redact_payload_jobs({"ok": True, **result, "jobs": app.launch_jobs.list()})
+                if not result.get("cleared"):
+                    payload["message"] = "MacRunner has no finished launch jobs to clear."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/cancel", path)
+            if match:
+                job_id = match.group(1)
+                if app.install_jobs.status(job_id) is None:
+                    raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
+                canceled = app.install_jobs.cancel(job_id)
+                payload = self._redact_payload_jobs(
+                    {
+                        "ok": True,
+                        "canceled": canceled,
+                        "job": app.install_jobs.status(job_id),
+                        "snapshot": app.storage_payload(),
+                    }
+                )
+                if not canceled:
+                    payload["message"] = "This install job is not running."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/retry", path)
+            if match:
+                job = app.install_jobs.retry(match.group(1))
+                self._send_json(
+                    202,
+                    self._redact_payload_jobs(
+                        {"ok": True, "job": job, "snapshot": app.storage_payload()}
+                    ),
+                )
+                return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/cancel", path)
+            if match:
+                job_id = match.group(1)
+                if app.launch_jobs.status(job_id) is None:
+                    raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
+                canceled = app.launch_jobs.cancel(job_id)
+                payload = self._redact_payload_jobs(
+                    {
+                        "ok": True,
+                        "canceled": canceled,
+                        "job": app.launch_jobs.status(job_id),
+                    }
+                )
+                if not canceled:
+                    payload["message"] = "This launch job is not running."
+                self._send_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/retry", path)
+            if match:
+                job = app.launch_jobs.retry(match.group(1))
+                self._send_json(202, self._redact_payload_jobs({"ok": True, "job": job}))
+                return
+            if path == "/api/install/queue/prune":
+                body = self._read_optional_json()
+                if not isinstance(body, dict):
+                    raise AppError("Use a JSON object for the prune request.", code="bad_request")
+                finished = body.get("finished", True)
+                if finished is not True:
+                    raise AppError("finished must be true.", code="bad_request")
+                payload = app.install_queue.prune_finished()
+                self._send_queue_json(200, {"ok": True, **payload})
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/cancel", path)
+            if match:
+                canceled = app.install_queue.cancel(match.group(1))
+                payload = {"ok": True, "canceled": canceled, **app.install_queue.snapshot()}
+                if not canceled:
+                    payload["message"] = "This Mac install queue item is not running."
+                self._send_queue_json(200, payload)
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/retry", path)
+            if match:
+                item = app.install_queue.retry(match.group(1))
+                self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/move", path)
+            if match:
+                body = self._read_json()
+                payload = app.install_queue.move(match.group(1), body.get("direction"))
+                self._send_queue_json(200, {"ok": True, **payload})
+                return
             if path == "/api/install/commit":
                 self._handle_install_commit()
+                return
+            if path == "/api/runtime/preflight":
+                body = self._read_optional_json()
+                app_id = body.get("app_id")
+                if app_id is not None and not isinstance(app_id, str):
+                    raise AppError("app_id must be text.", code="bad_request")
+                all_apps = body.get("all_apps", False)
+                if not isinstance(all_apps, bool):
+                    raise AppError("all_apps must be true or false.", code="bad_request")
+                recheck_failed = body.get("recheck_failed", False)
+                if not isinstance(recheck_failed, bool):
+                    raise AppError("recheck_failed must be true or false.", code="bad_request")
+                app_ids = body.get("app_ids") if "app_ids" in body else None
+                if app_ids is not None:
+                    if not isinstance(app_ids, list) or any(not isinstance(item, str) for item in app_ids):
+                        raise AppError("app_ids must be a list of app id text.", code="bad_request")
+                    if "all_apps" in body and not all_apps:
+                        raise AppError("all_apps must be true with app_ids.", code="bad_request")
+                if recheck_failed and app_ids is not None:
+                    raise AppError("Choose recheck_failed or app_ids, not both.", code="bad_request")
+                if recheck_failed and "all_apps" in body and not all_apps:
+                    raise AppError("all_apps must be true with recheck_failed.", code="bad_request")
+                if app_id and (all_apps or app_ids is not None or recheck_failed):
+                    raise AppError("Choose one app or all apps, not both.", code="bad_request")
+                result = app.preflight.run(
+                    app_id if app_id else None,
+                    all_apps=all_apps,
+                    app_ids=app_ids,
+                    recheck_failed=recheck_failed,
+                )
+                app.refresh_tray()
+                all_apps_history, comparison = app.preflight.all_apps_snapshot()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "result": result,
+                        "history": app.preflight.history(),
+                        "all_apps_history": all_apps_history,
+                        "comparison": comparison,
+                        "apps": _preflight_app_options(app.library),
+                    },
+                )
+                return
+            if path == "/api/install/queue/pause":
+                body = self._read_json()
+                paused = body.get("paused")
+                if not isinstance(paused, bool):
+                    raise AppError("paused must be true or false.", code="bad_request")
+                app.install_queue.set_paused(paused)
+                self._send_queue_json(200, {"ok": True, **app.install_queue.snapshot()})
+                return
+            if path == "/api/install/queue":
+                body = self._read_json()
+                app_id = body.get("app_id")
+                if not isinstance(app_id, str) or not app_id.strip():
+                    raise AppError("app_id is required.", code="bad_request")
+                item = app.install_queue.add(app_id)
+                self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
+                return
+            if path == "/api/install/pkg-guide":
+                body = self._read_json()
+                session_id = body.get("session_id")
+                if not isinstance(session_id, str):
+                    raise AppError("session_id is required.", code="bad_request")
+                try:
+                    result = app.transfers.send_uploaded(session_id, folder="MacRunner", open_after=True)
+                except TransferError as exc:
+                    if exc.code == "transfer_canceled":
+                        self._send_json(200, {"ok": True, "canceled": True})
+                        return
+                    raise
+                self._send_json(200, {"ok": True, **result})
                 return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})/launch", path)
             if match:
                 self._require_app(match.group(1))
+                body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    job = app.launch_jobs.start(match.group(1))
+                    self._send_json(202, {"ok": True, "job": self._redact_job(job)})
+                    return
                 result = app.runtime.launch(match.group(1))
                 self._send_json(200, {"ok": True, **result})
                 return
@@ -636,7 +1343,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **result, "runtime": app.runtime.status(cfg=app.config_store.load())})
                 return
             if path == "/api/runtime/qemu/stop":
-                result = app.runtime.stop_vm()
+                body = self._read_optional_json()
+                try:
+                    timeout = normalize_shutdown_timeout(body.get("timeout_seconds"))
+                except ValueError as exc:
+                    raise AppError(str(exc), code="bad_request") from None
+                result = app.runtime.stop_vm(timeout=timeout)
                 self._send_json(200, {"ok": True, **result, "runtime": app.runtime.status(cfg=app.config_store.load())})
                 return
             if path == "/api/runtime/vm/setup":
@@ -656,6 +1368,18 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 app.runtime.invalidate()
                 self._send_json(202, {"ok": True, "setup": state})
                 return
+            if path == "/api/runtime/vm/import":
+                body = self._read_optional_json()
+                folder = body.get("path", body.get("folder"))
+                if not isinstance(folder, str):
+                    raise AppError("path is required.", code="bad_request")
+                macos_version = body.get("macos_version")
+                if macos_version is not None and not isinstance(macos_version, str):
+                    raise AppError("Choose macOS Sonoma, Sequoia, or Tahoe.", code="invalid_macos_version")
+                state = app.provisioner.import_existing(folder, macos_version=macos_version or None)
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "setup": state})
+                return
             if path == "/api/runtime/vm/setup/cancel":
                 state = app.provisioner.cancel()
                 app.runtime.invalidate()
@@ -664,19 +1388,111 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/ssh-key":
                 result = ensure_ssh_key(app.data_dir)
                 app.config_store.update({"runtime": {"ssh": {"key_path": result["key_path"]}}})
-                app.runtime.invalidate()
+                app.runtime.config_changed()
                 self._send_json(200, {"ok": True, **result, "saved": True})
                 return
             if path == "/api/runtime/vm/backups":
                 body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    app.backups.start_create(body.get("label"))
+                    self._send_json(202, {"ok": True, **app.backups_payload()})
+                    return
                 backup = app.backups.create(body.get("label"))
                 self._send_json(200, {"ok": True, "backup": backup, **app.backups_payload()})
                 return
+            if path == "/api/runtime/vm/backups/cancel":
+                before_active = app.backups.operation_active()
+                app.backups.cancel()
+                payload = app.backups_payload()
+                operation = payload.get("operation")
+                canceled = bool(before_active and operation and operation.get("status") in ("canceling", "canceled"))
+                self._send_json(200, {"ok": True, "canceled": canceled, **payload})
+                return
             match = re.fullmatch(rf"/api/runtime/vm/backups/({BACKUP_ID_RE.pattern})/restore", path)
             if match:
+                body = self._read_optional_json()
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise AppError("background must be true or false.", code="bad_request")
+                if background:
+                    app.backups.start_restore(match.group(1))
+                    app.runtime.invalidate()
+                    self._send_json(202, {"ok": True, **app.backups_payload()})
+                    return
                 result = app.backups.restore(match.group(1))
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, **result, **app.backups_payload()})
+                return
+            if path == "/api/runtime/vm/disk/check":
+                self._read_optional_json()
+                result = app.disk.check()
+                self._send_json(200, {"ok": True, "check": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/vm/disk/compact":
+                self._read_optional_json()
+                result = app.disk.compact()
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "compact": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/vm/disk/resize":
+                body = self._read_json()
+                result = app.disk.resize(body.get("size_gb"))
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, "resize": result, "disk": app.disk.info()})
+                return
+            if path == "/api/runtime/storage/clean":
+                body = self._read_optional_json()
+                ids = body.get("ids")
+                if ids is not None and (not isinstance(ids, list) or any(not isinstance(item, str) for item in ids)):
+                    raise AppError("ids must be a list of cleanup item names.", code="bad_request")
+                result = app.clean_storage(ids)
+                self._send_json(200, result)
+                return
+            if path == "/api/transfer/send":
+                body = self._read_json()
+                session_id = body.get("session_id")
+                if not isinstance(session_id, str):
+                    raise AppError("session_id is required.", code="bad_request")
+                folder = body.get("folder", "MacRunner")
+                if not isinstance(folder, str):
+                    raise AppError("folder must be text.", code="bad_request")
+                try:
+                    result = app.transfers.send_uploaded(session_id, folder)
+                except TransferError as exc:
+                    if exc.code == "transfer_canceled":
+                        self._send_json(200, {"ok": True, "canceled": True, "snapshot": app.storage_payload()})
+                        return
+                    raise
+                self._send_json(200, result)
+                return
+            if path == "/api/transfer/prepare-download":
+                body = self._read_json()
+                remote_path = body.get("path")
+                if not isinstance(remote_path, str):
+                    raise AppError("Enter a file path on the Mac.", code="bad_request")
+                result = app.transfers.prepare_download(remote_path)
+                self._send_json(200, result)
+                return
+            if path == "/api/transfer/mac-app":
+                body = self._read_json()
+                remote_path = body.get("path")
+                if not isinstance(remote_path, str) or not remote_path.strip():
+                    raise AppError("Choose an app from the Mac.", code="bad_request")
+                try:
+                    result = app.transfers.import_mac_app(remote_path)
+                except AppError as exc:
+                    log_id = str(getattr(exc, "log_id", "") or "")
+                    if log_id:
+                        data = dict(getattr(exc, "data", None) or {})
+                        data["log_id"] = log_id
+                        raise AppError(
+                            exc.message, code=exc.code, status=exc.status, detail=exc.detail, data=data
+                        ) from None
+                    raise
+                self._send_json(200, result)
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
@@ -686,16 +1502,35 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self._handle_upload(match.group(1), query)
                 return
             if path == "/api/settings":
-                body = self._read_json()
-                if "runtime" not in body:
-                    raise ConfigError("runtime is required.")
-                app.config_store.update(body)
-                app.runtime.invalidate()
-                self._send_json(200, app.settings_payload())
+                self._send_json(200, app.update_settings(self._read_json()))
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "DELETE":
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})/lease", path)
+            if match:
+                released = app.uploads.release_lease(match.group(1))
+                self._send_json(200, {"ok": True, "released": released})
+                return
+            match = re.fullmatch(r"/api/runtime/storage/uploads/([a-f0-9]{24})", path)
+            if match:
+                removed = app.uploads.remove_session(match.group(1))
+                self._send_json(200, {"ok": True, **removed, "snapshot": app.storage_payload()})
+                return
+            match = re.fullmatch(r"/api/install/upload/([a-f0-9]{24})", path)
+            if match:
+                try:
+                    app.uploads.remove_session(match.group(1))
+                except AppError as exc:
+                    if exc.code != "upload_not_found":
+                        raise
+                self._send_json(200, {"ok": True, "canceled": True})
+                return
+            match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})", path)
+            if match:
+                removed = app.install_queue.remove(match.group(1))
+                self._send_queue_json(200, {"ok": True, "removed": removed["id"], **app.install_queue.snapshot()})
+                return
             match = re.fullmatch(r"/api/apps/([a-f0-9]{12})", path)
             if match:
                 app_id = match.group(1)
@@ -713,6 +1548,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
         raise AppError("Method not allowed.", code="method_not_allowed", status=405)
 
+    @staticmethod
+    def _upload_int(value: Any, label: str) -> int:
+        if not isinstance(value, str) or not re.fullmatch(r"\d+", value.strip()):
+            raise AppError(f"The upload {label} is not a valid whole number.", code="invalid_offset", status=400)
+        return int(value.strip())
+
     def _handle_upload(self, session_id: str, query: dict[str, list[str]]) -> None:
         app = self.app
         # Look up the session first so we can give useful errors before reading the body.
@@ -724,14 +1565,58 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             length = int(raw_length)
         except ValueError:
             raise AppError("Content-Length is not valid.", code="bad_request") from None
+        if length < 0:
+            raise AppError("Content-Length is not valid.", code="bad_request")
         relative = None
         if meta["kind"] == "folder":
             values = query.get("path", [])
             if not values or not values[0]:
                 raise AppError("A relative file path is required for folder uploads.", code="invalid_path")
             relative = values[0]
-        written = app.uploads.write_file(session_id, relative, self.rfile, length)
-        self._send_json(200, {"ok": True, "received": written})
+
+        content_range = (self.headers.get("Content-Range") or "").strip()
+        offset_raw = (query.get("offset") or [None])[0]
+        total_raw = (query.get("total") or [None])[0]
+
+        # Older clients send the whole file in one PUT without offset or total.
+        if not content_range and offset_raw is None and total_raw is None:
+            written = app.uploads.write_file(session_id, relative, self.rfile, length)
+            self._send_json(200, {"ok": True, "received": written})
+            return
+
+        if content_range:
+            match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", content_range)
+            if match is None:
+                raise AppError("The Content-Range header is not valid.", code="invalid_offset", status=400)
+            start = int(match.group(1))
+            end = int(match.group(2))
+            if end < start or end - start + 1 != length:
+                raise AppError("The Content-Range header does not match the chunk size.", code="invalid_offset", status=400)
+            offset = start
+            total = None if match.group(3) == "*" else int(match.group(3))
+            if total is not None and end + 1 > total:
+                raise AppError("The upload chunk goes past the declared file size.", code="upload_size_mismatch", status=400)
+        else:
+            offset = self._upload_int(offset_raw, "offset") if offset_raw is not None else 0
+            total = self._upload_int(total_raw, "size") if total_raw is not None else None
+            if total is not None and offset + length > total:
+                raise AppError("The upload chunk goes past the declared file size.", code="upload_size_mismatch", status=400)
+
+        try:
+            payload = app.uploads.write_chunk(session_id, relative, offset, self.rfile, length, total=total)
+        except AppError as exc:
+            uploaded = getattr(exc, "uploaded", None)
+            if uploaded is not None:
+                self._send_json(
+                    exc.status,
+                    {
+                        "error": {"code": exc.code, "message": exc.message, "uploaded": uploaded},
+                        "uploaded": uploaded,
+                    },
+                )
+                return
+            raise
+        self._send_json(200, payload)
 
     def _handle_install_commit(self) -> None:
         app = self.app
@@ -739,7 +1624,19 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         session_id = body.get("session_id")
         if not isinstance(session_id, str):
             raise AppError("session_id is required.", code="bad_request")
+        background = body.get("background", False)
+        if not isinstance(background, bool):
+            raise AppError("background must be true or false.", code="bad_request")
+        if background:
+            job = app.install_jobs.start(session_id)
+            self._send_json(202, {"ok": True, "job": self._redact_job(job)})
+            return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
+        claim = getattr(app.uploads, "claim_owner", None)
+        release = getattr(app.uploads, "release_owner", None)
+        if callable(claim):
+            claim(session_id, str(meta.get("filename") or "Install job"), kind="install")
+        keep_upload = False
         try:
             if meta["kind"] == "file":
                 result = app.installer.install_path(source, move_source=True)
@@ -753,8 +1650,212 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     target = source
                 result = app.installer.install_path(target, move_source=False)
             self._send_json(200, {"ok": True, **result})
+        except AppError as exc:
+            if exc.code == "pkg_only_dmg":
+                keep_upload = True
+                data = dict(getattr(exc, "data", None) or {})
+                data["session_id"] = session_id
+                log_id = str(getattr(exc, "log_id", "") or "")
+                if log_id:
+                    data["log_id"] = log_id
+                raise AppError(exc.message, code=exc.code, status=exc.status, detail=exc.detail, data=data) from None
+            raise
         finally:
-            app.uploads.discard(session_id)
+            if not keep_upload:
+                app.uploads.discard(session_id)
+            if callable(release):
+                release(session_id)
+
+    def _handle_job_stream(self, query: dict[str, list[str]]) -> None:
+        if self.command != "GET":
+            raise AppError("Job streams require GET.", code="method_not_allowed", status=405)
+        self._require_same_origin()
+        app = self.app
+        raw_all = (query.get("all") or [""])[0].strip().lower()
+        all_jobs = raw_all in ("1", "true", "yes")
+        requested: list[str] = []
+        for chunk in query.get("ids") or []:
+            for part in str(chunk).split(","):
+                text = part.strip()
+                if text:
+                    requested.append(text)
+        if all_jobs and requested:
+            raise AppError("Choose job ids or all, not both.", code="bad_request", status=400)
+        if not all_jobs and not requested:
+            raise AppError("Choose one or more job ids, or all.", code="bad_request", status=400)
+        if len(requested) > JOB_STREAM_MAX_IDS:
+            raise AppError("Too many job ids for one stream.", code="bad_request", status=400)
+        ids: list[str] = []
+        for value in requested:
+            if not JOB_ID_RE.fullmatch(value):
+                raise AppError("Job ids must be 16 lowercase hex characters.", code="bad_request", status=400)
+            if value not in ids:
+                ids.append(value)
+
+        def resolve(job_id: str) -> dict[str, Any] | None:
+            job = app.install_jobs.status(job_id)
+            if job is not None:
+                return job
+            return app.launch_jobs.status(job_id)
+
+        if not all_jobs:
+            for job_id in ids:
+                if resolve(job_id) is None:
+                    raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
+
+        config, secrets = self._redaction_material()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.wfile.flush()
+        except OSError:
+            return
+        self.server.begin_stream()
+        try:
+            self._stream_job_events(app, ids, all_jobs, resolve, config, secrets)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self.server.end_stream()
+            self.close_connection = True
+
+    def _stream_client_gone(self) -> bool:
+        try:
+            readable, _writable, _errors = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return not self.connection.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            return True
+
+    def _stream_job_events(
+        self,
+        app: AppContext,
+        ids: list[str],
+        all_jobs: bool,
+        resolve: Callable[[str], dict[str, Any] | None],
+        config: dict[str, Any] | None,
+        secrets: tuple[str, ...],
+    ) -> None:
+        def emit(event: str, data: Any) -> None:
+            text = (
+                f"event: {event}\n"
+                f"data: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            )
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
+        sent: dict[str, str] = {}
+        started = time.monotonic()
+        last_write = started
+        while True:
+            if self._stream_client_gone() or self.server.stopping.is_set():
+                return
+            current: list[tuple[str, dict[str, Any]]] = []
+            if all_jobs:
+                for job in app.install_jobs.list():
+                    if isinstance(job, dict) and job.get("id"):
+                        current.append((str(job["id"]), job))
+                for job in app.launch_jobs.list():
+                    if isinstance(job, dict) and job.get("id"):
+                        current.append((str(job["id"]), job))
+            else:
+                for job_id in ids:
+                    job = resolve(job_id)
+                    if job is None:
+                        emit("missing", {"id": job_id})
+                        return
+                    current.append((job_id, job))
+            for job_id, job in current:
+                safe = redact_job_json(job, config=config, extra_secrets=secrets)
+                if not isinstance(safe, dict):
+                    continue
+                encoded = json.dumps(
+                    safe, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                )
+                if sent.get(job_id) == encoded:
+                    continue
+                emit("job", safe)
+                sent[job_id] = encoded
+                last_write = time.monotonic()
+            running = any(
+                str(job.get("status") or "") == "running" for _job_id, job in current
+            )
+            if not running:
+                emit("end", {"ok": True})
+                return
+            now = time.monotonic()
+            if now - started >= JOB_STREAM_MAX_SECONDS:
+                emit("closed", {"ok": True, "reason": "stream_limit"})
+                return
+            if self.server.stopping.is_set():
+                return
+            if now - last_write >= JOB_STREAM_HEARTBEAT_SECONDS:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                last_write = time.monotonic()
+            time.sleep(JOB_STREAM_POLL_SECONDS)
+            if self.server.stopping.is_set() or self._stream_client_gone():
+                return
+
+    def _handle_install_log_export(self, log_id: str) -> None:
+        item = self.app.install_logs.export_path(log_id)
+        if item is None:
+            raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
+        path, filename = item
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raise AppError("This install log could not be read.", code="install_log_not_found", status=404) from None
+        config, secrets = self._redaction_material()
+        text = redact_job_text(raw.decode("utf-8", errors="replace"), config=config, extra_secrets=secrets)
+        data = text.encode("utf-8")
+        ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename).strip() or "macrunner-install.log"
+        self._send_bytes(
+            200,
+            data,
+            "text/plain; charset=utf-8",
+            extra_headers={"Content-Disposition": f'attachment; filename="{ascii_name}"'},
+        )
+
+    def _handle_download(self, token: str) -> None:
+        app = self.app
+        path, meta = app.transfers.download_path(token)
+        try:
+            self._send_download_file(path, str(meta.get("filename") or "download"))
+        finally:
+            app.transfers.discard_download(token)
+
+    def _send_download_file(self, path: Path, filename: str) -> None:
+        try:
+            handle = path.open("rb")
+        except OSError:
+            raise AppError("This download expired. Prepare it again.", code="transfer_not_found", status=404) from None
+        with handle:
+            size = path.stat().st_size
+            ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else "_" for ch in filename).strip() or "download"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    shutil.copyfileobj(handle, self.wfile, length=1024 * 1024)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+            self.close_connection = True
 
     # ---- static files ---------------------------------------------------
 
@@ -830,6 +1931,32 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         LOG.info("VNC WebSocket bridge closed")
 
 
-def make_server(host: str, port: int, app_context: AppContext | None = None, data_dir: Path | None = None) -> MacRunnerHTTPServer:
+def make_server(
+    host: str,
+    port: int,
+    app_context: AppContext | None = None,
+    data_dir: Path | None = None,
+    *,
+    access_key: str | None = None,
+    allow_remote: bool = False,
+) -> MacRunnerHTTPServer:
+    host_text = str(host).strip() if host is not None else ""
+    ensure_bind_allowed(host_text, allow_remote)
+    key = secrets.token_urlsafe(32) if access_key is None else str(access_key)
+    if not key:
+        raise ValueError("access_key must not be empty")
+    bind_host = host_text[1:-1] if host_text.startswith("[") and host_text.endswith("]") else host_text
     context = app_context or AppContext(data_dir)
-    return MacRunnerHTTPServer((host, int(port)), MacRunnerHandler, context)
+    server_class = MacRunnerHTTPServerV6 if ":" in bind_host else MacRunnerHTTPServer
+    address: tuple[Any, ...] = (bind_host, int(port), 0, 0) if ":" in bind_host else (bind_host, int(port))
+    server = server_class(
+        address,
+        MacRunnerHandler,
+        context,
+        access_key=key,
+        allow_remote=allow_remote,
+        bind_host=bind_host,
+    )
+    context.install_queue.start()
+    server.upload_cleanup_stop = context.uploads.start_cleanup_timer()
+    return server

@@ -3,15 +3,16 @@
 Checks that this Windows PC is ready to run MacRunner and its local macOS VM.
 
 .DESCRIPTION
-Runs quick checks and prints PASS or FAIL for each one:
+Runs quick checks and prints PASS, WARN, or FAIL for each one:
 - Windows 10 or 11, 64-bit
 - Python 3.10 or newer
 - MacRunner program files and Python package
-- 7-Zip
+- 7-Zip (warns if it is not installed yet; VM setup downloads it)
 - Windows Hypervisor Platform (WHPX)
 - VM setup readiness (QEMU, OpenCore, macOS recovery image, disk, OVMF, OSK)
 
-Exit code 0 means every check passed. Exit code 1 means at least one failed.
+Exit code 0 means no check failed. Warnings do not fail the test. Exit code 1
+means at least one check failed.
 
 Run this script with smoke-test.cmd, or from PowerShell:
   powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1
@@ -217,6 +218,9 @@ function Find-SevenZip {
         $candidates += (Join-Path $env:LOCALAPPDATA "Programs\7-Zip\7z.exe")
         $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\7z.exe")
     }
+    $dataRoot = $env:MACRUNNER_HOME
+    if (-not $dataRoot -and $env:LOCALAPPDATA) { $dataRoot = Join-Path $env:LOCALAPPDATA "MacRunner" }
+    if ($dataRoot) { $candidates += (Join-Path $dataRoot "tools\7zip\7z.exe") }
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
@@ -278,7 +282,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $packageDir "__init__.py") -PathType
 # 4. 7-Zip.
 $sevenZip = Find-SevenZip
 if (-not $sevenZip) {
-    Write-Result "7-Zip" "FAIL" "7-Zip was not found." "Install 7-Zip from https://www.7-zip.org/ or run install.cmd. Set MACRUNNER_7Z to the full path of 7z.exe if it is in a custom folder."
+    Write-Result "7-Zip" "WARN" "7-Zip is not installed yet." "Open MacRunner, go to Runtime, and click Prepare macOS VM. MacRunner downloads a checked copy of 7-Zip automatically during VM setup. Or install 7-Zip from https://www.7-zip.org/."
 } else {
     $zipResult = Invoke-Captured -FilePath $sevenZip -Arguments @("i")
     if ($zipResult.Code -eq 0) {
@@ -287,7 +291,7 @@ if (-not $sevenZip) {
         if ($versionLine) { $versionText = (([string]$versionLine) -split "\s+:\s+")[0].Trim() }
         Write-Result "7-Zip" "PASS" ("{0} ({1})" -f $versionText, $sevenZip)
     } else {
-        Write-Result "7-Zip" "FAIL" ("7-Zip was found at {0} but did not run (exit code {1})." -f $sevenZip, $zipResult.Code) "Install 7-Zip again from https://www.7-zip.org/."
+        Write-Result "7-Zip" "FAIL" ("7-Zip was found at {0} but did not run (exit code {1})." -f $sevenZip, $zipResult.Code) "Open MacRunner and click Prepare macOS VM to replace a broken MacRunner 7-Zip copy, or install 7-Zip again from https://www.7-zip.org/."
     }
 }
 

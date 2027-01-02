@@ -1,9 +1,11 @@
 """Tests for settings validation and the QEMU command builder."""
 
 import json
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -13,13 +15,23 @@ from macrunner.config import (
     ACCELERATORS,
     DEFAULT_CPU_MODEL,
     DEFAULT_CONFIG,
+    GB_BYTES,
     ConfigError,
     ConfigStore,
+    backup_limits,
     normalize_config,
     parse_extra_args,
     redact_config,
 )
-from macrunner.qemu import QemuError, QemuManager, _mask_osk, find_qemu
+from macrunner.qemu import (
+    DEFAULT_SHUTDOWN_TIMEOUT,
+    MAX_SHUTDOWN_TIMEOUT,
+    QemuError,
+    QemuManager,
+    _mask_osk,
+    find_qemu,
+    normalize_shutdown_timeout,
+)
 
 TEST_OSK = "TEST-OSK-" + "A" * 55
 assert len(TEST_OSK) == 64
@@ -27,6 +39,55 @@ assert len(TEST_OSK) == 64
 
 def fresh_config(tmp: Path) -> ConfigStore:
     return ConfigStore(tmp)
+
+
+class FakeQmpServer:
+    """Small QMP server for testing the real command handshake and order."""
+
+    def __init__(self):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self.commands: list[str] = []
+        self.connections = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _address = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            with conn:
+                stream = conn.makefile("rwb", buffering=0)
+                stream.write(json.dumps({"QMP": {"version": {}, "capabilities": []}}).encode() + b"\n")
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        break
+                    request = json.loads(line.decode())
+                    command = str(request.get("execute"))
+                    self.commands.append(command)
+                    stream.write(json.dumps({"return": {}, "id": request.get("id")}).encode() + b"\n")
+                    if command == "quit":
+                        self._stop.set()
+                        break
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(2)
 
 
 class ConfigTests(unittest.TestCase):
@@ -44,6 +105,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(qemu["osk"], "")
         self.assertEqual(qemu["accelerator"], "whpx")
         self.assertEqual(qemu["disk_format"], "qcow2")
+        self.assertEqual(qemu["backup_keep"], 5)
+        self.assertEqual(qemu["backup_max_gb"], 0)
+        self.assertEqual(cfg["network"], {"proxy_url": "", "proxy_username": "", "proxy_password": "", "no_proxy": ""})
+        self.assertFalse(cfg["runtime"]["auto_start_vm"])
+        self.assertFalse(cfg["runtime"]["auto_connect_display"])
+        self.assertFalse(cfg["runtime"]["stop_vm_on_exit"])
+        self.assertFalse(cfg["runtime"]["start_at_sign_in"])
         self.assertEqual(qemu["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertEqual(DEFAULT_CONFIG["runtime"]["qemu"]["cpu_model"], DEFAULT_CPU_MODEL)
         self.assertNotIn("Penryn", DEFAULT_CPU_MODEL)
@@ -53,6 +121,35 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(ACCELERATORS, ("whpx", "kvm", "hvf", "tcg"))
         self.assertEqual(normalize_config({"runtime": {"qemu": {"vm_macos_version": "tahoe"}}})["runtime"]["qemu"]["vm_macos_version"], "tahoe")
         self.assertEqual(normalize_config({"runtime": {"qemu": {"installer_image": "/data/BaseSystem.img"}}})["runtime"]["qemu"]["installer_image"], "/data/BaseSystem.img")
+
+    def test_backup_retention_and_storage_settings(self):
+        cfg = normalize_config({"runtime": {"qemu": {"backup_keep": 0, "backup_max_gb": "12.5"}}})
+        qemu = cfg["runtime"]["qemu"]
+        self.assertEqual(qemu["backup_keep"], 0)
+        self.assertEqual(qemu["backup_max_gb"], 12.5)
+        self.assertEqual(backup_limits(cfg), (0, int(12.5 * GB_BYTES)))
+        tiny = normalize_config({"runtime": {"qemu": {"backup_max_gb": 1e-12}}})
+        self.assertEqual(backup_limits(tiny), (5, 1))
+        updated = normalize_config({"runtime": {"qemu": {"memory_mb": 8192}}}, cfg)
+        self.assertEqual(updated["runtime"]["qemu"]["backup_keep"], 0)
+        self.assertEqual(updated["runtime"]["qemu"]["backup_max_gb"], 12.5)
+        self.assertEqual(normalize_config({"runtime": {"qemu": {"backup_keep": 100, "backup_max_gb": 4096}}})["runtime"]["qemu"]["backup_keep"], 100)
+
+        bad_payloads = {
+            "keep negative": {"backup_keep": -1},
+            "keep high": {"backup_keep": 101},
+            "keep text": {"backup_keep": "many"},
+            "keep bool": {"backup_keep": True},
+            "limit negative": {"backup_max_gb": -1},
+            "limit high": {"backup_max_gb": 4097},
+            "limit text": {"backup_max_gb": "big"},
+            "limit bool": {"backup_max_gb": True},
+            "limit infinite": {"backup_max_gb": float("inf")},
+        }
+        for label, values in bad_payloads.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ConfigError):
+                    normalize_config({"runtime": {"qemu": values}})
 
     def test_partial_input_merges_previous_values(self):
         previous = normalize_config({"runtime": {"qemu": {"osk": TEST_OSK, "memory_mb": 12288, "vm_macos_version": "sonoma"}}})
@@ -75,6 +172,131 @@ class ConfigTests(unittest.TestCase):
             normalize_config({"runtime": {"qemu": {"osk": 12345}}}, cfg)
         with self.assertRaises(ConfigError):
             normalize_config({"runtime": {"qemu": {"osk": "A" * 257}}})
+
+    def test_daily_use_settings(self):
+        cfg = normalize_config(
+            {
+                "runtime": {
+                    "auto_start_vm": True,
+                    "auto_connect_display": True,
+                    "stop_vm_on_exit": True,
+                    "start_at_sign_in": True,
+                }
+            }
+        )
+        self.assertTrue(cfg["runtime"]["auto_start_vm"])
+        self.assertTrue(cfg["runtime"]["auto_connect_display"])
+        self.assertTrue(cfg["runtime"]["stop_vm_on_exit"])
+        self.assertTrue(cfg["runtime"]["start_at_sign_in"])
+        partial = normalize_config({"runtime": {"auto_connect_display": False}}, cfg)
+        self.assertTrue(partial["runtime"]["auto_start_vm"])
+        self.assertFalse(partial["runtime"]["auto_connect_display"])
+        self.assertTrue(partial["runtime"]["stop_vm_on_exit"])
+        self.assertTrue(partial["runtime"]["start_at_sign_in"])
+        for field in ("auto_start_vm", "auto_connect_display", "stop_vm_on_exit", "start_at_sign_in"):
+            for value in ("true", 1, 0, None, [], {}):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ConfigError):
+                        normalize_config({"runtime": {field: value}})
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.update({"runtime": {"auto_start_vm": True, "stop_vm_on_exit": True}})
+            stored = store.load()["runtime"]
+            self.assertTrue(stored["auto_start_vm"])
+            self.assertFalse(stored["auto_connect_display"])
+            self.assertTrue(stored["stop_vm_on_exit"])
+            redacted = store.redacted()["runtime"]
+            self.assertTrue(redacted["auto_start_vm"])
+            self.assertTrue(redacted["stop_vm_on_exit"])
+            self.assertNotIn("auto_start_vm_configured", redacted)
+
+    def test_proxy_settings_and_redaction(self):
+        cfg = normalize_config(
+            {
+                "runtime": {},
+                "network": {
+                    "proxy_url": " http://Proxy.Example:8080/ ",
+                    "proxy_username": " alice ",
+                    "proxy_password": " secret value ",
+                    "no_proxy": "Localhost, .Corp.Example",
+                },
+            }
+        )
+        self.assertEqual(cfg["network"]["proxy_url"], "http://proxy.example:8080")
+        self.assertEqual(cfg["network"]["proxy_username"], "alice")
+        self.assertEqual(cfg["network"]["proxy_password"], " secret value ")
+        self.assertEqual(cfg["network"]["no_proxy"], "localhost, .corp.example")
+        redacted = redact_config(cfg)
+        self.assertEqual(redacted["network"]["proxy_password"], "")
+        self.assertTrue(redacted["network"]["proxy_password_configured"])
+        self.assertNotIn("secret value", json.dumps(redacted))
+        self.assertEqual(cfg["network"]["proxy_password"], " secret value ")
+        self.assertNotIn("proxy_password_configured", cfg["network"])
+
+        kept = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": "", "no_proxy": "localhost"}},
+            cfg,
+        )
+        self.assertEqual(kept["network"]["proxy_password"], " secret value ")
+        self.assertEqual(kept["network"]["no_proxy"], "localhost")
+        changed = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "bob", "proxy_password": ""}},
+            cfg,
+        )
+        self.assertEqual(changed["network"]["proxy_username"], "bob")
+        self.assertEqual(changed["network"]["proxy_password"], " secret value ")
+        cleared = normalize_config(
+            {"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": ""}},
+            cfg,
+            clear_proxy_password=True,
+        )
+        self.assertEqual(cleared["network"]["proxy_username"], "")
+        self.assertEqual(cleared["network"]["proxy_password"], "")
+        self.assertFalse(redact_config(cleared)["network"]["proxy_password_configured"])
+        no_proxy_cfg = normalize_config({"runtime": {}, "network": {"proxy_url": ""}}, cfg)
+        self.assertEqual(no_proxy_cfg["network"]["proxy_url"], "")
+        self.assertEqual(no_proxy_cfg["network"]["proxy_username"], "")
+        self.assertEqual(no_proxy_cfg["network"]["proxy_password"], "")
+        self.assertEqual(no_proxy_cfg["network"]["no_proxy"], "localhost, .corp.example")
+
+        bad_networks = {
+            "https scheme": {"proxy_url": "https://proxy.example:8080"},
+            "credentials in url": {"proxy_url": "http://alice:secret@proxy.example:8080"},
+            "path": {"proxy_url": "http://proxy.example:8080/path"},
+            "username only": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice"},
+            "password only": {"proxy_url": "http://proxy.example:8080", "proxy_password": "secret"},
+            "bad bypass": {"proxy_url": "http://proxy.example:8080", "no_proxy": "bad/host"},
+            "username type": {"proxy_username": 5},
+            "password type": {"proxy_password": 5},
+            "no_proxy type": {"no_proxy": 5},
+            "url type": {"proxy_url": 5},
+        }
+        for label, network in bad_networks.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ConfigError):
+                    normalize_config({"runtime": {}, "network": network})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(Path(tmp))
+            store.update(
+                {
+                    "runtime": {},
+                    "network": {
+                        "proxy_url": "http://proxy.example:8080",
+                        "proxy_username": "alice",
+                        "proxy_password": "saved-secret",
+                        "no_proxy": "localhost",
+                    },
+                }
+            )
+            self.assertNotIn("saved-secret", json.dumps(store.redacted()))
+            self.assertEqual(store.load()["network"]["proxy_password"], "saved-secret")
+            store.update({"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080", "proxy_username": "alice", "proxy_password": ""}})
+            self.assertEqual(store.load()["network"]["proxy_password"], "saved-secret")
+            store.update({"runtime": {}, "network": {"proxy_url": "http://proxy.example:8080"}, "clear_proxy_password": True})
+            self.assertEqual(store.load()["network"]["proxy_username"], "")
+            self.assertEqual(store.load()["network"]["proxy_password"], "")
+            self.assertFalse(store.redacted()["network"]["proxy_password_configured"])
 
     def test_redaction(self):
         cfg = normalize_config({"runtime": {"qemu": {"osk": TEST_OSK}}})
@@ -167,6 +389,40 @@ class ConfigStoreTests(unittest.TestCase):
             self.assertFalse((root / "config.json").exists())
             (root / "config.json").write_text("{not valid json")
             self.assertEqual(ConfigStore(root).load()["runtime"]["mode"], "qemu")
+
+    def test_update_rolls_back_when_after_save_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ConfigStore(root)
+            store.update({"runtime": {"auto_start_vm": True}})
+            seen: list[tuple[bool, bool]] = []
+
+            def fail(new_config, previous):
+                seen.append((new_config["runtime"]["start_at_sign_in"], previous["runtime"]["start_at_sign_in"]))
+                raise ConfigError("registry locked")
+
+            with self.assertRaises(ConfigError):
+                store.update({"runtime": {"start_at_sign_in": True}}, after_save=fail)
+            self.assertEqual(seen, [(True, False)])
+            loaded = store.load()
+            self.assertTrue(loaded["runtime"]["auto_start_vm"])
+            self.assertFalse(loaded["runtime"]["start_at_sign_in"])
+            on_disk = json.loads((root / "config.json").read_text())
+            self.assertTrue(on_disk["runtime"]["auto_start_vm"])
+            self.assertFalse(on_disk["runtime"]["start_at_sign_in"])
+            self.assertFalse(ConfigStore(root).load()["runtime"]["start_at_sign_in"])
+
+    def test_update_does_not_call_after_save_when_the_write_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ConfigStore(root)
+            after_save = mock.Mock()
+            with mock.patch("macrunner.config.atomic_write_json", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    store.update({"runtime": {"start_at_sign_in": True}}, after_save=after_save)
+            after_save.assert_not_called()
+            self.assertFalse(store.load()["runtime"]["start_at_sign_in"])
+            self.assertFalse((root / "config.json").exists())
 
 
 class QemuCommandTests(unittest.TestCase):
@@ -376,6 +632,34 @@ class QemuCommandTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "installer_missing")
         self.assertIn("Prepare macOS VM", ctx.exception.message)
 
+    def test_start_already_running_ensures_power_watcher(self):
+        self.qemu.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.qemu.state_path.write_text(
+            json.dumps({"pid": 4242, "command": "old qemu command", "started_at": "2026-01-01T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch(
+            "macrunner.qemu.is_windows", return_value=False
+        ), mock.patch("macrunner.power.ensure_process_watcher") as ensure:
+            result = self.qemu.start(self.cfg)
+        self.assertTrue(result["already_running"])
+        self.assertEqual(result["pid"], 4242)
+        ensure.assert_called_once_with(
+            4242, "MacRunner macOS VM is running", lock_path=self.root / "vm" / "power_watch.lock"
+        )
+
+    def test_power_supervisor_repairs_watcher_until_vm_exits(self):
+        stop = mock.Mock()
+        stop.wait.side_effect = [False, False, False]
+        lock_path = self.root / "vm" / "power_watch.lock"
+        with mock.patch("macrunner.qemu._pid_is_qemu", side_effect=[True, True, False]), mock.patch(
+            "macrunner.power.ensure_process_watcher"
+        ) as ensure:
+            self.qemu._power_supervise(4242, lock_path, stop)
+        self.assertEqual(ensure.call_count, 2)
+        ensure.assert_called_with(4242, "MacRunner macOS VM is running", lock_path=lock_path)
+        self.assertEqual(stop.wait.call_count, 3)
+
     def test_start_refuses_when_not_set_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -408,11 +692,181 @@ class QemuCommandTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 sleeper.kill()
 
+    def _seed_running_state(self, pid: int = 4242) -> None:
+        self.qemu.state_path.write_text(
+            json.dumps({"pid": pid, "command": "old qemu command", "started_at": "2026-01-01T00:00:00Z"}),
+            encoding="utf-8",
+        )
+
     def test_stop_when_not_running(self):
         result = self.qemu.stop(self.cfg)
         self.assertTrue(result["stopped"])
         self.assertFalse(result["was_running"])
+        self.assertEqual(result["shutdown"], "not_running")
+        self.assertFalse(result["forced"])
+        self.assertEqual(result["timeout_seconds"], DEFAULT_SHUTDOWN_TIMEOUT)
         self.assertEqual(self.qemu.logs(10), "")
+
+    def test_stop_requests_clean_shutdown_and_exits_without_force(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=True
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", return_value=True) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=7.5)
+        self.assertTrue(result["stopped"])
+        self.assertTrue(result["was_running"])
+        self.assertEqual(result["shutdown"], "clean")
+        self.assertFalse(result["forced"])
+        self.assertEqual(result["timeout_seconds"], 7.5)
+        self.assertFalse(result["running"])
+        qmp.assert_called_once_with(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5)
+        wait.assert_called_once_with(4242, 7.5)
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_forces_qemu_after_timeout(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=4.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(result["timeout_seconds"], 4.0)
+        self.assertFalse(result["running"])
+        self.assertEqual(
+            qmp.call_args_list,
+            [
+                mock.call(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5),
+                mock.call(4455, ["qmp_capabilities", "quit"], timeout=2.5),
+            ],
+        )
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 4.0), mock.call(4242, 3.0)])
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_kills_qemu_when_quit_does_not_exit(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ), mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 1.0), mock.call(4242, 3.0), mock.call(4242, 3.0)])
+        kill.assert_called_once_with(4242)
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_kills_qemu_when_quit_qmp_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[False, False]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=0.0)
+        self.assertEqual(result["shutdown"], "forced")
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 0.0), mock.call(4242, 3.0)])
+        kill.assert_called_once_with(4242)
+        self.assertEqual(qmp.call_args_list[0], mock.call(4455, ["qmp_capabilities", "system_powerdown"], timeout=2.5))
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_waits_full_timeout_even_when_powerdown_qmp_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[False, True]
+        ) as qmp, mock.patch.object(self.qemu, "_wait_exit", side_effect=[False, True]) as wait, mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=2.0)
+        self.assertTrue(result["forced"])
+        self.assertEqual(wait.call_args_list, [mock.call(4242, 2.0), mock.call(4242, 3.0)])
+        kill.assert_not_called()
+        self.assertIn(mock.call(4455, ["qmp_capabilities", "quit"], timeout=2.5), qmp.call_args_list)
+
+    def test_stop_reports_exited_when_powerdown_is_not_delivered(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=False
+        ), mock.patch.object(self.qemu, "_wait_exit", return_value=True), mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "exited")
+        self.assertFalse(result["forced"])
+        self.assertTrue(result["stopped"])
+        kill.assert_not_called()
+        self.assertFalse(self.qemu.state_path.exists())
+
+    def test_stop_does_not_clear_newer_state_for_another_pid(self):
+        self._seed_running_state(4242)
+
+        def replace_state(_pid, _seconds):
+            self._seed_running_state(9999)
+            return True
+
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", return_value=True
+        ), mock.patch.object(self.qemu, "_wait_exit", side_effect=replace_state):
+            result = self.qemu.stop(self.cfg, timeout=1.0)
+        self.assertEqual(result["shutdown"], "clean")
+        self.assertTrue(self.qemu.state_path.exists())
+        self.assertEqual(json.loads(self.qemu.state_path.read_text())["pid"], 9999)
+
+    def test_stop_uses_real_qmp_wire_for_clean_and_forced_paths(self):
+        for forced in (False, True):
+            with self.subTest(forced=forced):
+                server = FakeQmpServer()
+                try:
+                    cfg = self.store.update({"runtime": {"qemu": {"qmp_port": server.port}}})
+                    self._seed_running_state(4242)
+                    wait = mock.Mock(side_effect=[False, True]) if forced else mock.Mock(return_value=True)
+                    with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+                        self.qemu, "_wait_exit", wait
+                    ), mock.patch.object(self.qemu, "_force_kill") as kill:
+                        result = self.qemu.stop(cfg, timeout=1.0)
+                    self.assertTrue(result["stopped"])
+                    self.assertEqual(result["shutdown"], "forced" if forced else "clean")
+                    kill.assert_not_called()
+                    expected = ["qmp_capabilities", "system_powerdown"]
+                    if forced:
+                        expected += ["qmp_capabilities", "quit"]
+                    self.assertEqual(server.commands, expected)
+                    self.assertEqual(server.connections, 2 if forced else 1)
+                finally:
+                    server.close()
+
+    def test_stop_raises_when_forced_stop_fails(self):
+        self._seed_running_state(4242)
+        with mock.patch("macrunner.qemu._pid_is_qemu", return_value=True), mock.patch.object(
+            self.qemu, "_qmp", side_effect=[True, True]
+        ), mock.patch.object(self.qemu, "_wait_exit", return_value=False), mock.patch.object(
+            self.qemu, "_force_kill"
+        ) as kill:
+            with self.assertRaises(QemuError) as ctx:
+                self.qemu.stop(self.cfg, timeout=0.5)
+        self.assertEqual(ctx.exception.code, "qemu_stop_failed")
+        self.assertIn("did not stop", ctx.exception.message)
+        kill.assert_called_once_with(4242)
+        self.assertTrue(self.qemu.state_path.exists())
+
+    def test_normalize_shutdown_timeout_validation(self):
+        self.assertEqual(normalize_shutdown_timeout(None), DEFAULT_SHUTDOWN_TIMEOUT)
+        self.assertEqual(normalize_shutdown_timeout(0), 0.0)
+        self.assertEqual(normalize_shutdown_timeout(MAX_SHUTDOWN_TIMEOUT), MAX_SHUTDOWN_TIMEOUT)
+        for bad in (-0.1, MAX_SHUTDOWN_TIMEOUT + 1, True, "5", float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    normalize_shutdown_timeout(bad)
+        with self.assertRaises(ValueError):
+            self.qemu.stop(self.cfg, timeout=-1)
 
     def test_logs_mask_the_osk(self):
         self.qemu.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -424,6 +878,31 @@ class QemuCommandTests(unittest.TestCase):
         self.assertNotIn(TEST_OSK, text)
         self.assertIn("isa-applesmc,osk=***", text)
         self.assertIn("line one", text)
+
+    def test_export_log_masks_the_osk_and_keeps_the_newest_bytes(self):
+        self.qemu.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.qemu.log_path.write_text(
+            "OLD-MARKER\n"
+            + "x" * 100
+            + "\nLAST-MARKER osk="
+            + TEST_OSK
+            + "\n",
+            encoding="utf-8",
+        )
+        full = self.qemu.export_log()
+        self.assertIn("OLD-MARKER", full)
+        self.assertIn("LAST-MARKER", full)
+        self.assertIn("osk=***", full)
+        self.assertNotIn(TEST_OSK, full)
+
+        tail = self.qemu.export_log(max_bytes=120)
+        self.assertTrue(tail.startswith("[Earlier VM log output was omitted.]\n"))
+        self.assertNotIn("OLD-MARKER", tail)
+        self.assertIn("LAST-MARKER", tail)
+        self.assertIn("osk=***", tail)
+        self.assertNotIn(TEST_OSK, tail)
+        self.qemu.log_path.unlink()
+        self.assertEqual(self.qemu.export_log(), "")
 
 
 if __name__ == "__main__":

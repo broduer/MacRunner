@@ -17,7 +17,10 @@ from macrunner.macrecovery import (
     CHUNK_SIZE,
     RecoveryError,
     _chunklist_header_and_chunks,
+    _content_range_start,
     _download_asset,
+    _download_verified_image,
+    _verified_part_prefix,
     fetch_recovery_image,
     get_session,
     parse_image_info,
@@ -399,6 +402,338 @@ class DownloadAssetTests(unittest.TestCase):
             self.assertEqual([path.name for path in root.iterdir()], [])
 
 
+class VerifiedImageDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = bytes(range(32))
+        parts = [self.payload[:10], self.payload[10:22], self.payload[22:]]
+        self.chunks = [(len(part), digest(part)) for part in parts]
+        self.total = len(self.payload)
+
+    def make_router(
+        self,
+        body=None,
+        *,
+        requests,
+        ignore_range=False,
+        drop_after=None,
+        bad_range=False,
+        fail_on_request=False,
+    ):
+        body = self.payload if body is None else body
+
+        def route(request):
+            if fail_on_request:
+                raise AssertionError("download request should not be made")
+            requests.append(request)
+            headers = header_dict(request)
+            range_header = headers.get("range")
+            if range_header and not ignore_range:
+                start = int(range_header[len("bytes=") :].split("-", 1)[0])
+                response_headers = {
+                    "Content-Range": f"bytes {start}-{len(body) - 1}/{len(body)}",
+                    "Content-Length": str(len(body) - start),
+                }
+                if bad_range:
+                    response_headers["Content-Range"] = f"bytes 0-{len(body) - 1}/{len(body)}"
+                remaining = body[start:]
+                if drop_after is not None:
+                    remaining = remaining[:drop_after]
+                return FakeResponse(remaining, headers=response_headers, status=206, max_read=3)
+            sent = body if drop_after is None else body[:drop_after]
+            return FakeResponse(sent, headers={"Content-Length": str(len(body))}, status=200, max_read=3)
+
+        return route
+
+    def test_partial_download_keeps_and_resumes_verified_chunks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            first_requests = []
+            first_events = []
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(self.make_router(drop_after=15, requests=first_requests)),
+                    progress=lambda done, total: first_events.append((done, total)),
+                )
+            self.assertIn("ended early", ctx.exception.message.lower())
+            self.assertIn("kept", ctx.exception.message.lower())
+            self.assertFalse(destination.exists())
+            self.assertEqual(part.read_bytes(), self.payload[:10])
+            self.assertEqual(first_events[0], (0, self.total))
+            self.assertIn((10, self.total), first_events)
+            self.assertNotIn("range", header_dict(first_requests[0]))
+
+            second_requests = []
+            second_events = []
+            _download_verified_image(
+                "https://cdn.example.test/BaseSystem.dmg",
+                "token",
+                destination,
+                self.chunks,
+                opener=FakeOpener(self.make_router(requests=second_requests)),
+                progress=lambda done, total: second_events.append((done, total)),
+            )
+            self.assertEqual(destination.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(header_dict(second_requests[0]).get("range"), "bytes=10-")
+            self.assertEqual(second_events[0], (10, self.total))
+            self.assertEqual(second_events[-1], (self.total, self.total))
+
+    def test_complete_saved_piece_finishes_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload)
+            requests = []
+            events = []
+            _download_verified_image(
+                "https://cdn.example.test/BaseSystem.dmg",
+                "token",
+                destination,
+                self.chunks,
+                opener=FakeOpener(self.make_router(requests=requests, fail_on_request=True)),
+                progress=lambda done, total: events.append((done, total)),
+            )
+            self.assertEqual(requests, [])
+            self.assertEqual(destination.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(events, [(self.total, self.total)])
+
+    def test_server_ignoring_range_still_uses_saved_pieces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload[:10])
+            requests = []
+            events = []
+            _download_verified_image(
+                "https://cdn.example.test/BaseSystem.dmg",
+                "token",
+                destination,
+                self.chunks,
+                opener=FakeOpener(self.make_router(requests=requests, ignore_range=True)),
+                progress=lambda done, total: events.append((done, total)),
+            )
+            self.assertEqual(header_dict(requests[0]).get("range"), "bytes=10-")
+            self.assertEqual(destination.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(events[0], (10, self.total))
+
+    def test_verified_prefix_trims_partial_and_bad_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "BaseSystem.dmg.part"
+            part.write_bytes(self.payload[:22] + b"bad")
+            self.assertEqual(_verified_part_prefix(part, self.chunks), (22, 2))
+            self.assertEqual(part.read_bytes(), self.payload[:22])
+
+            part.write_bytes(self.payload[:10] + b"X" + self.payload[11:])
+            self.assertEqual(_verified_part_prefix(part, self.chunks), (10, 1))
+            self.assertEqual(part.read_bytes(), self.payload[:10])
+
+            part.write_bytes(b"X" + self.payload[1:])
+            self.assertEqual(_verified_part_prefix(part, self.chunks), (0, 0))
+            self.assertEqual(part.read_bytes(), b"")
+
+            part.unlink()
+            self.assertEqual(_verified_part_prefix(part, self.chunks), (0, 0))
+
+    def test_cancel_keeps_verified_chunks(self):
+        cancel = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            requests = []
+
+            def on_progress(done, total):
+                if done >= 10:
+                    cancel.set()
+
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(self.make_router(requests=requests)),
+                    progress=on_progress,
+                    cancel_event=cancel,
+                )
+            self.assertIn("canceled", ctx.exception.message.lower())
+            self.assertFalse(destination.exists())
+            self.assertEqual(part.read_bytes(), self.payload[:10])
+
+    def test_cancel_before_prefix_check_keeps_existing_part(self):
+        cancel = threading.Event()
+        cancel.set()
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload)
+            requests = []
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(self.make_router(requests=requests, fail_on_request=True)),
+                    cancel_event=cancel,
+                )
+            self.assertIn("canceled", ctx.exception.message.lower())
+            self.assertEqual(requests, [])
+            self.assertEqual(part.read_bytes(), self.payload)
+            self.assertFalse(destination.exists())
+
+    def test_bad_chunk_keeps_earlier_verified_chunks(self):
+        bad = bytearray(self.payload)
+        bad[12] ^= 0xFF
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            requests = []
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(self.make_router(bytes(bad), requests=requests)),
+                )
+            self.assertIn("integrity check (chunk 2 of 3)", ctx.exception.message)
+            self.assertIn("verified part was kept", ctx.exception.message)
+            self.assertFalse(destination.exists())
+            self.assertEqual(part.read_bytes(), self.payload[:10])
+
+    def test_unexpected_partial_range_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload[:10])
+            requests = []
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(self.make_router(requests=requests, bad_range=True)),
+                )
+            self.assertIn("range", ctx.exception.message.lower())
+            self.assertFalse(destination.exists())
+            self.assertEqual(part.read_bytes(), self.payload[:10])
+
+    def test_content_range_requires_expected_total_and_valid_end(self):
+        self.assertEqual(_content_range_start("bytes 10-31/32", 32), 10)
+        self.assertEqual(_content_range_start("bytes 0-0/*"), 0)
+        self.assertIsNone(_content_range_start("bytes 10-31/33", 32))
+        self.assertIsNone(_content_range_start("bytes 10-31/32", 31))
+        self.assertIsNone(_content_range_start("bytes 10-40/32", 32))
+        self.assertIsNone(_content_range_start("bytes 31-10/32", 32))
+
+    def test_unsatisfiable_range_discards_part_and_retries_without_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload[:10])
+            seen_ranges = []
+            events = []
+
+            def route(request):
+                headers = header_dict(request)
+                seen_ranges.append(headers.get("range"))
+                if headers.get("range"):
+                    return urllib.error.HTTPError(request.full_url, 416, "range not satisfiable", {}, None)
+                return FakeResponse(self.payload, headers={"Content-Length": str(self.total)}, max_read=3)
+
+            _download_verified_image(
+                "https://cdn.example.test/BaseSystem.dmg",
+                "token",
+                destination,
+                self.chunks,
+                opener=FakeOpener(route),
+                progress=lambda done, total: events.append((done, total)),
+            )
+            self.assertEqual(seen_ranges, ["bytes=10-", None])
+            self.assertEqual(destination.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(events[0], (10, self.total))
+            self.assertIn((0, self.total), events)
+            self.assertEqual(events[-1], (self.total, self.total))
+
+    def test_repeated_416_fails_without_looping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            part.write_bytes(self.payload[:10])
+            seen_ranges = []
+
+            def route(request):
+                seen_ranges.append(header_dict(request).get("range"))
+                return FakeResponse(b"", status=416)
+
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(route),
+                )
+            self.assertIn("HTTP 416", ctx.exception.message)
+            self.assertEqual(seen_ranges, ["bytes=10-", None])
+            self.assertFalse(part.exists())
+            self.assertFalse(destination.exists())
+
+    def test_connection_reset_keeps_verified_chunks_with_clear_message(self):
+        payload = self.payload
+        total = self.total
+        responses = []
+
+        class ResettingResponse:
+            status = 200
+            headers = {"Content-Length": str(total)}
+
+            def __init__(self):
+                self.sent = False
+                self.closed = False
+
+            def read(self, amount=-1):
+                if not self.sent:
+                    self.sent = True
+                    return payload[:12]
+                raise ConnectionResetError(104, "connection reset by peer")
+
+            def close(self):
+                self.closed = True
+
+        def route(request):
+            response = ResettingResponse()
+            responses.append(response)
+            return response
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            with self.assertRaises(RecoveryError) as ctx:
+                _download_verified_image(
+                    "https://cdn.example.test/BaseSystem.dmg",
+                    "token",
+                    destination,
+                    self.chunks,
+                    opener=FakeOpener(route),
+                )
+            message = ctx.exception.message
+            self.assertIn("kept 10 of 32 verified bytes", message)
+            self.assertIn("Prepare macOS VM", message)
+            self.assertFalse(destination.exists())
+            self.assertEqual(part.read_bytes(), payload[:10])
+            self.assertTrue(responses[0].closed)
+
+
 class FetchRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -413,7 +748,7 @@ class FetchRecoveryTests(unittest.TestCase):
             position += size
         cls.chunklist = build_chunklist(cls.chunks)
 
-    def make_opener(self, image_body=None, image_hash=None, observed=None):
+    def make_opener(self, image_body=None, image_hash=None, observed=None, image_limit=None):
         image_body = self.payload if image_body is None else image_body
         image_hash = hashlib.sha256(image_body).hexdigest() if image_hash is None else image_hash
         info = INFO_TEXT.replace("AH: " + "ab" * 32, "AH: " + image_hash)
@@ -430,7 +765,21 @@ class FetchRecoveryTests(unittest.TestCase):
             if url.endswith("BaseSystem.chunklist"):
                 return FakeResponse(self.chunklist, headers={"Content-Length": str(len(self.chunklist))})
             if url.endswith("BaseSystem.dmg"):
-                return FakeResponse(image_body, headers={"Content-Length": str(len(image_body))}, max_read=2 * 1024 * 1024)
+                range_header = headers.get("range") or ""
+                start = 0
+                status = 200
+                response_headers = {"Content-Length": str(len(image_body))}
+                if range_header.startswith("bytes="):
+                    start = int(range_header[len("bytes=") :].split("-", 1)[0])
+                    status = 206
+                    response_headers = {
+                        "Content-Range": f"bytes {start}-{len(image_body) - 1}/{len(image_body)}",
+                        "Content-Length": str(len(image_body) - start),
+                    }
+                body = image_body[start:]
+                if image_limit is not None:
+                    body = body[:image_limit]
+                return FakeResponse(body, headers=response_headers, status=status, max_read=2 * 1024 * 1024)
             raise AssertionError("unexpected URL " + url)
 
         return FakeOpener(route)
@@ -470,6 +819,38 @@ class FetchRecoveryTests(unittest.TestCase):
             self.assertIn(("GET", "https://oscdn.apple.com/content/downloads/test/BaseSystem.chunklist", "AssetToken=token-chunk"), urls)
             self.assertIn(("GET", "https://oscdn.apple.com/content/downloads/test/BaseSystem.dmg", "AssetToken=token-image"), urls)
 
+    def test_fetch_recovery_image_resumes_verified_chunks_after_drop(self):
+        prefix = sum(size for size, _digest in self.chunks[:2])
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "BaseSystem.dmg"
+            part = destination.with_name(destination.name + ".part")
+            first = self.make_opener(image_limit=prefix)
+            with mock.patch.object(macrecovery, "verify_chunklist", return_value=self.chunks):
+                with self.assertRaises(RecoveryError) as ctx:
+                    fetch_recovery_image(destination, "Mac-827FAC58A8FDFA22", opener=first, timeout=5)
+            self.assertIn("ended early", ctx.exception.message.lower())
+            self.assertFalse(destination.exists())
+            self.assertFalse(destination.with_suffix(".chunklist").exists())
+            self.assertEqual(part.read_bytes(), self.payload[:prefix])
+
+            observed = []
+            second = self.make_opener(observed=observed)
+            events = []
+            with mock.patch.object(macrecovery, "verify_chunklist", return_value=self.chunks):
+                result = fetch_recovery_image(
+                    destination,
+                    "Mac-827FAC58A8FDFA22",
+                    opener=second,
+                    progress=lambda stage, done, total: events.append((stage, done, total)),
+                    timeout=5,
+                )
+            self.assertEqual(result["bytes"], len(self.payload))
+            self.assertEqual(destination.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            image_headers = [headers for _method, url, headers in observed if url.endswith("BaseSystem.dmg")]
+            self.assertEqual(image_headers[-1].get("range"), f"bytes={prefix}-")
+            self.assertIn(("image", prefix, len(self.payload)), events)
+
     def test_fetch_recovery_image_bad_chunk_digest(self):
         opener = self.make_opener()
         bad_chunks = list(self.chunks)
@@ -483,7 +864,10 @@ class FetchRecoveryTests(unittest.TestCase):
             self.assertIn("integrity check", ctx.exception.message)
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_suffix(".chunklist").exists())
-            self.assertFalse(destination.with_name(destination.name + ".part").exists())
+            part = destination.with_name(destination.name + ".part")
+            self.assertTrue(part.is_file())
+            verified = sum(size for size, _digest in self.chunks[:2])
+            self.assertEqual(part.read_bytes(), self.payload[:verified])
 
     def test_fetch_recovery_image_bad_server_answer(self):
         def route(request):

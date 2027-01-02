@@ -254,6 +254,109 @@ def verify_image(dmg_path: Path, chunks: list[tuple[int, bytes]], *, progress: C
             raise RecoveryError("The macOS recovery image is larger than its chunk list says.")
 
 
+def _asset_headers(url: str, cookie: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RecoveryError("Apple's recovery server sent an invalid download link.")
+    headers = {
+        "Host": parsed.hostname,
+        "Connection": "close",
+        "User-Agent": USER_AGENT,
+        "Cookie": f"AssetToken={cookie}",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _flush_file(handle: Any) -> None:
+    try:
+        handle.flush()
+        os.fsync(handle.fileno())
+    except OSError:
+        pass
+
+
+def _verified_part_prefix(
+    part: Path,
+    chunks: list[tuple[int, bytes]],
+    *,
+    cancel_event: Any = None,
+) -> tuple[int, int]:
+    """Return (verified bytes, verified chunks) and trim bytes after the last good chunk."""
+    part = Path(part)
+    try:
+        size = part.stat().st_size if part.is_file() else 0
+    except OSError as exc:
+        raise RecoveryError(f"MacRunner could not read the saved macOS recovery download: {exc}") from None
+    if size <= 0:
+        return 0, 0
+    offset = 0
+    verified = 0
+    canceled = False
+    try:
+        with part.open("rb") as handle:
+            for index, (chunk_size, expected) in enumerate(chunks):
+                if cancel_event is not None and cancel_event.is_set():
+                    canceled = True
+                    break
+                if offset + chunk_size > size:
+                    break
+                remaining = chunk_size
+                digest = hashlib.sha256()
+                while remaining > 0:
+                    block = handle.read(min(1024 * 1024, remaining))
+                    if not block:
+                        break
+                    digest.update(block)
+                    remaining -= len(block)
+                if remaining or digest.digest() != expected:
+                    break
+                offset += chunk_size
+                verified = index + 1
+        if canceled:
+            raise RecoveryError("The macOS download was canceled.")
+        if size != offset:
+            with part.open("r+b") as handle:
+                handle.truncate(offset)
+                _flush_file(handle)
+    except OSError as exc:
+        raise RecoveryError(f"MacRunner could not read the saved macOS recovery download: {exc}") from None
+    return offset, verified
+
+
+def _content_range_start(value: str, expected_total: int | None = None) -> int | None:
+    match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", (value or "").strip(), re.IGNORECASE)
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    if end < start:
+        return None
+    if match.group(3) != "*":
+        total = int(match.group(3))
+        if end >= total or (expected_total is not None and total != expected_total):
+            return None
+    return start
+
+
+def _image_network_error(exc: Exception, kept: int, total: int) -> RecoveryError:
+    if isinstance(exc, urllib.error.HTTPError):
+        message = f"Apple's recovery server answered HTTP {exc.code} while downloading the macOS recovery image."
+    elif isinstance(exc, urllib.error.URLError):
+        message = (
+            "MacRunner could not reach Apple's recovery server while downloading the macOS recovery image: "
+            f"{truncate(str(exc.reason), 180)}"
+        )
+    elif isinstance(exc, TimeoutError):
+        message = "Apple's recovery server timed out while downloading the macOS recovery image."
+    else:
+        message = f"MacRunner could not download the macOS recovery image from Apple: {truncate(str(exc), 180)}"
+    if kept > 0:
+        message += f" MacRunner kept {kept} of {total} verified bytes. Click Prepare macOS VM to continue."
+    return RecoveryError(message)
+
+
 def _download_asset(
     url: str,
     cookie: str,
@@ -265,15 +368,7 @@ def _download_asset(
     timeout: float = 90.0,
     min_bytes: int = 0,
 ) -> None:
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise RecoveryError("Apple's recovery server sent an invalid download link.")
-    headers = {
-        "Host": parsed.hostname,
-        "Connection": "close",
-        "User-Agent": USER_AGENT,
-        "Cookie": f"AssetToken={cookie}",
-    }
+    headers = _asset_headers(url, cookie)
     request = urllib.request.Request(url, headers=headers)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -328,6 +423,174 @@ def _download_asset(
                 pass
 
 
+def _download_verified_image(
+    url: str,
+    cookie: str,
+    destination: Path,
+    chunks: list[tuple[int, bytes]],
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    cancel_event: Any = None,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    timeout: float = 90.0,
+    min_bytes: int = 0,
+) -> None:
+    """Download an image in chunks, keeping only verified chunks in its .part file."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    part = destination.with_name(destination.name + ".part")
+    expected_bytes = sum(size for size, _digest in chunks)
+    if min_bytes and expected_bytes < min_bytes:
+        raise RecoveryError("Apple returned a recovery image that is too small. Try again later.")
+    resume_from, verified_chunks = _verified_part_prefix(part, chunks, cancel_event=cancel_event)
+    if progress is not None:
+        progress(resume_from, expected_bytes)
+    if resume_from == expected_bytes:
+        try:
+            os.replace(part, destination)
+        except OSError as exc:
+            raise RecoveryError(f"MacRunner could not save the macOS recovery image: {exc}") from None
+        return
+
+    retried_without_range = False
+    while True:
+        extra_headers = {"Range": f"bytes={resume_from}-"} if resume_from else None
+        headers = _asset_headers(url, cookie, extra_headers)
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            response = opener(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and resume_from and not retried_without_range:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                resume_from = 0
+                verified_chunks = 0
+                retried_without_range = True
+                if progress is not None:
+                    progress(0, expected_bytes)
+                continue
+            raise _image_network_error(exc, resume_from, expected_bytes) from None
+        except Exception as exc:
+            raise _image_network_error(exc, resume_from, expected_bytes) from None
+        status_code = getattr(response, "status", 200) or 200
+        if status_code == 416 and resume_from and not retried_without_range:
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            resume_from = 0
+            verified_chunks = 0
+            retried_without_range = True
+            if progress is not None:
+                progress(0, expected_bytes)
+            continue
+        break
+
+    chunk_index = verified_chunks
+    chunk_start = resume_from
+    chunk_remaining = chunks[chunk_index][0] if chunk_index < len(chunks) else 0
+    chunk_digest = hashlib.sha256()
+    position = resume_from
+    last_report = 0.0
+    skip = 0
+    try:
+        if status_code == 206:
+            range_start = _content_range_start(response.headers.get("Content-Range") or "", expected_bytes)
+            if range_start != resume_from:
+                raise RecoveryError("Apple's recovery server sent an unexpected partial file range.")
+        elif status_code == 200:
+            skip = resume_from
+        else:
+            message = f"Apple's recovery server answered HTTP {status_code} while downloading the macOS recovery image."
+            if chunk_start > 0:
+                message += f" MacRunner kept {chunk_start} of {expected_bytes} verified bytes. Click Prepare macOS VM to continue."
+            raise RecoveryError(message)
+        try:
+            handle = part.open("r+b" if part.exists() else "wb")
+        except OSError as exc:
+            raise RecoveryError(f"MacRunner could not save the macOS recovery image: {exc}") from None
+        with handle:
+            handle.seek(resume_from)
+            handle.truncate(resume_from)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RecoveryError("The macOS download was canceled.")
+                try:
+                    block = response.read(2 * 1024 * 1024)
+                except Exception as exc:
+                    raise _image_network_error(exc, chunk_start, expected_bytes) from None
+                if not block:
+                    break
+                if skip:
+                    if len(block) <= skip:
+                        skip -= len(block)
+                        continue
+                    block = block[skip:]
+                    skip = 0
+                view = memoryview(block)
+                at = 0
+                while at < len(view):
+                    if chunk_index >= len(chunks):
+                        raise RecoveryError("The macOS recovery image is larger than its chunk list says.")
+                    take = min(len(view) - at, chunk_remaining)
+                    piece = view[at : at + take]
+                    handle.write(piece)
+                    chunk_digest.update(piece)
+                    at += take
+                    position += take
+                    chunk_remaining -= take
+                    if chunk_remaining == 0:
+                        if chunk_digest.digest() != chunks[chunk_index][1]:
+                            raise RecoveryError(
+                                f"The macOS recovery image failed its integrity check (chunk {chunk_index + 1} of {len(chunks)}). "
+                                "The verified part was kept. Click Prepare macOS VM to continue."
+                            )
+                        chunk_index += 1
+                        chunk_start = position
+                        chunk_digest = hashlib.sha256()
+                        if chunk_index < len(chunks):
+                            chunk_remaining = chunks[chunk_index][0]
+                        now = time.monotonic()
+                        if progress is not None and (now - last_report >= 0.15 or position == expected_bytes):
+                            last_report = now
+                            progress(position, expected_bytes)
+            if position != expected_bytes or chunk_index != len(chunks):
+                raise RecoveryError(
+                    f"The macOS download ended early. MacRunner kept {chunk_start} of {expected_bytes} verified bytes. "
+                    "Click Prepare macOS VM to continue."
+                )
+            _flush_file(handle)
+        try:
+            os.replace(part, destination)
+        except OSError as exc:
+            raise RecoveryError(f"MacRunner could not save the macOS recovery image: {exc}") from None
+    except BaseException:
+        try:
+            with part.open("r+b") as cleanup:
+                cleanup.truncate(chunk_start)
+                _flush_file(cleanup)
+        except OSError:
+            pass
+        raise
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    if progress is not None:
+        progress(expected_bytes, expected_bytes)
+
+
 def fetch_recovery_image(
     destination: Path,
     board_id: str,
@@ -349,7 +612,6 @@ def fetch_recovery_image(
     info = request_image_info(board_id, mlb, os_type, opener=opener, timeout=min(timeout, 30.0))
     product = info[INFO_PRODUCT]
     chunklist_path = destination.with_suffix(".chunklist")
-    part = destination.with_name(destination.name + ".part")
     try:
         if progress:
             progress("chunklist", 0, 0)
@@ -364,23 +626,21 @@ def fetch_recovery_image(
         )
         chunks = verify_chunklist(chunklist_path)
         expected_bytes = sum(size for size, _digest in chunks)
-        if progress:
-            progress("image", 0, expected_bytes)
-        _download_asset(
+        _download_verified_image(
             info[INFO_IMAGE_LINK],
             info[INFO_IMAGE_SESS],
             destination,
+            chunks,
             progress=(lambda done, total: progress("image", done, total or expected_bytes)) if progress else None,
             cancel_event=cancel_event,
             opener=opener,
             timeout=timeout,
             min_bytes=16 * 1024 * 1024,
         )
-        verify_image(destination, chunks, cancel_event=cancel_event)
     except RecoveryError:
-        # Never leave unverified or partial files behind: a later run must not
-        # mistake them for a finished download.
-        for leftover in (part, destination, chunklist_path):
+        # Keep BaseSystem.dmg.part: it holds only chunks that passed the signed
+        # chunk list. Remove the unfinished final image and the chunk list.
+        for leftover in (destination, chunklist_path):
             try:
                 leftover.unlink(missing_ok=True)
             except OSError:
