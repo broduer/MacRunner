@@ -56,10 +56,13 @@ class InstallJobManager:
                     continue
                 error = entry.get("error") if isinstance(entry.get("error"), dict) else None
                 app = entry.get("app") if isinstance(entry.get("app"), dict) else None
+                source_kind = str(entry.get("source_kind") or "file")
+                if source_kind not in ("file", "folder", "library"):
+                    source_kind = "file"
                 job: dict[str, Any] = {
                     "id": job_id,
                     "name": str(entry.get("name") or "Install job")[:200],
-                    "source_kind": "folder" if entry.get("source_kind") == "folder" else "file",
+                    "source_kind": source_kind,
                     "size_bytes": max(0, int(entry.get("size_bytes") or 0)),
                     "status": status,
                     "phase": str(entry.get("phase") or status),
@@ -232,6 +235,132 @@ class InstallJobManager:
             ]
         jobs.sort(key=lambda job: str(job.get("started_at") or ""), reverse=True)
         return jobs
+
+    def start_external_job(
+        self,
+        *,
+        name: str,
+        cancel_event: threading.Event,
+        app: dict[str, Any] | None = None,
+        log_id: str = "",
+        message: str = "Starting the install…",
+        steps: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a running install job that another worker, such as the queue, updates."""
+        with self._lock:
+            if self._prune_locked():
+                self._save_locked()
+            job_id = secrets.token_hex(8)
+            now = now_iso()
+            app_record = dict(app) if isinstance(app, dict) else None
+            try:
+                size_bytes = max(0, int((app_record or {}).get("size_bytes") or 0))
+            except (TypeError, ValueError):
+                size_bytes = 0
+            clean_steps = [str(step).strip()[:300] for step in (steps or []) if str(step).strip()][-60:]
+            job: dict[str, Any] = {
+                "id": job_id,
+                "name": str(name or "Install job")[:200],
+                "source_kind": "library",
+                "size_bytes": size_bytes,
+                "status": "running",
+                "phase": "installing",
+                "progress": 0.04,
+                "message": str(message or "")[:300],
+                "steps": clean_steps,
+                "started_at": now,
+                "updated_at": now,
+                "finished_at": None,
+                "error": None,
+                "app": app_record,
+                "warnings": [],
+                "log_id": str(log_id or ""),
+                "_finished_ts": None,
+                "_session_id": "",
+                "_cancel_requested": False,
+            }
+            self._jobs[job_id] = job
+            self._cancel_events[job_id] = cancel_event
+            self._save_locked()
+            return self._public(job)
+
+    def update_external_job(
+        self,
+        job_id: str,
+        *,
+        step: str | None = None,
+        message: str | None = None,
+        progress: float | None = None,
+        log_id: str | None = None,
+    ) -> None:
+        """Record a step or progress change for an external worker's job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("status") != "running":
+                return
+            if step is not None:
+                text = str(step or "").strip()[:300]
+                if text:
+                    steps = job.get("steps")
+                    if not isinstance(steps, list):
+                        steps = []
+                        job["steps"] = steps
+                    if not steps or steps[-1] != text:
+                        steps.append(text)
+                        if len(steps) > 60:
+                            del steps[:-60]
+                    if message is None:
+                        job["message"] = text
+            if message is not None:
+                job["message"] = str(message or "")[:300]
+            if progress is not None:
+                try:
+                    number = float(progress)
+                except (TypeError, ValueError):
+                    number = None
+                if number is not None:
+                    job["progress"] = max(0.0, min(0.99, number))
+            if log_id is not None:
+                job["log_id"] = str(log_id or "")
+            job["updated_at"] = now_iso()
+            self._save_locked()
+
+    def finish_external_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        message: str = "",
+        error: dict[str, Any] | None = None,
+        app: dict[str, Any] | None = None,
+        log_id: str | None = None,
+    ) -> None:
+        """Finish an external worker's job and remove its cancel hook."""
+        final_status = status if status in ("done", "error", "canceled") else "error"
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                now = now_iso()
+                job.update(
+                    {
+                        "status": final_status,
+                        "phase": final_status,
+                        "message": str(message or "")[:300],
+                        "error": error if final_status == "error" else None,
+                        "finished_at": now,
+                        "updated_at": now,
+                        "_finished_ts": time.time(),
+                        "_session_id": "",
+                    }
+                )
+                if final_status == "done":
+                    job["progress"] = 1.0
+                if isinstance(app, dict):
+                    job["app"] = dict(app)
+                if log_id is not None:
+                    job["log_id"] = str(log_id or "")
+                self._save_locked()
+            self._cancel_events.pop(job_id, None)
 
     def start(self, session_id: str) -> dict[str, Any]:
         owner_of = getattr(self.uploads, "owner_of", None)

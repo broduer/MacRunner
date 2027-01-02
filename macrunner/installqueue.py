@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .installlogs import InstallLogStore
 from .util import AppError, atomic_write_json, now_iso, read_json
 
 LOG = logging.getLogger("macrunner.installqueue")
@@ -34,12 +35,23 @@ def _default_reason(status: str) -> str:
 class InstallQueueManager:
     """Run Mac app installs one at a time and save the queue to disk."""
 
-    def __init__(self, data_dir: Path, library: Any, runtime: Any, preflight: Any):
+    def __init__(
+        self,
+        data_dir: Path,
+        library: Any,
+        runtime: Any,
+        preflight: Any,
+        *,
+        install_jobs: Any = None,
+        install_logs: Any = None,
+    ):
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / "install_queue.json"
         self.library = library
         self.runtime = runtime
         self.preflight = preflight
+        self.install_jobs = install_jobs
+        self.install_logs = install_logs if install_logs is not None else InstallLogStore(self.data_dir)
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -66,6 +78,12 @@ class InstallQueueManager:
             status = str(entry.get("status") or "waiting")
             if status not in STATUSES:
                 status = "waiting"
+            job_id = str(entry.get("job_id") or "")
+            if not ITEM_ID_RE.fullmatch(job_id):
+                job_id = ""
+            log_id = str(entry.get("log_id") or "")
+            if not ITEM_ID_RE.fullmatch(log_id):
+                log_id = ""
             raw_steps = entry.get("steps")
             steps = (
                 [str(step)[:300] for step in raw_steps if str(step)]
@@ -81,6 +99,8 @@ class InstallQueueManager:
                     "status": status,
                     "reason": str(entry.get("reason") or _default_reason(status)),
                     "steps": steps,
+                    "job_id": job_id,
+                    "log_id": log_id,
                     "created_at": str(entry.get("created_at") or now_iso()),
                     "started_at": str(entry.get("started_at") or ""),
                     "finished_at": str(entry.get("finished_at") or ""),
@@ -108,6 +128,8 @@ class InstallQueueManager:
                 )
                 item["started_at"] = ""
                 item["steps"] = []
+                item["job_id"] = ""
+                item["log_id"] = ""
                 item["updated_at"] = now
                 changed = True
             elif item["status"] not in STATUSES:
@@ -142,6 +164,12 @@ class InstallQueueManager:
     @staticmethod
     def _public(item: dict[str, Any], position: int = 0) -> dict[str, Any]:
         status = str(item.get("status") or "waiting")
+        job_id = str(item.get("job_id") or "")
+        if not ITEM_ID_RE.fullmatch(job_id):
+            job_id = ""
+        log_id = str(item.get("log_id") or "")
+        if not ITEM_ID_RE.fullmatch(log_id):
+            log_id = ""
         return {
             "id": item["id"],
             "position": position,
@@ -151,6 +179,8 @@ class InstallQueueManager:
             "status": status,
             "reason": item.get("reason") or _default_reason(status),
             "steps": list(item.get("steps") or [])[-60:],
+            "job_id": job_id,
+            "log_id": log_id,
             "created_at": item.get("created_at") or "",
             "started_at": item.get("started_at") or "",
             "finished_at": item.get("finished_at") or "",
@@ -218,6 +248,8 @@ class InstallQueueManager:
                 "status": "waiting",
                 "reason": reason,
                 "steps": [],
+                "job_id": "",
+                "log_id": "",
                 "created_at": now,
                 "started_at": "",
                 "finished_at": "",
@@ -354,6 +386,8 @@ class InstallQueueManager:
             item["status"] = "waiting"
             item["reason"] = self._waiting_reason_locked(active=has_active)
             item["steps"] = []
+            item["job_id"] = ""
+            item["log_id"] = ""
             item["started_at"] = ""
             item["finished_at"] = ""
             item["updated_at"] = now
@@ -446,6 +480,7 @@ class InstallQueueManager:
                             waiting["reason"] = "Waiting for an earlier install."
                             waiting["updated_at"] = item["updated_at"]
                     self._persist_locked()
+                self._start_tracking(item_id, app_id, cancel_event)
                 try:
                     self._run_item(item_id, app_id, cancel_event)
                 except Exception:
@@ -469,24 +504,140 @@ class InstallQueueManager:
                     self._thread = None
 
     @staticmethod
-    def _append_step_locked(item: dict[str, Any], text: str) -> None:
+    def _append_step_locked(item: dict[str, Any], text: str) -> bool:
         clean = str(text or "").strip()[:300]
         if not clean:
-            return
+            return False
         steps = item.get("steps")
         if not isinstance(steps, list):
             steps = []
             item["steps"] = steps
         if steps and steps[-1] == clean:
-            return
+            return False
         steps.append(clean)
         if len(steps) > 60:
             del steps[:-60]
+        return True
+
+    def _sync_step(self, job_id: str, log_id: str, text: str) -> None:
+        if job_id and self.install_jobs is not None:
+            try:
+                self.install_jobs.update_external_job(job_id, step=text)
+            except Exception:
+                LOG.warning("MacRunner could not update the install job for a queue item.", exc_info=True)
+        if log_id and self.install_logs is not None:
+            try:
+                self.install_logs.append(log_id, text)
+            except Exception:
+                LOG.warning("MacRunner could not write to the install log for a queue item.", exc_info=True)
+
+    def _sync_finish(
+        self,
+        job_id: str,
+        log_id: str,
+        status: str,
+        reason: str,
+        record: dict[str, Any] | None,
+    ) -> None:
+        if job_id and self.install_jobs is not None:
+            try:
+                if status == "failed":
+                    error = {"code": "install_failed", "message": reason, "status": 500}
+                    self.install_jobs.finish_external_job(
+                        job_id,
+                        status="error",
+                        message=reason,
+                        error=error,
+                        app=record if isinstance(record, dict) else None,
+                        log_id=log_id or None,
+                    )
+                elif status == "canceled":
+                    self.install_jobs.finish_external_job(
+                        job_id,
+                        status="canceled",
+                        message=reason,
+                        error=None,
+                        app=None,
+                        log_id=log_id or None,
+                    )
+                else:
+                    self.install_jobs.finish_external_job(
+                        job_id,
+                        status="done",
+                        message=reason,
+                        error=None,
+                        app=record if isinstance(record, dict) else None,
+                        log_id=log_id or None,
+                    )
+            except Exception:
+                LOG.warning("MacRunner could not finish the install job for a queue item.", exc_info=True)
+        if log_id and self.install_logs is not None:
+            try:
+                if status == "done":
+                    self.install_logs.finish(log_id, status="done", app=record if isinstance(record, dict) else None)
+                elif status == "canceled":
+                    self.install_logs.finish(
+                        log_id, status="error", error_code="install_canceled", error_message=reason or "Canceled."
+                    )
+                else:
+                    self.install_logs.finish(
+                        log_id, status="error", error_code="install_failed", error_message=reason
+                    )
+            except Exception:
+                LOG.warning("MacRunner could not finish the install log for a queue item.", exc_info=True)
+
+    def _start_tracking(self, item_id: str, app_id: str, cancel_event: threading.Event) -> None:
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            app_name = str(item.get("app_name") or "App") if item is not None else "App"
+        record: dict[str, Any] | None = None
+        if self.library is not None:
+            try:
+                record = self.library.get_app(app_id)
+                if record is None and hasattr(self.library, "find_app"):
+                    record = self.library.find_app(app_id)
+            except Exception:
+                record = None
+        log_id = ""
+        if self.install_logs is not None:
+            try:
+                log_id = self.install_logs.start(source_name=app_name, kind="queue")
+                self.install_logs.append(log_id, "Starting the install…")
+            except Exception:
+                LOG.warning("MacRunner could not start an install log for queue item %s.", item_id, exc_info=True)
+                log_id = ""
+        job_id = ""
+        if self.install_jobs is not None:
+            try:
+                job = self.install_jobs.start_external_job(
+                    name=app_name,
+                    cancel_event=cancel_event,
+                    app=record if isinstance(record, dict) else None,
+                    log_id=log_id,
+                    steps=["Starting the install…"],
+                )
+                if isinstance(job, dict):
+                    job_id = str(job.get("id") or "")
+            except Exception:
+                LOG.warning("MacRunner could not create an install job for queue item %s.", item_id, exc_info=True)
+        if not job_id and not log_id:
+            return
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                return
+            item["job_id"] = job_id
+            item["log_id"] = log_id
+            item["updated_at"] = now_iso()
+            self._persist_locked()
 
     def _set_reason(self, item_id: str, reason: str) -> None:
         text = str(reason or "").strip()
         if not text:
             return
+        job_id = ""
+        log_id = ""
+        appended = False
         with self._lock:
             event = self._cancel_events.get(item_id)
             if event is not None and event.is_set():
@@ -497,17 +648,37 @@ class InstallQueueManager:
             if item.get("reason") == text:
                 return
             item["reason"] = text[:500]
-            self._append_step_locked(item, text)
+            appended = self._append_step_locked(item, text)
             item["updated_at"] = now_iso()
             self._persist_locked()
+            job_id = str(item.get("job_id") or "")
+            log_id = str(item.get("log_id") or "")
+        if appended:
+            self._sync_step(job_id, log_id, text)
 
     def _finish(self, item_id: str, status: str, reason: str) -> None:
+        final_reason = str(reason or _default_reason(status))[:1000]
+        with self._lock:
+            item = next((entry for entry in self._items if entry.get("id") == item_id), None)
+            if item is None:
+                return
+            job_id = str(item.get("job_id") or "")
+            log_id = str(item.get("log_id") or "")
+            app_id = str(item.get("app_id") or "")
+        record: dict[str, Any] | None = None
+        if status == "done" and self.library is not None:
+            try:
+                record = self.library.get_app(app_id)
+            except Exception:
+                record = None
+        if job_id or log_id:
+            self._sync_finish(job_id, log_id, status, final_reason, record)
         with self._lock:
             item = next((entry for entry in self._items if entry.get("id") == item_id), None)
             if item is None:
                 return
             item["status"] = status
-            item["reason"] = str(reason or _default_reason(status))[:1000]
+            item["reason"] = final_reason
             item["updated_at"] = now_iso()
             item["finished_at"] = now_iso()
             self._prune_finished_locked()

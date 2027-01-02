@@ -401,12 +401,11 @@ def _secret_values(config: dict[str, Any] | None, extra_secrets: Iterable[Any]) 
             password = network.get("proxy_password")
             if isinstance(password, str):
                 values.append(password)
-        if isinstance(config.get("secrets"), dict):
-            values.extend(
-                str(item)
-                for item in config["secrets"].values()
-                if isinstance(item, str)
-            )
+        raw_secrets = config.get("secrets")
+        if isinstance(raw_secrets, dict):
+            values.extend(item for item in raw_secrets.values() if isinstance(item, str))
+        elif isinstance(raw_secrets, list):
+            values.extend(item for item in raw_secrets if isinstance(item, str))
     for item in extra_secrets or ():
         if isinstance(item, str):
             values.append(item)
