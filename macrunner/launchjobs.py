@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .access import SCOPE_FULL, record_scope
 from .util import AppError, atomic_write_json, now_iso, read_json
 
 JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
@@ -85,6 +86,7 @@ class LaunchJobManager:
                     "finished_at": entry.get("finished_at"),
                     "error": entry.get("error") if isinstance(entry.get("error"), dict) else None,
                     "result": entry.get("result") if isinstance(entry.get("result"), dict) else None,
+                    "scope": record_scope(entry),
                     "_finished_ts": entry.get("finished_ts"),
                     "_cancel_requested": False,
                 }
@@ -152,6 +154,7 @@ class LaunchJobManager:
             "error": job.get("error"),
             "result": job.get("result"),
             "cancel_requested": bool(job.get("_cancel_requested")),
+            "scope": record_scope(job),
         }
 
     def _prune_locked(self) -> bool:
@@ -199,7 +202,9 @@ class LaunchJobManager:
         jobs.sort(key=lambda job: str(job.get("started_at") or ""), reverse=True)
         return jobs
 
-    def _new_job_locked(self, app_id: str, *, reject_running: bool) -> tuple[dict[str, Any], threading.Thread | None]:
+    def _new_job_locked(
+        self, app_id: str, *, reject_running: bool, scope: str = SCOPE_FULL
+    ) -> tuple[dict[str, Any], threading.Thread | None]:
         if self._prune_locked():
             self._save_locked()
         for existing in self._jobs.values():
@@ -227,6 +232,7 @@ class LaunchJobManager:
             "finished_at": None,
             "error": None,
             "result": None,
+            "scope": record_scope({"scope": scope}),
             "_finished_ts": None,
             "_cancel_requested": False,
         }
@@ -257,9 +263,9 @@ class LaunchJobManager:
                 self._save_locked()
             raise
 
-    def start(self, app_id: str) -> dict[str, Any]:
+    def start(self, app_id: str, *, scope: str = SCOPE_FULL) -> dict[str, Any]:
         with self._lock:
-            job, thread = self._new_job_locked(app_id, reject_running=False)
+            job, thread = self._new_job_locked(app_id, reject_running=False, scope=scope)
         self._start_thread(thread, job)
         return job
 
@@ -307,7 +313,9 @@ class LaunchJobManager:
                 raise AppError("This launch job has no saved app.", code="job_not_retryable", status=409)
             if not self._saved_app_exists(app_id):
                 raise AppError("The app is no longer in the library.", code="app_not_found", status=404)
-            retried, thread = self._new_job_locked(app_id, reject_running=True)
+            retried, thread = self._new_job_locked(
+                app_id, reject_running=True, scope=record_scope(job)
+            )
         self._start_thread(thread, retried)
         return retried
 

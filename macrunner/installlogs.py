@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .access import SCOPE_FULL, record_scope
 from .util import atomic_write_json, now_iso, read_json
 
 LOG_ID_RE = re.compile(r"^[a-f0-9]{16}$")
@@ -74,6 +75,7 @@ class InstallLogStore:
             "app_id": meta.get("app_id") or "",
             "app_name": meta.get("app_name") or "",
             "truncated": bool(meta.get("truncated")),
+            "scope": record_scope(meta),
         }
 
     def _write_meta_locked(self, meta: dict[str, Any]) -> None:
@@ -142,7 +144,7 @@ class InstallLogStore:
         with self._lock:
             self._prune_locked()
 
-    def start(self, *, source_name: str, kind: str = "install") -> str:
+    def start(self, *, source_name: str, kind: str = "install", scope: str = SCOPE_FULL) -> str:
         now = now_iso()
         log_id = secrets.token_hex(8)
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -161,6 +163,7 @@ class InstallLogStore:
             "filename": filename,
             "source_name": source,
             "kind": kind,
+            "scope": record_scope({"scope": scope}),
             "status": "running",
             "started_at": now,
             "updated_at": now,

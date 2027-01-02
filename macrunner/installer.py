@@ -113,12 +113,13 @@ class Installer:
         log: LogFn = None,
         progress: ProgressFn = None,
         cancel: Callable[[], None] | None = None,
+        scope: str = "*",
     ) -> dict[str, Any]:
         _check_cancel(cancel)
         path = Path(path)
         source_name = path.name or "Install"
         kind = "folder" if path.is_dir() else (path.suffix.lower().lstrip(".") or "file")
-        log_id = self.logs.start(source_name=source_name, kind=kind)
+        log_id = self.logs.start(source_name=source_name, kind=kind, scope=scope)
         self.logs.append(log_id, "Starting install")
 
         def write_log(message: str) -> None:

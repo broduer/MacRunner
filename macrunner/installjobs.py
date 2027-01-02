@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import secrets
 import threading
@@ -9,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .access import SCOPE_FULL, record_scope
 from .util import AppError, atomic_write_json, now_iso, read_json
 
 JOB_ID_RE_LENGTH = 16
@@ -16,6 +18,20 @@ JOB_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 JOB_MAX_AGE_SECONDS = 3600
 JOB_MAX_RECORDS = 50
 JOB_STATUSES = ("running", "done", "error", "canceled")
+
+
+def _install_path_accepts_scope(func: Any) -> bool:
+    side_effect = getattr(func, "side_effect", None)
+    target = side_effect if callable(side_effect) else func
+    try:
+        parameters = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "scope"
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
 
 
 class InstallJobManager:
@@ -76,6 +92,7 @@ class InstallJobManager:
                     "app": app,
                     "warnings": list(entry.get("warnings") or []) if isinstance(entry.get("warnings"), list) else [],
                     "log_id": str(entry.get("log_id") or ""),
+                    "scope": record_scope(entry),
                     "_finished_ts": entry.get("finished_ts"),
                     "_session_id": str(entry.get("session_id") or ""),
                     "_cancel_requested": False,
@@ -189,6 +206,7 @@ class InstallJobManager:
             "cancel_requested": bool(job.get("_cancel_requested")),
             "session_id": session_id if has_session and status in ("running", "error") else "",
             "retryable": retryable,
+            "scope": record_scope(job),
         }
 
     def _prune_locked(self) -> bool:
@@ -245,6 +263,7 @@ class InstallJobManager:
         log_id: str = "",
         message: str = "Starting the install…",
         steps: list[str] | None = None,
+        scope: str = SCOPE_FULL,
     ) -> dict[str, Any]:
         """Create a running install job that another worker, such as the queue, updates."""
         with self._lock:
@@ -275,6 +294,7 @@ class InstallJobManager:
                 "app": app_record,
                 "warnings": [],
                 "log_id": str(log_id or ""),
+                "scope": record_scope({"scope": scope}),
                 "_finished_ts": None,
                 "_session_id": "",
                 "_cancel_requested": False,
@@ -362,7 +382,7 @@ class InstallJobManager:
                 self._save_locked()
             self._cancel_events.pop(job_id, None)
 
-    def start(self, session_id: str) -> dict[str, Any]:
+    def start(self, session_id: str, *, scope: str = SCOPE_FULL) -> dict[str, Any]:
         owner_of = getattr(self.uploads, "owner_of", None)
         if callable(owner_of):
             owner = owner_of(session_id)
@@ -401,6 +421,7 @@ class InstallJobManager:
             "app": None,
             "warnings": [],
             "log_id": "",
+            "scope": record_scope({"scope": scope}),
             "_finished_ts": None,
             "_session_id": session_id,
             "_cancel_requested": False,
@@ -414,7 +435,7 @@ class InstallJobManager:
             self._save_locked()
         thread = threading.Thread(
             target=self._run,
-            args=(job_id, session_id, meta, target, move_source, cancel_event),
+            args=(job_id, session_id, meta, target, move_source, cancel_event, record_scope({"scope": scope})),
             name=f"install-{job_id}",
             daemon=True,
         )
@@ -538,7 +559,7 @@ class InstallJobManager:
                         code="upload_in_use",
                         status=409,
                     )
-            return self.start(session_id)
+            return self.start(session_id, scope=record_scope(job))
 
     def _update(self, job_id: str, **fields: Any) -> None:
         with self._lock:
@@ -557,6 +578,7 @@ class InstallJobManager:
         target: Path,
         move_source: bool,
         cancel_event: threading.Event,
+        scope: str = SCOPE_FULL,
     ) -> None:
         def check_cancel() -> None:
             if cancel_event.is_set():
@@ -603,13 +625,15 @@ class InstallJobManager:
         keep_upload = False
         try:
             check_cancel()
-            result = self.installer.install_path(
-                target,
-                move_source=move_source,
-                log=log,
-                progress=progress,
-                cancel=check_cancel,
-            )
+            install_kwargs: dict[str, Any] = {
+                "move_source": move_source,
+                "log": log,
+                "progress": progress,
+                "cancel": check_cancel,
+            }
+            if _install_path_accepts_scope(self.installer.install_path):
+                install_kwargs["scope"] = record_scope({"scope": scope})
+            result = self.installer.install_path(target, **install_kwargs)
             app = result.get("app") if isinstance(result, dict) else None
             if not isinstance(app, dict):
                 raise AppError("MacRunner could not read the installed app details.", code="install_failed")

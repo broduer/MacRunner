@@ -23,6 +23,13 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, startup
+from .access import (
+    SCOPE_FULL,
+    load_scoped_keys,
+    normalize_scope,
+    record_scope,
+    scope_allows,
+)
 from .backups import BACKUP_ID_RE, VMBackupManager
 from .clipboard import clipboard_status_for_bundle, handle_clipboard_api
 from .config import ConfigError, ConfigStore
@@ -84,7 +91,33 @@ JOB_STREAM_MAX_IDS = 50
 JOB_STREAM_MAX_CONCURRENT = 16
 JOB_STREAM_REPLAY_MAX_EVENTS = 256
 JOB_STREAM_REPLAY_MAX_AGE_SECONDS = 3600.0
+JOB_STREAM_WRITE_TIMEOUT_SECONDS = 10.0
+JOB_STREAM_METRICS_HISTORY = 50
+JOB_STREAM_SEND_BUFFER_BYTES = 8192
 JOB_STREAM_EVENT_ID_RE = re.compile(r"^[0-9a-f]{12}-[0-9a-f]{16}$")
+SCOPED_API_GET_PATTERNS = (
+    re.compile(r"^/api/apps$"),
+    re.compile(r"^/api/apps/[a-f0-9]{12}/icon$"),
+    re.compile(r"^/api/jobs/stream$"),
+    re.compile(r"^/api/queue/stream$"),
+    re.compile(r"^/api/install/logs$"),
+    re.compile(r"^/api/install/logs/[a-f0-9]{16}(/export)?$"),
+    re.compile(r"^/api/install/jobs$"),
+    re.compile(r"^/api/install/jobs/[a-f0-9]{16}$"),
+    re.compile(r"^/api/launch/jobs$"),
+    re.compile(r"^/api/launch/jobs/[a-f0-9]{16}$"),
+    re.compile(r"^/api/install/queue$"),
+)
+SCOPED_API_POST_PATTERNS = (
+    re.compile(r"^/api/apps/[a-f0-9]{12}/launch$"),
+    re.compile(r"^/api/install/jobs/[a-f0-9]{16}/(cancel|retry)$"),
+    re.compile(r"^/api/launch/jobs/[a-f0-9]{16}/(cancel|retry)$"),
+    re.compile(r"^/api/install/queue$"),
+    re.compile(r"^/api/install/queue/[a-f0-9]{16}/(cancel|retry|move)$"),
+)
+SCOPED_API_DELETE_PATTERNS = (
+    re.compile(r"^/api/install/queue/[a-f0-9]{16}$"),
+)
 
 
 def _strip_host_brackets(host: str) -> str:
@@ -294,6 +327,15 @@ class AppContext:
             except Exception:
                 config = None
         values: list[str] = list(env_secret_values())
+        for entry in load_scoped_keys(self.data_dir):
+            key = str(entry.get("key") or "")
+            if key:
+                values.append(key)
+        saved_state = read_json(self.data_dir / "server_state.json", None)
+        if isinstance(saved_state, dict):
+            saved_key = saved_state.get("access_key")
+            if isinstance(saved_key, str) and saved_key:
+                values.append(saved_key)
         for item in extra_secrets or ():
             if isinstance(item, str) and item:
                 values.append(item)
@@ -581,9 +623,19 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         allow_remote: bool = False,
         bind_host: str = "",
         max_streams: int | None = None,
+        scoped_keys: list[dict[str, Any]] | None = None,
     ):
         self.app = app_context
         self.access_key = access_key or secrets.token_urlsafe(32)
+        self.access_grants: dict[str, str] = {self.access_key: SCOPE_FULL}
+        extra_keys = scoped_keys if scoped_keys is not None else load_scoped_keys(app_context.data_dir)
+        for entry in extra_keys:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("key") or "").strip()
+            scope = normalize_scope(entry.get("scope"), default="")
+            if key and len(key) <= 512 and scope:
+                self.access_grants.setdefault(key, scope)
         self.allow_remote = bool(allow_remote)
         self.bind_host = str(bind_host or "").strip()
         self.max_streams = max(1, int(max_streams)) if max_streams is not None else JOB_STREAM_MAX_CONCURRENT
@@ -591,26 +643,88 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         self.stopping = threading.Event()
         self.stream_lock = threading.Lock()
         self.stream_count = 0
+        self.stream_opens_total = 0
+        self.stream_closes_total = 0
+        self.stream_refused: dict[str, int] = {}
+        self._stream_active: dict[str, dict[str, Any]] = {}
+        self._stream_history: deque[dict[str, Any]] = deque(maxlen=JOB_STREAM_METRICS_HISTORY)
         self.replay_lock = threading.Lock()
         self.stream_replay: deque[dict[str, Any]] = deque()
         self._stream_replay_by_id: dict[str, dict[str, Any]] = {}
-        self._stream_last_events: dict[str, tuple[str, str]] = {}
+        self._stream_last_events: dict[tuple[str, str], tuple[str, str]] = {}
         self._stream_seq = 0
         self.stream_replay_max: int | None = None
         self.stream_replay_age: float | None = None
         super().__init__(server_address, handler)
 
-    def begin_stream(self) -> bool:
-        """Reserve a stream slot. Return False when the concurrent limit is full."""
+    def secret_keys(self) -> tuple[str, ...]:
+        return tuple(str(key) for key in self.access_grants if key)
+
+    def begin_stream(self, kind: str = "job") -> str | None:
+        """Reserve a stream slot and return a stream id, or None when full."""
         with self.stream_lock:
             if self.stream_count >= self.max_streams:
-                return False
+                self.stream_refused["too_many_streams"] = self.stream_refused.get("too_many_streams", 0) + 1
+                return None
+            stream_id = secrets.token_hex(6)
+            now = time.monotonic()
             self.stream_count += 1
-            return True
+            self.stream_opens_total += 1
+            self._stream_active[stream_id] = {
+                "id": stream_id,
+                "kind": str(kind or "job"),
+                "started": now,
+                "reason": "",
+            }
+            return stream_id
 
-    def end_stream(self) -> None:
+    def refuse_stream(self, reason: str, kind: str = "job") -> None:
+        label = str(reason or "refused")[:60]
         with self.stream_lock:
+            self.stream_refused[label] = self.stream_refused.get(label, 0) + 1
+
+    def end_stream(self, stream_id: str | None = None, reason: str = "closed") -> None:
+        with self.stream_lock:
+            now = time.monotonic()
+            if stream_id is not None:
+                active = self._stream_active.pop(stream_id, None)
+                if active is not None:
+                    self._stream_history.append(
+                        {
+                            "id": stream_id,
+                            "kind": str(active.get("kind") or "job"),
+                            "active": False,
+                            "wait_seconds": round(max(0.0, now - float(active.get("started") or now)), 3),
+                            "reason": str(reason or "closed")[:60],
+                        }
+                    )
             self.stream_count = max(0, self.stream_count - 1)
+            self.stream_closes_total += 1
+
+    def stream_metrics(self) -> dict[str, Any]:
+        with self.stream_lock:
+            now = time.monotonic()
+            active = [
+                {
+                    "id": item["id"],
+                    "kind": item["kind"],
+                    "active": True,
+                    "wait_seconds": round(max(0.0, now - float(item["started"])), 3),
+                    "reason": "",
+                }
+                for item in self._stream_active.values()
+            ]
+            recent = [dict(item) for item in self._stream_history]
+            refused = dict(self.stream_refused)
+            return {
+                "active": self.stream_count,
+                "max_concurrent": self.max_streams,
+                "opened_total": self.stream_opens_total,
+                "closed_total": self.stream_closes_total,
+                "refused_total": sum(refused.values()),
+                "refused_reasons": refused,
+                "streams": active + recent,
+            }
 
     def _prune_replay_locked(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -624,35 +738,43 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
                 continue
             break
 
-    def record_stream_event(self, job_id: str, encoded: str) -> str:
-        """Save one already-redacted job event for Last-Event-ID replay.
+    def record_stream_event(
+        self, job_id: str, encoded: str, *, kind: str = "job", scope: str = SCOPE_FULL
+    ) -> str:
+        """Save one already-redacted job or queue event for Last-Event-ID replay.
 
-        Several streams can watch the same job. One job state change gets one
+        Several streams can watch the same item. One state change gets one
         replay entry and one event id, not one entry per watcher.
         """
-        job_key = str(job_id)
+        target = str(job_id)
+        stream_kind = str(kind or "job")
+        entry_scope = record_scope({"scope": scope})
         encoded_text = str(encoded)
         with self.replay_lock:
             now = time.monotonic()
             self._prune_replay_locked(now)
-            last = self._stream_last_events.get(job_key)
+            dedupe_key = (stream_kind, target)
+            last = self._stream_last_events.get(dedupe_key)
             if (
                 last is not None
                 and last[0] == encoded_text
                 and last[1] in self._stream_replay_by_id
+                and str(self._stream_replay_by_id[last[1]].get("scope") or "") == entry_scope
             ):
                 return last[1]
             self._stream_seq += 1
             event_id = f"{self._stream_seq:012x}-{secrets.token_hex(8)}"
             entry = {
                 "id": event_id,
-                "job_id": job_key,
+                "job_id": target,
+                "kind": stream_kind,
+                "scope": entry_scope,
                 "data": encoded_text,
                 "created": now,
             }
             self.stream_replay.append(entry)
             self._stream_replay_by_id[event_id] = entry
-            self._stream_last_events[job_key] = (encoded_text, event_id)
+            self._stream_last_events[dedupe_key] = (encoded_text, event_id)
             self._prune_replay_locked(now)
             return event_id
 
@@ -662,8 +784,10 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
         *,
         ids: list[str],
         all_jobs: bool,
+        kind: str = "job",
+        grant_scope: str = SCOPE_FULL,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Return replay entries after last_event_id for this stream's scope only."""
+        """Return replay entries after last_event_id for this stream's kind and scope."""
         error = AppError(
             "The replay position is not valid for this stream. Start a new stream.",
             code="invalid_last_event_id",
@@ -677,6 +801,10 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
             anchor = self._stream_replay_by_id.get(last_event_id)
             if anchor is None:
                 raise error
+            if str(anchor.get("kind") or "job") != str(kind or "job"):
+                raise error
+            if not scope_allows(grant_scope, str(anchor.get("scope") or SCOPE_FULL)):
+                raise error
             allowed = set(ids)
             if not all_jobs and str(anchor.get("job_id") or "") not in allowed:
                 raise error
@@ -687,7 +815,9 @@ class MacRunnerHTTPServer(ThreadingHTTPServer):
             replay = [
                 dict(item)
                 for item in entries[start + 1 :]
-                if all_jobs or str(item.get("job_id") or "") in allowed
+                if str(item.get("kind") or "job") == str(kind or "job")
+                and scope_allows(grant_scope, str(item.get("scope") or SCOPE_FULL))
+                and (all_jobs or str(item.get("job_id") or "") in allowed)
             ]
             return replay, dict(anchor)
 
@@ -769,7 +899,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         self._send_json(status, payload)
 
     def _redaction_material(self) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
-        return self.app.redaction_material(extra_secrets=(str(self.server.access_key),))
+        return self.app.redaction_material(extra_secrets=self.server.secret_keys())
 
     def _redact_job(self, job: Any, material: tuple[dict[str, Any] | None, tuple[str, ...]] | None = None) -> Any:
         config, secrets = material if material is not None else self._redaction_material()
@@ -789,10 +919,37 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             clean["jobs"] = self._redact_jobs(clean["jobs"], material)
         return clean
 
+    def _scoped_queue_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        clean = dict(payload)
+        if not self._is_full_scope():
+            if isinstance(clean.get("items"), list):
+                clean["items"] = [item for item in clean["items"] if self._can_record(item)]
+            if isinstance(clean.get("item"), dict) and not self._can_record(clean["item"]):
+                clean.pop("item", None)
+        return clean
+
     def _send_queue_json(self, status: int, payload: dict[str, Any]) -> None:
         config, secrets = self._redaction_material()
-        clean = redact_queue_json(payload, config=config, extra_secrets=secrets)
+        clean = redact_queue_json(self._scoped_queue_payload(payload), config=config, extra_secrets=secrets)
         self._send_json(status, clean if isinstance(clean, dict) else payload)
+
+    def _redact_queue_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        config, secrets = self._redaction_material()
+        clean = redact_queue_json({"item": item}, config=config, extra_secrets=secrets)
+        if isinstance(clean, dict) and isinstance(clean.get("item"), dict):
+            return clean["item"]
+        return dict(item)
+
+    def _require_queue_item(self, item_id: str) -> dict[str, Any]:
+        snapshot = self.app.install_queue.snapshot()
+        item = next((entry for entry in snapshot.get("items") or [] if entry.get("id") == item_id), None)
+        if item is None or not self._can_record(item):
+            raise AppError(
+                "This queue item was not found. It may have been removed.",
+                code="queue_item_not_found",
+                status=404,
+            )
+        return item
 
     def _send_file(self, path: Path, *, cache: str = "no-cache", csp: bool = False) -> None:
         try:
@@ -854,6 +1011,56 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
     def app(self) -> AppContext:
         return self.server.app
 
+    # ---- access scope ---------------------------------------------------
+
+    _request_scope: str = ""
+
+    def _scope_for_key(self, candidate: Any) -> str | None:
+        if not isinstance(candidate, str) or not candidate:
+            return None
+        matched: str | None = None
+        encoded = candidate.encode("utf-8")
+        for key, scope in self.server.access_grants.items():
+            try:
+                if secrets.compare_digest(encoded, str(key).encode("utf-8")):
+                    if matched is None:
+                        matched = scope
+            except (TypeError, ValueError):
+                continue
+        return matched
+
+    def _key_matches(self, candidate: Any) -> bool:
+        return self._scope_for_key(candidate) is not None
+
+    def _is_full_scope(self) -> bool:
+        return self._request_scope == SCOPE_FULL
+
+    def _can_scope(self, scope: str) -> bool:
+        return scope_allows(self._request_scope, scope)
+
+    def _can_record(self, record: Any) -> bool:
+        return self._can_scope(record_scope(record))
+
+    def _require_full_scope(self) -> None:
+        if self._is_full_scope():
+            return
+        raise AppError(
+            "This access key is not allowed to use this resource.",
+            code="access_denied",
+            status=403,
+        )
+
+    def _scoped_api_allowed(self, method: str, path: str) -> bool:
+        if path == "/api/health":
+            return method in ("GET", "HEAD")
+        if method in ("GET", "HEAD"):
+            return any(pattern.fullmatch(path) for pattern in SCOPED_API_GET_PATTERNS)
+        if method == "POST":
+            return any(pattern.fullmatch(path) for pattern in SCOPED_API_POST_PATTERNS)
+        if method == "DELETE":
+            return any(pattern.fullmatch(path) for pattern in SCOPED_API_DELETE_PATTERNS)
+        return False
+
     # ---- dispatch -------------------------------------------------------
 
     def do_GET(self) -> None:
@@ -887,14 +1094,6 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             status=403,
         )
 
-    def _key_matches(self, candidate: Any) -> bool:
-        if not isinstance(candidate, str) or not candidate:
-            return False
-        try:
-            return secrets.compare_digest(candidate.encode("utf-8"), str(self.server.access_key).encode("utf-8"))
-        except (TypeError, ValueError):
-            return False
-
     def _cookie_key(self) -> str | None:
         raw = "; ".join(self.headers.get_all("Cookie") or [])
         if not raw:
@@ -908,11 +1107,20 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel is not None else None
 
     def _has_access_key(self) -> bool:
-        return self._key_matches(self.headers.get(ACCESS_KEY_HEADER)) or self._key_matches(self._cookie_key())
+        return self._request_access_scope() is not None
+
+    def _request_access_scope(self) -> str | None:
+        scope = self._scope_for_key(self.headers.get(ACCESS_KEY_HEADER))
+        if scope is not None:
+            return scope
+        return self._scope_for_key(self._cookie_key())
 
     def _require_access_key(self) -> None:
-        if self._has_access_key():
+        scope = self._request_access_scope()
+        if scope is not None:
+            self._request_scope = scope
             return
+        self._request_scope = ""
         LOG.warning("Blocked request without a valid MacRunner access key.")
         raise AppError(
             "MacRunner needs its access key. Open the full link printed in the MacRunner console.",
@@ -920,8 +1128,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             status=401,
         )
 
-    def _send_access_cookie(self) -> None:
-        cookie = f"{ACCESS_COOKIE}={self.server.access_key}; HttpOnly; SameSite=Lax; Path=/"
+    def _send_access_cookie(self, key: str | None = None) -> None:
+        value = self.server.access_key if key is None else key
+        cookie = f"{ACCESS_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/"
         self._send_bytes(
             303,
             b"",
@@ -934,14 +1143,16 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if path not in ("/", "/index.html") or ACCESS_KEY_PARAM not in query:
             return False
         candidate = query[ACCESS_KEY_PARAM][0]
-        if not self._key_matches(candidate):
+        scope = self._scope_for_key(candidate)
+        if scope is None:
             LOG.warning("Rejected a request with a wrong MacRunner access key.")
             raise AppError(
                 "The MacRunner access key is not valid. Copy the full link from the MacRunner console.",
                 code="access_key_invalid",
                 status=403,
             )
-        self._send_access_cookie()
+        self._request_scope = scope
+        self._send_access_cookie(candidate)
         return True
 
     def _require_same_origin(self) -> None:
@@ -982,6 +1193,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        self._request_scope = ""
         try:
             self._require_allowed_host()
             if method in ("GET", "HEAD") and self._bootstrap_access(path, query):
@@ -990,6 +1202,12 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if method not in ("GET", "HEAD"):
                 self._require_same_origin()
             if path.startswith("/api/"):
+                if not self._is_full_scope() and not self._scoped_api_allowed(method, path):
+                    raise AppError(
+                        "This access key is not allowed to use this resource.",
+                        code="access_denied",
+                        status=403,
+                    )
                 self._handle_api(method, path, query)
             elif path == "/ws/vnc":
                 if method != "GET":
@@ -1023,10 +1241,22 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             return
         if method == "GET":
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "name": "MacRunner", "version": __version__})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "name": "MacRunner",
+                        "version": __version__,
+                        "scope": self._request_scope,
+                        "streams": self.server.stream_metrics(),
+                    },
+                )
                 return
             if path == "/api/jobs/stream":
                 self._handle_job_stream(query)
+                return
+            if path == "/api/queue/stream":
+                self._handle_queue_stream(query)
                 return
             if path == "/api/overview":
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -1097,6 +1327,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 config, secrets = self._redaction_material()
                 logs = []
                 for item in app.install_logs.list_logs(limit):
+                    if not self._can_record(item):
+                        continue
                     item["export_url"] = f"/api/install/logs/{item['id']}/export"
                     logs.append(redact_log_meta(item, config=config, extra_secrets=secrets))
                 self._send_json(200, {"ok": True, "logs": logs})
@@ -1108,7 +1340,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/install/logs/([a-f0-9]{16})", path)
             if match:
                 item = app.install_logs.read(match.group(1))
-                if item is None:
+                log_meta = item.get("log") if isinstance(item, dict) else None
+                if item is None or not self._can_record(log_meta):
                     raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
                 config, secrets = self._redaction_material()
                 safe_item = redact_install_log(item, config=config, extra_secrets=secrets)
@@ -1117,26 +1350,28 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/install/jobs":
                 active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
                 material = self._redaction_material()
-                jobs = self._redact_jobs(app.install_jobs.list(active_only=active_only), material)
+                raw_jobs = [job for job in app.install_jobs.list(active_only=active_only) if self._can_record(job)]
+                jobs = self._redact_jobs(raw_jobs, material)
                 self._send_json(200, {"ok": True, "jobs": jobs})
                 return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.install_jobs.status(match.group(1))
-                if job is None:
+                if job is None or not self._can_record(job):
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 self._send_json(200, {"ok": True, "job": self._redact_job(job)})
                 return
             if path == "/api/launch/jobs":
                 active_only = (query.get("active") or [""])[0].lower() in ("1", "true", "yes")
                 material = self._redaction_material()
-                jobs = self._redact_jobs(app.launch_jobs.list(active_only=active_only), material)
+                raw_jobs = [job for job in app.launch_jobs.list(active_only=active_only) if self._can_record(job)]
+                jobs = self._redact_jobs(raw_jobs, material)
                 self._send_json(200, {"ok": True, "jobs": jobs})
                 return
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})", path)
             if match:
                 job = app.launch_jobs.status(match.group(1))
-                if job is None:
+                if job is None or not self._can_record(job):
                     raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
                 self._send_json(200, {"ok": True, "job": self._redact_job(job)})
                 return
@@ -1272,7 +1507,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/cancel", path)
             if match:
                 job_id = match.group(1)
-                if app.install_jobs.status(job_id) is None:
+                found = app.install_jobs.status(job_id)
+                if found is None or not self._can_record(found):
                     raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 canceled = app.install_jobs.cancel(job_id)
                 payload = self._redact_payload_jobs(
@@ -1289,6 +1525,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/install/jobs/([a-f0-9]{16})/retry", path)
             if match:
+                found = app.install_jobs.status(match.group(1))
+                if found is None or not self._can_record(found):
+                    raise AppError("This install job was not found. It may have expired.", code="install_job_not_found", status=404)
                 job = app.install_jobs.retry(match.group(1))
                 self._send_json(
                     202,
@@ -1300,7 +1539,8 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/cancel", path)
             if match:
                 job_id = match.group(1)
-                if app.launch_jobs.status(job_id) is None:
+                found = app.launch_jobs.status(job_id)
+                if found is None or not self._can_record(found):
                     raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
                 canceled = app.launch_jobs.cancel(job_id)
                 payload = self._redact_payload_jobs(
@@ -1316,6 +1556,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/launch/jobs/([a-f0-9]{16})/retry", path)
             if match:
+                found = app.launch_jobs.status(match.group(1))
+                if found is None or not self._can_record(found):
+                    raise AppError("This launch job was not found. It may have expired.", code="launch_job_not_found", status=404)
                 job = app.launch_jobs.retry(match.group(1))
                 self._send_json(202, self._redact_payload_jobs({"ok": True, "job": job}))
                 return
@@ -1331,6 +1574,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/cancel", path)
             if match:
+                self._require_queue_item(match.group(1))
                 canceled = app.install_queue.cancel(match.group(1))
                 payload = {"ok": True, "canceled": canceled, **app.install_queue.snapshot()}
                 if not canceled:
@@ -1339,11 +1583,13 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/retry", path)
             if match:
+                self._require_queue_item(match.group(1))
                 item = app.install_queue.retry(match.group(1))
                 self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})/move", path)
             if match:
+                self._require_queue_item(match.group(1))
                 body = self._read_json()
                 payload = app.install_queue.move(match.group(1), body.get("direction"))
                 self._send_queue_json(200, {"ok": True, **payload})
@@ -1407,7 +1653,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 app_id = body.get("app_id")
                 if not isinstance(app_id, str) or not app_id.strip():
                     raise AppError("app_id is required.", code="bad_request")
-                item = app.install_queue.add(app_id)
+                item = app.install_queue.add(app_id, scope=self._request_scope)
                 self._send_queue_json(202, {"ok": True, "item": item, **app.install_queue.snapshot()})
                 return
             if path == "/api/install/pkg-guide":
@@ -1432,7 +1678,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 if not isinstance(background, bool):
                     raise AppError("background must be true or false.", code="bad_request")
                 if background:
-                    job = app.launch_jobs.start(match.group(1))
+                    job = app.launch_jobs.start(match.group(1), scope=self._request_scope)
                     self._send_json(202, {"ok": True, "job": self._redact_job(job)})
                     return
                 result = app.runtime.launch(match.group(1))
@@ -1638,6 +1884,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 return
             match = re.fullmatch(r"/api/install/queue/([a-f0-9]{16})", path)
             if match:
+                self._require_queue_item(match.group(1))
                 removed = app.install_queue.remove(match.group(1))
                 self._send_queue_json(200, {"ok": True, "removed": removed["id"], **app.install_queue.snapshot()})
                 return
@@ -1738,7 +1985,7 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         if not isinstance(background, bool):
             raise AppError("background must be true or false.", code="bad_request")
         if background:
-            job = app.install_jobs.start(session_id)
+            job = app.install_jobs.start(session_id, scope=self._request_scope)
             self._send_json(202, {"ok": True, "job": self._redact_job(job)})
             return
         meta, source, _directory = app.uploads.prepare_commit(session_id)
@@ -1749,7 +1996,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
         keep_upload = False
         try:
             if meta["kind"] == "file":
-                result = app.installer.install_path(source, move_source=True)
+                result = app.installer.install_path(
+                    source, move_source=True, scope=self._request_scope
+                )
             else:
                 candidate = source / meta["filename"]
                 if meta["filename"].lower().endswith(".app") and candidate.is_dir():
@@ -1758,7 +2007,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     target = candidate
                 else:
                     target = source
-                result = app.installer.install_path(target, move_source=False)
+                result = app.installer.install_path(
+                    target, move_source=False, scope=self._request_scope
+                )
             self._send_json(200, {"ok": True, **result})
         except AppError as exc:
             if exc.code == "pkg_only_dmg":
@@ -1804,30 +2055,48 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
 
         def resolve(job_id: str) -> dict[str, Any] | None:
             job = app.install_jobs.status(job_id)
-            if job is not None:
-                return job
-            return app.launch_jobs.status(job_id)
+            if job is None:
+                job = app.launch_jobs.status(job_id)
+            if job is not None and not self._can_record(job):
+                return None
+            return job
 
         if not all_jobs:
             for job_id in ids:
                 if resolve(job_id) is None:
+                    self.server.refuse_stream("job_not_found", "job")
                     raise AppError("This job was not found. It may have expired.", code="job_not_found", status=404)
 
         last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
         replay: list[dict[str, Any]] = []
         anchor: dict[str, Any] | None = None
         if last_event_id:
-            replay, anchor = self.server.replay_stream_events(
-                last_event_id, ids=ids, all_jobs=all_jobs
-            )
+            try:
+                replay, anchor = self.server.replay_stream_events(
+                    last_event_id,
+                    ids=ids,
+                    all_jobs=all_jobs,
+                    kind="job",
+                    grant_scope=self._request_scope,
+                )
+            except AppError:
+                self.server.refuse_stream("invalid_last_event_id", "job")
+                raise
         config, secrets = self._redaction_material()
-        if not self.server.begin_stream():
+        stream_id = self.server.begin_stream("job")
+        if stream_id is None:
             raise AppError(
                 "Too many job streams are open. Close a stream and try again.",
                 code="too_many_streams",
                 status=429,
             )
+        reason = "closed"
         try:
+            try:
+                self.connection.settimeout(JOB_STREAM_WRITE_TIMEOUT_SECONDS)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, JOB_STREAM_SEND_BUFFER_BYTES)
+            except OSError:
+                pass
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1840,9 +2109,10 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.wfile.flush()
             except OSError:
+                reason = "client_closed"
                 return
             try:
-                self._stream_job_events(
+                reason = self._stream_job_events(
                     app,
                     ids,
                     all_jobs,
@@ -1852,10 +2122,119 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                     replay=replay,
                     anchor=anchor,
                 )
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                pass
+            except (TimeoutError, socket.timeout):
+                reason = "slow_reader"
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                reason = "client_closed"
+            except OSError:
+                reason = "client_closed"
         finally:
-            self.server.end_stream()
+            self.server.end_stream(stream_id, reason)
+            self.close_connection = True
+
+    def _handle_queue_stream(self, query: dict[str, list[str]]) -> None:
+        if self.command != "GET":
+            raise AppError("Queue streams require GET.", code="method_not_allowed", status=405)
+        self._require_same_origin()
+        app = self.app
+        raw_all = (query.get("all") or [""])[0].strip().lower()
+        all_items = raw_all in ("1", "true", "yes")
+        requested: list[str] = []
+        for chunk in query.get("ids") or []:
+            for part in str(chunk).split(","):
+                text = part.strip()
+                if text:
+                    requested.append(text)
+        if all_items and requested:
+            raise AppError("Choose queue item ids or all, not both.", code="bad_request", status=400)
+        if not all_items and not requested:
+            raise AppError("Choose one or more queue item ids, or all.", code="bad_request", status=400)
+        if len(requested) > JOB_STREAM_MAX_IDS:
+            raise AppError("Too many queue item ids for one stream.", code="bad_request", status=400)
+        ids: list[str] = []
+        for value in requested:
+            if not JOB_ID_RE.fullmatch(value):
+                raise AppError("Queue item ids must be 16 lowercase hex characters.", code="bad_request", status=400)
+            if value not in ids:
+                ids.append(value)
+
+        def snapshot_items() -> list[dict[str, Any]]:
+            items = app.install_queue.snapshot().get("items") or []
+            return [item for item in items if isinstance(item, dict) and self._can_record(item)]
+
+        if not all_items:
+            visible = {str(item.get("id") or "") for item in snapshot_items()}
+            for item_id in ids:
+                if item_id not in visible:
+                    self.server.refuse_stream("queue_item_not_found", "queue")
+                    raise AppError(
+                        "This queue item was not found. It may have been removed.",
+                        code="queue_item_not_found",
+                        status=404,
+                    )
+
+        last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
+        replay: list[dict[str, Any]] = []
+        anchor: dict[str, Any] | None = None
+        if last_event_id:
+            try:
+                replay, anchor = self.server.replay_stream_events(
+                    last_event_id,
+                    ids=ids,
+                    all_jobs=all_items,
+                    kind="queue",
+                    grant_scope=self._request_scope,
+                )
+            except AppError:
+                self.server.refuse_stream("invalid_last_event_id", "queue")
+                raise
+        config, secrets = self._redaction_material()
+        stream_id = self.server.begin_stream("queue")
+        if stream_id is None:
+            raise AppError(
+                "Too many streams are open. Close a stream and try again.",
+                code="too_many_streams",
+                status=429,
+            )
+        reason = "closed"
+        try:
+            try:
+                self.connection.settimeout(JOB_STREAM_WRITE_TIMEOUT_SECONDS)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, JOB_STREAM_SEND_BUFFER_BYTES)
+            except OSError:
+                pass
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.flush()
+            except OSError:
+                reason = "client_closed"
+                return
+            try:
+                reason = self._stream_queue_events(
+                    ids,
+                    all_items,
+                    snapshot_items,
+                    config,
+                    secrets,
+                    replay=replay,
+                    anchor=anchor,
+                )
+            except (TimeoutError, socket.timeout):
+                reason = "slow_reader"
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                reason = "client_closed"
+            except OSError:
+                reason = "client_closed"
+        finally:
+            self.server.end_stream(stream_id, reason)
             self.close_connection = True
 
     def _stream_client_gone(self) -> bool:
@@ -1920,22 +2299,24 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             sent[replay_job] = replay_data
             last_write = time.monotonic()
         while True:
-            if self._stream_client_gone() or self.server.stopping.is_set():
-                return
+            if self._stream_client_gone():
+                return "client_closed"
+            if self.server.stopping.is_set():
+                return "server_stopping"
             current: list[tuple[str, dict[str, Any]]] = []
             if all_jobs:
                 for job in app.install_jobs.list():
-                    if isinstance(job, dict) and job.get("id"):
+                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
                         current.append((str(job["id"]), job))
                 for job in app.launch_jobs.list():
-                    if isinstance(job, dict) and job.get("id"):
+                    if isinstance(job, dict) and job.get("id") and self._can_record(job):
                         current.append((str(job["id"]), job))
             else:
                 for job_id in ids:
                     job = resolve(job_id)
                     if job is None:
                         emit("missing", {"id": job_id})
-                        return
+                        return "missing"
                     current.append((job_id, job))
             for job_id, job in current:
                 safe = redact_job_json(job, config=config, extra_secrets=secrets)
@@ -1946,7 +2327,9 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 )
                 if sent.get(job_id) == encoded:
                     continue
-                event_id = self.server.record_stream_event(job_id, encoded)
+                event_id = self.server.record_stream_event(
+                    job_id, encoded, kind="job", scope=record_scope(job)
+                )
                 emit_job(event_id, encoded)
                 sent[job_id] = encoded
                 last_write = time.monotonic()
@@ -1955,22 +2338,140 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             )
             if not running:
                 emit("end", {"ok": True})
-                return
+                return "done"
             now = time.monotonic()
             if now - started >= JOB_STREAM_MAX_SECONDS:
                 emit("closed", {"ok": True, "reason": "stream_limit"})
-                return
+                return "stream_limit"
             if self.server.stopping.is_set():
-                return
+                return "server_stopping"
             if now - last_write >= JOB_STREAM_HEARTBEAT_SECONDS:
                 self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
                 last_write = time.monotonic()
             time.sleep(JOB_STREAM_POLL_SECONDS)
-            if self.server.stopping.is_set() or self._stream_client_gone():
-                return
+            if self.server.stopping.is_set():
+                return "server_stopping"
+            if self._stream_client_gone():
+                return "client_closed"
+
+    def _stream_queue_events(
+        self,
+        ids: list[str],
+        all_items: bool,
+        snapshot_items: Callable[[], list[dict[str, Any]]],
+        config: dict[str, Any] | None,
+        secrets: tuple[str, ...],
+        *,
+        replay: list[dict[str, Any]] | None = None,
+        anchor: dict[str, Any] | None = None,
+    ) -> str:
+        def emit(event: str, data: Any) -> None:
+            text = (
+                f"event: {event}\n"
+                f"data: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            )
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
+        def emit_item(event_id: str, encoded: str) -> None:
+            text = f"id: {event_id}\nevent: queue\ndata: {encoded}\n\n"
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
+        def clean_item(raw: Any) -> dict[str, Any] | None:
+            clean = redact_queue_json(
+                {"item": raw}, config=config, extra_secrets=secrets
+            )
+            item = clean.get("item") if isinstance(clean, dict) else None
+            return item if isinstance(item, dict) else None
+
+        def clean_replay_data(raw_text: str) -> str:
+            try:
+                parsed = json.loads(raw_text)
+            except (TypeError, ValueError):
+                return ""
+            safe = clean_item(parsed)
+            if safe is None:
+                return ""
+            return json.dumps(safe, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+        sent: dict[str, str] = {}
+        started = time.monotonic()
+        last_write = started
+        if isinstance(anchor, dict):
+            anchor_item = str(anchor.get("job_id") or "")
+            anchor_data = clean_replay_data(str(anchor.get("data") or ""))
+            if anchor_item and anchor_data:
+                sent[anchor_item] = anchor_data
+        for entry in replay or []:
+            replay_item = str(entry.get("job_id") or "")
+            replay_data = clean_replay_data(str(entry.get("data") or ""))
+            replay_id = str(entry.get("id") or "")
+            if not replay_item or not replay_data or not replay_id:
+                continue
+            emit_item(replay_id, replay_data)
+            sent[replay_item] = replay_data
+            last_write = time.monotonic()
+        while True:
+            if self._stream_client_gone():
+                return "client_closed"
+            if self.server.stopping.is_set():
+                return "server_stopping"
+            visible = snapshot_items()
+            by_id = {str(item.get("id") or ""): item for item in visible}
+            if all_items:
+                current = [(item_id, item) for item_id, item in by_id.items() if item_id]
+            else:
+                current = []
+                for item_id in ids:
+                    item = by_id.get(item_id)
+                    if item is None:
+                        emit("missing", {"id": item_id})
+                        return "missing"
+                    current.append((item_id, item))
+            for item_id, item in current:
+                safe = clean_item(item)
+                if safe is None:
+                    continue
+                encoded = json.dumps(
+                    safe, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                )
+                if sent.get(item_id) == encoded:
+                    continue
+                event_id = self.server.record_stream_event(
+                    item_id, encoded, kind="queue", scope=record_scope(item)
+                )
+                emit_item(event_id, encoded)
+                sent[item_id] = encoded
+                last_write = time.monotonic()
+            active = any(
+                str(item.get("status") or "") in ("waiting", "running")
+                for _item_id, item in current
+            )
+            if not active:
+                emit("end", {"ok": True})
+                return "done"
+            now = time.monotonic()
+            if now - started >= JOB_STREAM_MAX_SECONDS:
+                emit("closed", {"ok": True, "reason": "stream_limit"})
+                return "stream_limit"
+            if self.server.stopping.is_set():
+                return "server_stopping"
+            if now - last_write >= JOB_STREAM_HEARTBEAT_SECONDS:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                last_write = time.monotonic()
+            time.sleep(JOB_STREAM_POLL_SECONDS)
+            if self.server.stopping.is_set():
+                return "server_stopping"
+            if self._stream_client_gone():
+                return "client_closed"
 
     def _handle_install_log_export(self, log_id: str) -> None:
+        info = self.app.install_logs.get(log_id)
+        if info is None or not self._can_record(info):
+            raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
         item = self.app.install_logs.export_path(log_id)
         if item is None:
             raise AppError("This install log was not found. It may have been removed.", code="install_log_not_found", status=404)
@@ -2103,8 +2604,9 @@ def make_server(
     data_dir: Path | None = None,
     *,
     access_key: str | None = None,
-        allow_remote: bool = False,
-        max_streams: int | None = None,
+    allow_remote: bool = False,
+    max_streams: int | None = None,
+    scoped_keys: list[dict[str, Any]] | None = None,
 ) -> MacRunnerHTTPServer:
     host_text = str(host).strip() if host is not None else ""
     ensure_bind_allowed(host_text, allow_remote)
@@ -2123,6 +2625,7 @@ def make_server(
         allow_remote=allow_remote,
         bind_host=bind_host,
         max_streams=max_streams,
+        scoped_keys=scoped_keys,
     )
     context.install_queue.start()
     server.upload_cleanup_stop = context.uploads.start_cleanup_timer()

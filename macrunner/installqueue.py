@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .access import SCOPE_FULL, record_scope
 from .installlogs import InstallLogStore
 from .util import AppError, atomic_write_json, now_iso, read_json
 
@@ -101,6 +102,7 @@ class InstallQueueManager:
                     "steps": steps,
                     "job_id": job_id,
                     "log_id": log_id,
+                    "scope": record_scope(entry),
                     "created_at": str(entry.get("created_at") or now_iso()),
                     "started_at": str(entry.get("started_at") or ""),
                     "finished_at": str(entry.get("finished_at") or ""),
@@ -181,6 +183,7 @@ class InstallQueueManager:
             "steps": list(item.get("steps") or [])[-60:],
             "job_id": job_id,
             "log_id": log_id,
+            "scope": record_scope(item),
             "created_at": item.get("created_at") or "",
             "started_at": item.get("started_at") or "",
             "finished_at": item.get("finished_at") or "",
@@ -211,7 +214,7 @@ class InstallQueueManager:
     def close(self) -> None:
         self._stop_event.set()
 
-    def add(self, app_id: str) -> dict[str, Any]:
+    def add(self, app_id: str, *, scope: str = SCOPE_FULL) -> dict[str, Any]:
         if not isinstance(app_id, str) or not app_id.strip():
             raise AppError("Choose an app to add to the Mac install queue.", code="bad_request", status=400)
         record = self.library.get_app(app_id) if self.library is not None else None
@@ -250,6 +253,7 @@ class InstallQueueManager:
                 "steps": [],
                 "job_id": "",
                 "log_id": "",
+                "scope": record_scope({"scope": scope}),
                 "created_at": now,
                 "started_at": "",
                 "finished_at": "",
@@ -590,6 +594,7 @@ class InstallQueueManager:
         with self._lock:
             item = next((entry for entry in self._items if entry.get("id") == item_id), None)
             app_name = str(item.get("app_name") or "App") if item is not None else "App"
+            item_scope = record_scope(item) if item is not None else SCOPE_FULL
         record: dict[str, Any] | None = None
         if self.library is not None:
             try:
@@ -601,7 +606,7 @@ class InstallQueueManager:
         log_id = ""
         if self.install_logs is not None:
             try:
-                log_id = self.install_logs.start(source_name=app_name, kind="queue")
+                log_id = self.install_logs.start(source_name=app_name, kind="queue", scope=item_scope)
                 self.install_logs.append(log_id, "Starting the install…")
             except Exception:
                 LOG.warning("MacRunner could not start an install log for queue item %s.", item_id, exc_info=True)
@@ -615,6 +620,7 @@ class InstallQueueManager:
                     app=record if isinstance(record, dict) else None,
                     log_id=log_id,
                     steps=["Starting the install…"],
+                    scope=item_scope,
                 )
                 if isinstance(job, dict):
                     job_id = str(job.get("id") or "")
